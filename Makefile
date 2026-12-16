@@ -77,6 +77,16 @@ $(FAMILIES_H): FORCE
 
 $(BUILD)/obj/src/model/registry.o: $(FAMILIES_H)
 
+# The commit, for the bench report (docs/BENCHMARKS.md). The header is
+# written only when the line changes, so an unchanged tree does not relink.
+ATH_COMMIT := $(shell git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
+VERSION_H  := $(BUILD)/gen/version.h
+$(VERSION_H): FORCE
+	@mkdir -p $(dir $@)
+	@echo '#define ATH_COMMIT "$(ATH_COMMIT)"' | cmp -s - $@ || echo '#define ATH_COMMIT "$(ATH_COMMIT)"' > $@
+
+$(BUILD)/obj/tools/bench.o: $(VERSION_H)
+
 FORCE:
 
 test: $(TESTS) $(BUILD)/athanor
@@ -86,7 +96,9 @@ test: $(TESTS) $(BUILD)/athanor
 		./$(BUILD)/athanor inspect "$(ATH_MODEL_DIR)" > /dev/null; echo "ok"; \
 		echo "== athanor inspect $(ATH_MODEL_DIR) --roles"; \
 		./$(BUILD)/athanor inspect "$(ATH_MODEL_DIR)" --roles > /dev/null; echo "ok"; \
-	else echo "== athanor inspect: skipped, no $(ATH_MODEL_DIR)"; fi
+		echo "== athanor bench $(ATH_MODEL_DIR) (smoke)"; \
+		./$(BUILD)/athanor bench "$(ATH_MODEL_DIR)" -p 8 -n 4 -d 0,8 -r 1 --warmup 0 > /dev/null; echo "ok"; \
+	else echo "== athanor inspect, bench: skipped, no $(ATH_MODEL_DIR)"; fi
 ifneq ($(DEBUG),1)
 	@if [ -d "$(ATH_MODEL_DIR)" ]; then $(MAKE) --no-print-directory check-alloc; fi
 endif

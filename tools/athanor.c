@@ -15,6 +15,7 @@ static const command commands[] = {
     {"inspect", "describe the config and every tensor of a checkpoint", ath_cmd_inspect,
      ath_cmd_inspect_usage},
     {"chat", "chat with a model on the CPU", ath_cmd_chat, ath_cmd_chat_usage},
+    {"bench", "measure prefill and decode speed on the CPU", ath_cmd_bench, ath_cmd_bench_usage},
 };
 
 static void usage(FILE *out)

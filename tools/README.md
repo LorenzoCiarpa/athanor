@@ -8,13 +8,14 @@ One binary, `athanor`, with subcommands. `athanor.c` holds only the dispatch tab
 | `commands.h` | subcommand entry points (`ath_cmd_<name>`) and exit codes: 0 success, 1 failure, 2 usage |
 | `inspect.c` | `athanor inspect` |
 | `chat.c` | `athanor chat` (step 5) |
+| `bench.c` | `athanor bench` on the CPU (step C2) |
 | `dev/` | development-only helpers, never built into `athanor` |
 
 | Subcommand | Purpose | Step |
 | --- | --- | --- |
 | `inspect` | tensors, dtypes, shapes, roles, placement map, expert statistics | 1, 2 |
 | `chat` | interactive chat and one-shot generation | 5 (CPU), 8 (GPU) |
-| `bench` | benchmarks per `docs/BENCHMARKS.md`, JSON output | 9 |
+| `bench` | benchmarks per `docs/BENCHMARKS.md`, JSON output | 9 (C2 on the cpu-only line) |
 | `serve` | OpenAI- and Anthropic-compatible API | 13 |
 | `quant` | `plan`, `apply`, `eval`, `convert` (GGUF) | phase 2 |
 | `ablit` | `capture`, `search`, `apply`, `eval`, `export` | phase 3 |
@@ -73,6 +74,26 @@ A conversation on the CPU, through the contract only: the family's chat template
 ```
 $ athanor chat models/Qwen3.5-0.8B -p "What is the capital of Italy? Answer in one sentence." --temp 0
 The capital of Italy is Rome.
+```
+
+## `athanor bench` (step C2)
+
+```
+athanor bench <model_dir> [-p <list>] [-n <n>] [-d <list>] [-r <n>] [--warmup <n>]
+              [--chunk <n>] [--threads <n>] [--f32] [--seed <n>] [--json <file>]
+```
+
+Prefill and decode speed on the CPU, with the tests named as llama-bench names them, so the two tables line up: `ppN` is a prompt of N tokens into an empty state (prefill tokens/s and the time to the first token), `tgN@dD` is N tokens decoded one by one, greedy, after a prompt of D tokens. The token ids are pseudo-random (seeded), which costs the model what text costs. Every test runs `--warmup` times unmeasured (default 1) and `--reps` times measured (default 5); the output gives the median with the minimum and the maximum. A tg test runs its depth prompt once and starts every run from a copy of that state.
+
+- Defaults: `-p 512,4096 -n 128 -d 0,4096`, the whole prompt in one forward call (`--chunk 0`, as `athanor chat` runs a prompt), bf16 activations (`--f32` for f32), all online CPUs.
+- `--json` writes the report `docs/BENCHMARKS.md` asks for: hardware, software (commit, compiler, threads), the model files with their sizes and Hugging Face revision, workload, method, every measured run, and the peak RSS. The weight hashes are recorded beside the report.
+- `make test` runs it once on a tiny workload as a smoke test.
+
+```
+$ athanor bench models/Qwen3.5-0.8B -p 512 -d 0 -r 3
+athanor bench: qwen35 on the CPU, 8 threads, bf16 activations, context 513, 3 runs after 1 warm-up
+pp512                63.2 tok/s  (min 62.4, max 63.4)  TTFT 8105.6 ms
+tg128@d0             30.5 tok/s  (min 30.3, max 30.7)  32.810 ms/token
 ```
 
 ## `tools/dev/`

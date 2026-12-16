@@ -1,0 +1,503 @@
+/* bench.c: `athanor bench`: prefill and decode speed on the CPU, measured
+ * and recorded as docs/BENCHMARKS.md asks (step C2).
+ *
+ * Two kinds of test, named as llama-bench names them so that the two
+ * tools' tables line up:
+ *
+ *   ppN        a prompt of N tokens into an empty state: prefill tokens/s,
+ *              and the time to the first token (prefill plus sampling it)
+ *   tgN@dD     N tokens decoded one at a time, greedy, after a prompt of D
+ *              tokens (the context depth): decode tokens/s
+ *
+ * Token ids are pseudo-random (a seeded generator, as llama-bench uses
+ * random ids), which costs the model the same as text. Every test runs
+ * --warmup times unmeasured and --reps times measured; the report gives the
+ * median with the minimum and the maximum. A tg test runs its depth prompt
+ * once, keeps a copy of the state and starts every run from that copy
+ * (ath_state_copy), so a deep test does not pay its prompt on every run.
+ * The JSON report (--json) records the hardware, the software, the model
+ * files, the workload, the method and every measured run.
+ */
+#include "commands.h"
+
+#include "core/buf.h"
+#include "core/file.h"
+#include "core/json.h"
+#include "core/rng.h"
+#include "core/threads.h"
+#include "model/model.h"
+#include "ops/ops.h"
+#include "version.h"
+
+#include <dirent.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_LIST  8
+#define MAX_REPS  50
+#define MAX_FILES 16
+
+void ath_cmd_bench_usage(FILE *out)
+{
+    fprintf(out,
+            "usage: athanor bench <model_dir> [options]\n\n"
+            "Measure prefill and decode speed on the CPU (docs/BENCHMARKS.md). Tests are\n"
+            "named as llama-bench names them: ppN is a prompt of N tokens, tgN@dD is N\n"
+            "tokens decoded one by one after a prompt of D tokens. Token ids are\n"
+            "pseudo-random.\n\n"
+            "  -p, --prompt <list>   prompt lengths, comma-separated (default 512,4096; 0: none)\n"
+            "  -n, --gen <n>         tokens decoded per tg test (default 128; 0: none)\n"
+            "  -d, --depth <list>    context depths of the tg tests (default 0,4096)\n"
+            "  -r, --reps <n>        measured runs per test (default 5, at most %d)\n"
+            "  --warmup <n>          unmeasured runs per test first (default 1)\n"
+            "  --chunk <n>           prompt tokens per forward call (default 0: the whole prompt)\n"
+            "  --threads <n>         CPU threads (default: all online CPUs)\n"
+            "  --f32                 f32 activations and state (default bf16, as athanor chat)\n"
+            "  --seed <n>            seed of the token ids (default 1)\n"
+            "  --json <file>         write the report there\n",
+            MAX_REPS);
+}
+
+typedef struct {
+    const char *model, *json;
+    int64_t     prompts[MAX_LIST], depths[MAX_LIST];
+    int32_t     n_prompts, n_depths;
+    int32_t     gen, reps, warmup, chunk, threads;
+    uint64_t    seed;
+    bool        f32;
+} options;
+
+typedef struct {
+    char    name[48];
+    int64_t n;           /* tokens measured: prompt length (pp) or tokens decoded (tg) */
+    int64_t depth;       /* tokens in the state before them                           */
+    bool    decode;
+    double  s[MAX_REPS]; /* seconds of each measured run                              */
+    double  ttft[MAX_REPS];
+    int32_t runs;
+} result;
+
+typedef struct {
+    ath_model    m;
+    ath_pool     pool;
+    bool         pool_open;
+    ath_state    st, snap;     /* snap: the state after a tg test's depth prompt */
+    ath_tensor   logits;       /* f32 [1, vocab]                                  */
+    ath_arena   *scratch;
+    int32_t     *ids;          /* the pseudo-random token ids                     */
+    ath_sampler  greedy;
+} bench;
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static bool parse_int(const char *s, int64_t lo, int64_t hi, int64_t *out)
+{
+    char *end;
+    long long v = strtoll(s, &end, 10);
+    if (end == s || *end || v < lo || v > hi)
+        return false;
+    *out = v;
+    return true;
+}
+
+/* A comma-separated list of non-negative integers; zeros dropped unless keep0. */
+static bool parse_list(const char *s, bool keep0, int64_t *out, int32_t *n)
+{
+    *n = 0;
+    char buf[256];
+    if (strlen(s) >= sizeof buf)
+        return false;
+    strcpy(buf, s);
+    for (char *save = NULL, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (*n == MAX_LIST || !parse_int(tok, 0, INT32_MAX, &out[*n]))
+            return false;
+        if (out[*n] > 0 || keep0)
+            (*n)++;
+    }
+    return true;
+}
+
+/* ---- running ------------------------------------------------------------------- */
+
+/* ids[0 .. n) into the state, in pieces of chunk tokens (0: all at once);
+ * the logits of the last token if want. */
+static ath_status feed(bench *b, const int32_t *ids, int64_t n, int32_t chunk, bool want)
+{
+    const int64_t step = chunk > 0 ? chunk : n;
+    for (int64_t i = 0; i < n; i += step) {
+        int64_t k = n - i < step ? n - i : step;
+        ath_batch bt = {.tokens = ids + i, .n_tokens = (int32_t)k, .logits = want && i + k == n ? &b->logits : NULL};
+        ATH_CHECK(ath_model_forward(&b->m, &bt, &b->st, NULL, b->scratch, &b->pool));
+    }
+    return ATH_OK;
+}
+
+static ath_status run_pp(bench *b, const options *o, int64_t n, double *secs, double *ttft)
+{
+    ath_state_reset(&b->st, &b->m);
+    double t0 = now_s();
+    ATH_CHECK(feed(b, b->ids, n, o->chunk, true));
+    double t1 = now_s();
+    int32_t tok;
+    ATH_CHECK(ath_sample_ref(&b->logits, &b->greedy, 0.0, b->scratch, &tok));
+    *secs = t1 - t0;
+    *ttft = now_s() - t0;
+    return ATH_OK;
+}
+
+/* The state after the depth prompt, kept in b->snap for every run of a tg test. */
+static ath_status prepare_tg(bench *b, const options *o, int64_t depth)
+{
+    ath_state_reset(&b->st, &b->m);
+    ATH_CHECK(feed(b, b->ids, depth, o->chunk, false));
+    return ath_state_copy(&b->snap, &b->st, &b->m);
+}
+
+static ath_status run_tg(bench *b, const options *o, int64_t depth, double *secs)
+{
+    ATH_CHECK(ath_state_copy(&b->st, &b->snap, &b->m));
+    int32_t tok = b->ids[depth];
+    double t0 = now_s();
+    for (int32_t i = 0; i < o->gen; i++) {
+        ath_batch bt = {.tokens = &tok, .n_tokens = 1, .logits = &b->logits};
+        ATH_CHECK(ath_model_forward(&b->m, &bt, &b->st, NULL, b->scratch, &b->pool));
+        ATH_CHECK(ath_sample_ref(&b->logits, &b->greedy, 0.0, b->scratch, &tok));
+    }
+    *secs = now_s() - t0;
+    return ATH_OK;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* Median, minimum and maximum of v[0 .. n). */
+static void stats(const double *v, int32_t n, double *med, double *lo, double *hi)
+{
+    double s[MAX_REPS];
+    memcpy(s, v, (size_t)n * sizeof *s);
+    qsort(s, (size_t)n, sizeof *s, cmp_double);
+    *lo = s[0];
+    *hi = s[n - 1];
+    *med = n % 2 ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
+}
+
+static ath_status run_test(bench *b, const options *o, result *r)
+{
+    if (r->decode)
+        ATH_CHECK(prepare_tg(b, o, r->depth));
+    for (int32_t i = 0; i < o->warmup + o->reps; i++) {
+        double secs = 0, ttft = 0;
+        ATH_CHECK(r->decode ? run_tg(b, o, r->depth, &secs) : run_pp(b, o, r->n, &secs, &ttft));
+        if (i >= o->warmup) {
+            r->s[r->runs] = secs;
+            r->ttft[r->runs++] = ttft;
+        }
+    }
+    double tps[MAX_REPS], med, lo, hi;
+    for (int32_t i = 0; i < r->runs; i++)
+        tps[i] = (double)r->n / r->s[i];
+    stats(tps, r->runs, &med, &lo, &hi);
+    printf("%-16s %8.1f tok/s  (min %.1f, max %.1f)", r->name, med, lo, hi);
+    if (r->decode) {
+        printf("  %.3f ms/token\n", 1e3 / med);
+    } else {
+        stats(r->ttft, r->runs, &med, &lo, &hi);
+        printf("  TTFT %.1f ms\n", 1e3 * med);
+    }
+    fflush(stdout);
+    return ATH_OK;
+}
+
+/* ---- the machine and the model, for the report ------------------------------- */
+
+/* The first line of path starting with prefix, after it and any ": ", into
+ * out; "" if there is none. */
+static void read_field(const char *path, const char *prefix, char *out, size_t cap)
+{
+    out[0] = '\0';
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+    char line[512];
+    size_t pl = strlen(prefix);
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, prefix, pl))
+            continue;
+        const char *v = line + pl;
+        while (*v == ' ' || *v == '\t' || *v == ':')
+            v++;
+        snprintf(out, cap, "%s", v);
+        out[strcspn(out, "\n")] = '\0';
+        break;
+    }
+    fclose(f);
+}
+
+static ath_status put_str(ath_buf *o, const char *key, const char *v)
+{
+    ATH_CHECK(ath_buf_printf(o, "\"%s\": ", key));
+    return ath_json_write_str(o, v, strlen(v));
+}
+
+static ath_status write_stats(ath_buf *o, const char *key, const double *v, int32_t n, double scale_num, bool rate)
+{
+    double x[MAX_REPS], med, lo, hi;
+    for (int32_t i = 0; i < n; i++)
+        x[i] = rate ? scale_num / v[i] : scale_num * v[i];
+    stats(x, n, &med, &lo, &hi);
+    ATH_CHECK(ath_buf_printf(o, "\"%s\": {\"median\": ", key));
+    ATH_CHECK(ath_json_write_double(o, med));
+    ATH_CHECK(ath_buf_puts(o, ", \"min\": "));
+    ATH_CHECK(ath_json_write_double(o, lo));
+    ATH_CHECK(ath_buf_puts(o, ", \"max\": "));
+    ATH_CHECK(ath_json_write_double(o, hi));
+    ATH_CHECK(ath_buf_puts(o, ", \"runs\": ["));
+    for (int32_t i = 0; i < n; i++) {
+        if (i)
+            ATH_CHECK(ath_buf_puts(o, ", "));
+        ATH_CHECK(ath_json_write_double(o, x[i]));
+    }
+    return ath_buf_puts(o, "]}");
+}
+
+static ath_status write_report(const bench *b, const options *o, const result *res, int32_t n_res, ath_arena *a)
+{
+    ath_buf out;
+    ath_buf_init(&out, a);
+    ath_buf *j = &out;
+    char s1[512];
+    time_t t = time(NULL);
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    strftime(s1, sizeof s1, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    ATH_CHECK(ath_buf_puts(j, "{\n  \"athanor_bench\": 1,\n  "));
+    ATH_CHECK(put_str(j, "date", s1));
+
+    /* hardware */
+    ATH_CHECK(ath_buf_puts(j, ",\n  \"hardware\": {"));
+    read_field("/proc/cpuinfo", "model name", s1, sizeof s1);
+    ATH_CHECK(put_str(j, "cpu", s1));
+    ATH_CHECK(ath_buf_printf(j, ", \"cpu_threads\": %ld, ", sysconf(_SC_NPROCESSORS_ONLN)));
+    read_field("/proc/meminfo", "MemTotal", s1, sizeof s1);
+    ATH_CHECK(put_str(j, "ram", s1));
+    ATH_CHECK(ath_buf_puts(j, ", \"ram_speed\": \"not recorded (reading it needs root)\"}"));
+
+    /* software */
+    ATH_CHECK(ath_buf_puts(j, ",\n  \"software\": {"));
+    ATH_CHECK(put_str(j, "athanor_commit", ATH_COMMIT));
+    ATH_CHECK(ath_buf_puts(j, ", "));
+    ATH_CHECK(put_str(j, "compiler", "gcc " __VERSION__));
+    ATH_CHECK(ath_buf_printf(j, ", \"threads\": %d}", ath_pool_threads(&b->pool)));
+
+    /* model: the files with their sizes; their hashes are recorded beside the report */
+    ATH_CHECK(ath_buf_puts(j, ",\n  \"model\": {"));
+    ATH_CHECK(put_str(j, "dir", o->model));
+    ATH_CHECK(ath_buf_puts(j, ", "));
+    ATH_CHECK(put_str(j, "family", b->m.family->name));
+    ATH_CHECK(ath_buf_puts(j, ", \"files\": ["));
+    DIR *dir = opendir(o->model);
+    int32_t nf = 0;
+    for (struct dirent *de; dir && (de = readdir(dir)) && nf < MAX_FILES;) {
+        size_t l = strlen(de->d_name);
+        if (l < 12 || strcmp(de->d_name + l - 12, ".safetensors"))
+            continue;
+        char path[ATH_PATH_MAX], meta[ATH_PATH_MAX];
+        ATH_CHECK(ath_path_join(path, sizeof path, o->model, de->d_name));
+        snprintf(meta, sizeof meta, "%s/.cache/huggingface/download/%s.metadata", o->model, de->d_name);
+        read_field(meta, "", s1, sizeof s1);   /* first line: the revision */
+        struct stat sb;
+        ATH_CHECK(ath_buf_puts(j, nf++ ? ", {" : "{"));
+        ATH_CHECK(put_str(j, "name", de->d_name));
+        ATH_CHECK(ath_buf_printf(j, ", \"bytes\": %lld, ", stat(path, &sb) ? -1LL : (long long)sb.st_size));
+        ATH_CHECK(put_str(j, "hf_revision", s1));
+        ATH_CHECK(ath_buf_puts(j, "}"));
+    }
+    if (dir)
+        closedir(dir);
+    ATH_CHECK(ath_buf_puts(j, "]}"));
+
+    /* workload and method */
+    ATH_CHECK(ath_buf_printf(j,
+                             ",\n  \"workload\": {\"tokens\": \"pseudo-random ids (ath_rng, seed %llu)\", "
+                             "\"batch\": 1, \"prompt_chunk\": %d, \"context\": %d, \"activations\": \"%s\", "
+                             "\"sampling\": \"greedy\", \"decode\": \"one forward call per token, "
+                             "ath_sample_ref\", \"device\": \"cpu\"}",
+                             (unsigned long long)o->seed, o->chunk, b->st.capacity, o->f32 ? "f32" : "bf16"));
+    ATH_CHECK(ath_buf_printf(j,
+                             ",\n  \"method\": {\"warmup_runs\": %d, \"measured_runs\": %d, \"statistic\": "
+                             "\"median, with min and max\", \"timer\": \"CLOCK_MONOTONIC around whole calls\", "
+                             "\"tg_start\": \"each run from a copy of the state after the depth prompt\"}",
+                             o->warmup, o->reps));
+
+    /* results */
+    ATH_CHECK(ath_buf_puts(j, ",\n  \"results\": ["));
+    for (int32_t i = 0; i < n_res; i++) {
+        const result *r = &res[i];
+        ATH_CHECK(ath_buf_puts(j, i ? ",\n    {" : "\n    {"));
+        ATH_CHECK(put_str(j, "test", r->name));
+        ATH_CHECK(ath_buf_printf(j, ", \"%s\": %lld, \"depth\": %lld, ", r->decode ? "generated" : "prompt",
+                                 (long long)r->n, (long long)r->depth));
+        ATH_CHECK(write_stats(j, "tokens_per_s", r->s, r->runs, (double)r->n, true));
+        ATH_CHECK(ath_buf_puts(j, ", "));
+        if (r->decode)
+            ATH_CHECK(write_stats(j, "ms_per_token", r->s, r->runs, 1e3 / (double)r->n, false));
+        else
+            ATH_CHECK(write_stats(j, "ttft_ms", r->ttft, r->runs, 1e3, false));
+        ATH_CHECK(ath_buf_puts(j, "}"));
+    }
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    ATH_CHECK(ath_buf_printf(j, "\n  ],\n  \"memory\": {\"process_peak_rss_bytes\": %lld}\n}\n",
+                             (long long)ru.ru_maxrss * 1024));
+    FILE *f = fopen(o->json, "w");
+    if (!f) {
+        fprintf(stderr, "athanor bench: cannot write %s\n", o->json);
+        return ATH_ERR_IO;
+    }
+    fputs(ath_buf_str(j), f);
+    fclose(f);
+    return ATH_OK;
+}
+
+/* ---- the command ------------------------------------------------------------------ */
+
+static int parse(int argc, char **argv, options *o)
+{
+    *o = (options){.gen = 128, .reps = 5, .warmup = 1, .seed = 1};
+    parse_list("512,4096", false, o->prompts, &o->n_prompts);
+    parse_list("0,4096", true, o->depths, &o->n_depths);
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+        int64_t x;
+        bool ok = true, takes = true;
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            ath_cmd_bench_usage(stdout);
+            return -1;
+        }
+        if (!strcmp(a, "-p") || !strcmp(a, "--prompt"))
+            ok = v && parse_list(v, false, o->prompts, &o->n_prompts);
+        else if (!strcmp(a, "-d") || !strcmp(a, "--depth"))
+            ok = v && parse_list(v, true, o->depths, &o->n_depths);
+        else if ((!strcmp(a, "-n") || !strcmp(a, "--gen")) && v && parse_int(v, 0, 1 << 20, &x))
+            o->gen = (int32_t)x;
+        else if ((!strcmp(a, "-r") || !strcmp(a, "--reps")) && v && parse_int(v, 1, MAX_REPS, &x))
+            o->reps = (int32_t)x;
+        else if (!strcmp(a, "--warmup") && v && parse_int(v, 0, 100, &x))
+            o->warmup = (int32_t)x;
+        else if (!strcmp(a, "--chunk") && v && parse_int(v, 0, INT32_MAX, &x))
+            o->chunk = (int32_t)x;
+        else if (!strcmp(a, "--threads") && v && parse_int(v, 1, 4096, &x))
+            o->threads = (int32_t)x;
+        else if (!strcmp(a, "--seed") && v && parse_int(v, 0, INT64_MAX, &x))
+            o->seed = (uint64_t)x;
+        else if (!strcmp(a, "--json") && v)
+            o->json = v;
+        else if (!strcmp(a, "--f32"))
+            o->f32 = true, takes = false;
+        else if (a[0] != '-' && !o->model)
+            o->model = a, takes = false;
+        else
+            ok = false;
+        if (!ok) {
+            fprintf(stderr, "athanor bench: bad argument %s%s%s\n", a, v && takes ? " " : "", v && takes ? v : "");
+            return ATH_EXIT_USAGE;
+        }
+        if (takes)
+            i++;
+    }
+    if (!o->model) {
+        ath_cmd_bench_usage(stderr);
+        return ATH_EXIT_USAGE;
+    }
+    return ATH_EXIT_OK;
+}
+
+int ath_cmd_bench(ath_arena *a, int argc, char **argv)
+{
+    options o;
+    int rc = parse(argc, argv, &o);
+    if (rc != ATH_EXIT_OK)
+        return rc < 0 ? ATH_EXIT_OK : rc;
+    bench b = {.greedy = {.temperature = 0, .top_k = 0, .top_p = 1, .min_p = 0}};
+    ath_arena scratch;
+    ath_arena_init(&scratch, 0);
+    b.scratch = &scratch;
+
+    /* the largest context a test needs */
+    int64_t ctx = 1;
+    for (int32_t i = 0; i < o.n_prompts; i++)
+        ctx = o.prompts[i] + 1 > ctx ? o.prompts[i] + 1 : ctx;
+    for (int32_t i = 0; o.gen > 0 && i < o.n_depths; i++)
+        ctx = o.depths[i] + o.gen + 1 > ctx ? o.depths[i] + o.gen + 1 : ctx;
+    const ath_dtype act = o.f32 ? ATH_DTYPE_F32 : ATH_DTYPE_BF16;
+
+    ath_status st = ath_model_open(&b.m, a, o.model);
+    if (st == ATH_OK) {
+        st = ath_pool_init(&b.pool, o.threads ? o.threads : ath_pool_default_threads(), a);
+        b.pool_open = st == ATH_OK;
+    }
+    if (st == ATH_OK)
+        st = ath_state_init(&b.st, &b.m, act, (int32_t)ctx, a);
+    if (st == ATH_OK && o.gen > 0 && o.n_depths > 0)
+        st = ath_state_init(&b.snap, &b.m, act, (int32_t)ctx, a);
+    if (st == ATH_OK) {
+        float *lg = ath_arena_alloc(a, (size_t)b.m.vocab_size * sizeof(float), 64);
+        b.ids = ath_arena_alloc(a, (size_t)ctx * sizeof *b.ids, 64);
+        st = lg && b.ids ? ath_tensor_init(&b.logits, ATH_DTYPE_F32, 2, (int64_t[]){1, b.m.vocab_size}, lg,
+                                           ATH_TIER_RAM)
+                         : ATH_ERR_NOMEM;
+        ath_rng rng;
+        ath_rng_init(&rng, o.seed);
+        for (int64_t i = 0; st == ATH_OK && i < ctx; i++)
+            b.ids[i] = (int32_t)(ath_rng_u64(&rng) % (uint64_t)b.m.vocab_size);
+    }
+
+    result *res = ath_arena_zalloc(a, sizeof *res * (size_t)(MAX_LIST * 2), _Alignof(result));
+    int32_t n_res = 0;
+    if (st == ATH_OK && !res)
+        st = ATH_ERR_NOMEM;
+    if (st == ATH_OK)
+        printf("athanor bench: %s on the CPU, %d threads, %s activations, context %lld, %d runs after %d "
+               "warm-up\n",
+               b.m.family->name, ath_pool_threads(&b.pool), o.f32 ? "f32" : "bf16", (long long)ctx, o.reps,
+               o.warmup);
+    for (int32_t i = 0; st == ATH_OK && i < o.n_prompts; i++) {
+        result *r = &res[n_res++];
+        r->n = o.prompts[i];
+        snprintf(r->name, sizeof r->name, "pp%lld", (long long)r->n);
+        st = run_test(&b, &o, r);
+    }
+    for (int32_t i = 0; st == ATH_OK && o.gen > 0 && i < o.n_depths; i++) {
+        result *r = &res[n_res++];
+        r->n = o.gen, r->depth = o.depths[i], r->decode = true;
+        snprintf(r->name, sizeof r->name, "tg%d@d%lld", o.gen, (long long)r->depth);
+        st = run_test(&b, &o, r);
+    }
+    if (st == ATH_OK && o.json)
+        st = write_report(&b, &o, res, n_res, a);
+    if (st == ATH_OK && o.json)
+        printf("report: %s\n", o.json);
+
+    if (b.pool_open)
+        ath_pool_free(&b.pool);
+    ath_model_close(&b.m);
+    ath_arena_free(&scratch);
+    if (st != ATH_OK) {
+        fprintf(stderr, "athanor bench: %s\n", ath_status_str(st));
+        return ATH_EXIT_FAILURE;
+    }
+    return ATH_EXIT_OK;
+}
