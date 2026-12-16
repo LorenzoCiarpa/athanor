@@ -330,11 +330,15 @@ static void run_matmul(ctx *c)
     NEED(x, w, y);
     RUN(ath_matmul_ref(x, w, y));
     compare(c, "out", y);
-    /* the fast path, which the forward pass uses: the same bits */
-    ath_tensor *yf = new_tensor(c, y->dtype, y);
-    RUN(ath_matmul_fast(x, w, yf, c->pool));
-    if (memcmp(y->data, yf->data, ath_tensor_nbytes(y)) != 0)
-        fail(c, "ath_matmul_fast differs from ath_matmul_ref");
+    /* the fast paths, which the forward pass uses: the same bits (the rows
+     * path without scratch, the tiles path with it on a CPU with AVX-512) */
+    for (int v = 0; v < 2; v++) {
+        ath_tensor *yf = new_tensor(c, y->dtype, y);
+        RUN(ath_matmul_fast(x, w, yf, c->pool, v ? c->a : NULL));
+        if (memcmp(y->data, yf->data, ath_tensor_nbytes(y)) != 0)
+            fail(c, v ? "ath_matmul_fast (tiles) differs from ath_matmul_ref"
+                      : "ath_matmul_fast (rows) differs from ath_matmul_ref");
+    }
 }
 
 static void run_rmsnorm(ctx *c)

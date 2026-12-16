@@ -183,14 +183,18 @@ ATH_TEST(matmul_small)
     ATH_EXPECT_STATUS(ath_matmul_ref(&x3, &w2, &o2), ATH_ERR_INVALID_ARG);
 }
 
-/* The fast path sums in the reference's order: the same bits for every dtype
+/* The fast paths sum in the reference's order: the same bits for every dtype
  * combination, on one thread or several, with and without a last partial
- * block of outputs. f32 inputs would expose a fused multiply-add, whose
- * single rounding differs from the reference's two. */
+ * block of outputs or tile of rows. Without a scratch arena the rows path
+ * runs; with one, from 8 rows of x on a CPU with AVX-512, the tiles path.
+ * f32 inputs would expose a fused multiply-add, whose single rounding
+ * differs from the reference's two. */
 ATH_TEST(matmul_fast_same_bits)
 {
     static const int64_t shapes[][3] = {   /* N, M, K */
-        {1, 1, 1}, {1, 7, 5}, {1, 8, 33}, {2, 9, 16}, {5, 64, 64}, {1, 1029, 512}, {3, 300, 1000},
+        {1, 1, 1},   {1, 7, 5},     {1, 8, 33},     {2, 9, 16},   {5, 64, 64},     {1, 1029, 512},
+        {3, 300, 1000}, {8, 16, 7}, {17, 33, 100}, {40, 64, 513}, {16, 48, 1024}, {33, 1029, 64},
+        {100, 300, 1000},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
@@ -199,26 +203,25 @@ ATH_TEST(matmul_fast_same_bits)
             ath_tensor x = random_tensor(dt[c & 1], 2, (const int64_t[]){N, K});
             ath_tensor w = random_tensor(dt[(c >> 1) & 1], 2, (const int64_t[]){M, K});
             ath_tensor ref = mk(dt[c >> 2], 2, (const int64_t[]){N, M}, NULL);
-            ath_tensor one = mk(dt[c >> 2], 2, (const int64_t[]){N, M}, NULL);
-            ath_tensor many = mk(dt[c >> 2], 2, (const int64_t[]){N, M}, NULL);
             ATH_EXPECT_OK(ath_matmul_ref(&x, &w, &ref));
-            ATH_EXPECT_OK(ath_matmul_fast(&x, &w, &one, NULL));
-            ATH_EXPECT_OK(ath_matmul_fast(&x, &w, &many, &pool));
-            ATH_EXPECT(same_bits(&ref, &one));
-            ATH_EXPECT(same_bits(&ref, &many));
+            for (int v = 0; v < 4; v++) {   /* pool or not, scratch or not */
+                ath_tensor out = mk(dt[c >> 2], 2, (const int64_t[]){N, M}, NULL);
+                ATH_EXPECT_OK(ath_matmul_fast(&x, &w, &out, v & 1 ? &pool : NULL, v & 2 ? &arena : NULL));
+                ATH_EXPECT(same_bits(&ref, &out));
+            }
         }
 
     /* the arguments are checked as in the reference */
     ath_tensor x = F(SHAPE(2, 3), NULL), w = F(SHAPE(4, 3), NULL), out = F(SHAPE(2, 4), NULL);
-    ATH_EXPECT_OK(ath_matmul_fast(&x, &w, &out, &pool));
-    ATH_EXPECT_STATUS(ath_matmul_fast(NULL, &w, &out, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_OK(ath_matmul_fast(&x, &w, &out, &pool, &arena));
+    ATH_EXPECT_STATUS(ath_matmul_fast(NULL, &w, &out, &pool, &arena), ATH_ERR_INVALID_ARG);
     ath_tensor bad = F(SHAPE(4, 2), NULL);
-    ATH_EXPECT_STATUS(ath_matmul_fast(&x, &bad, &out, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_matmul_fast(&x, &bad, &out, &pool, &arena), ATH_ERR_INVALID_ARG);
     ath_tensor xi = Z(ATH_DTYPE_I32, SHAPE(2, 3));
-    ATH_EXPECT_STATUS(ath_matmul_fast(&xi, &w, &out, &pool), ATH_ERR_TYPE);
+    ATH_EXPECT_STATUS(ath_matmul_fast(&xi, &w, &out, &pool, &arena), ATH_ERR_TYPE);
     ath_tensor xv = x;
     xv.tier = ATH_TIER_VRAM;
-    ATH_EXPECT_STATUS(ath_matmul_fast(&xv, &w, &out, &pool), ATH_ERR_UNSUPPORTED);
+    ATH_EXPECT_STATUS(ath_matmul_fast(&xv, &w, &out, &pool, &arena), ATH_ERR_UNSUPPORTED);
 }
 
 /* ---- norms ------------------------------------------------------------------- */
@@ -465,15 +468,21 @@ ATH_TEST(conv_streaming)
 
 /* ---- Gated DeltaNet ------------------------------------------------------------------ */
 
-/* The fast path computes every (query, head) pair with the reference's
- * function: the same bits for every dtype, on one thread or several, for a
- * prompt, a prompt after a cache, a single query, and grouped heads. The
- * larger shapes pass the threshold below which the pool is not woken. */
+/* The fast paths compute every (query, head) pair with the reference's
+ * arithmetic: the same bits for every dtype, on one thread or several, for
+ * a prompt, a prompt after a cache, a single query, and grouped heads.
+ * Without a scratch arena every pair runs through the reference's function;
+ * with one, from 16 queries on a CPU with AVX-512 and dv a multiple of 16,
+ * the tiles path (partial blocks and key tiles, several chunks of keys, the
+ * model's head sizes). The larger shapes pass the threshold below which the
+ * pool is not woken. */
 ATH_TEST(attn_fast_same_bits)
 {
     static const int64_t shapes[][6] = {   /* T, S, nh, nkv, d, dv */
-        {1, 1, 1, 1, 4, 4}, {1, 9, 4, 2, 8, 8}, {5, 5, 4, 1, 8, 6}, {37, 50, 8, 2, 16, 16},
-        {70, 70, 8, 2, 64, 64}, {16, 400, 4, 4, 32, 24},
+        {1, 1, 1, 1, 4, 4},      {1, 9, 4, 2, 8, 8},        {5, 5, 4, 1, 8, 6},
+        {37, 50, 8, 2, 16, 16},  {70, 70, 8, 2, 64, 64},    {16, 400, 4, 4, 32, 24},
+        {33, 300, 8, 2, 256, 256}, {20, 20, 4, 2, 32, 128}, {17, 17, 2, 1, 512, 48},
+        {40, 1000, 2, 1, 64, 32},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
@@ -484,21 +493,20 @@ ATH_TEST(attn_fast_same_bits)
             ath_tensor k = random_tensor(dt[c & 1], 3, (const int64_t[]){S, nkv, d});
             ath_tensor v = random_tensor(dt[c & 1], 3, (const int64_t[]){S, nkv, dv});
             ath_tensor ref = mk(dt[c >> 1], 3, (const int64_t[]){T, nh, dv}, NULL);
-            ath_tensor one = mk(dt[c >> 1], 3, (const int64_t[]){T, nh, dv}, NULL);
-            ath_tensor many = mk(dt[c >> 1], 3, (const int64_t[]){T, nh, dv}, NULL);
             ATH_EXPECT_OK(ath_attn_ref(&q, &k, &v, 0.3f, &ref));
-            ATH_EXPECT_OK(ath_attn_fast(&q, &k, &v, 0.3f, &one, NULL));
-            ATH_EXPECT_OK(ath_attn_fast(&q, &k, &v, 0.3f, &many, &pool));
-            ATH_EXPECT(same_bits(&ref, &one));
-            ATH_EXPECT(same_bits(&ref, &many));
+            for (int w = 0; w < 4; w++) {   /* pool or not, scratch or not */
+                ath_tensor out = mk(dt[c >> 1], 3, (const int64_t[]){T, nh, dv}, NULL);
+                ATH_EXPECT_OK(ath_attn_fast(&q, &k, &v, 0.3f, &out, w & 1 ? &pool : NULL, w & 2 ? &arena : NULL));
+                ATH_EXPECT(same_bits(&ref, &out));
+            }
         }
 
     /* the arguments are checked as in the reference */
     ath_tensor q = F(SHAPE(2, 2, 4), NULL), k = F(SHAPE(3, 1, 4), NULL), out = F(SHAPE(2, 2, 4), NULL);
-    ATH_EXPECT_OK(ath_attn_fast(&q, &k, &k, 1.0f, &out, &pool));
-    ATH_EXPECT_STATUS(ath_attn_fast(NULL, &k, &k, 1.0f, &out, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_OK(ath_attn_fast(&q, &k, &k, 1.0f, &out, &pool, &arena));
+    ATH_EXPECT_STATUS(ath_attn_fast(NULL, &k, &k, 1.0f, &out, &pool, &arena), ATH_ERR_INVALID_ARG);
     ath_tensor late = F(SHAPE(1, 1, 4), NULL);   /* fewer keys than queries */
-    ATH_EXPECT_STATUS(ath_attn_fast(&q, &late, &late, 1.0f, &out, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_attn_fast(&q, &late, &late, 1.0f, &out, &pool, &arena), ATH_ERR_INVALID_ARG);
 }
 
 ATH_TEST(gdn_gates_hand)
@@ -595,6 +603,7 @@ ATH_TEST(gdn_fast_same_bits)
 {
     static const int64_t shapes[][5] = {   /* T, nk, nv, dk, dv */
         {1, 1, 1, 4, 3}, {5, 2, 4, 4, 3}, {20, 4, 8, 32, 32}, {3, 2, 6, 64, 64}, {1, 16, 16, 128, 128},
+        {40, 2, 4, 128, 48},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)

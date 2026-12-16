@@ -132,8 +132,16 @@ ath_status ath_gdn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tenso
 
 /* ---- ath_gdn_fast ------------------------------------------------------------
  *
- * One task per value head. The heads cost the same, so the tasks are even;
- * a head's tokens stay in order on one thread, as the recurrence needs.
+ * Without AVX-512: one task per value head. The heads cost the same, so the
+ * tasks are even; a head's tokens stay in order on one thread, as the
+ * recurrence needs.
+ *
+ * With AVX-512 (step C2), and dv a multiple of 16: one task per value head
+ * and block of 16 columns of its state. Columns never interact, at any
+ * token, so a block runs every token of the sequence on its own, with the
+ * reference's arithmetic for each column (run_head) in the 16 lanes of a
+ * register: the same operations in the same order, so the same bits. The
+ * block's 16 columns of S (dk × 64 bytes) stay in L1 for the whole sequence.
  */
 
 /* Multiply-adds below which waking the pool costs more than it saves (the
@@ -146,6 +154,76 @@ static void task(void *ctx, int32_t h, int32_t n)
     run_head(ctx, h);
 }
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#define HAVE_COLS 1
+
+enum { COLS = 16, COLS_MAX_DK = 512 };
+
+/* Columns c0 .. c0 + 15 of value head h over every token: run_head's
+ * arithmetic, one column per lane. */
+__attribute__((target("avx512f")))
+static void run_cols(const job *j, int64_t h, int64_t c0)
+{
+    const ath_tensor *q = j->q, *k = j->k, *v = j->v, *g = j->g, *beta = j->beta, *out = j->out;
+    const int64_t nk = j->nk, dk = j->dk, nv = j->nv, dv = j->dv;
+    const int64_t group = nv / nk;
+    float *S = (float *)j->state->data + h * dk * dv + c0;
+    float kf[COLS_MAX_DK], qs[COLS_MAX_DK];
+    _Alignas(64) float buf[COLS];
+    for (int64_t t = 0; t < j->T; t++) {
+        const int64_t qk = (t * nk + h / group) * dk;
+        const int64_t vb = (t * nv + h) * dv + c0;
+        const __m512 alpha = _mm512_set1_ps(expf(ld(g, t * nv + h)));
+        const __m512 b = _mm512_set1_ps(ld(beta, t * nv + h));
+        for (int64_t i = 0; i < dk; i++) {
+            kf[i] = ld(k, qk + i);
+            qs[i] = ld(q, qk + i) * j->q_scale;
+        }
+        __m512 u = _mm512_setzero_ps();
+        for (int64_t i = 0; i < dk; i++) {
+            const __m512 si = _mm512_mul_ps(_mm512_loadu_ps(S + i * dv), alpha);
+            _mm512_storeu_ps(S + i * dv, si);
+            u = _mm512_add_ps(u, _mm512_mul_ps(si, _mm512_set1_ps(kf[i])));
+        }
+        for (int l = 0; l < COLS; l++)
+            buf[l] = ld(v, vb + l);
+        const __m512 delta = _mm512_mul_ps(_mm512_sub_ps(_mm512_load_ps(buf), u), b);
+        __m512 o = _mm512_setzero_ps();
+        for (int64_t i = 0; i < dk; i++) {
+            const __m512 si =
+                _mm512_add_ps(_mm512_loadu_ps(S + i * dv), _mm512_mul_ps(_mm512_set1_ps(kf[i]), delta));
+            _mm512_storeu_ps(S + i * dv, si);
+            o = _mm512_add_ps(o, _mm512_mul_ps(si, _mm512_set1_ps(qs[i])));
+        }
+        _mm512_store_ps(buf, o);
+        for (int l = 0; l < COLS; l++)
+            st(out, vb + l, buf[l]);
+    }
+}
+
+static void cols_task(void *ctx, int32_t t, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    const int64_t blocks = j->dv / COLS;
+    run_cols(j, t / blocks, (t % blocks) * COLS);
+}
+
+static bool cols_available(void)
+{
+    static atomic_int avail = -1;   /* computed once: the same answer every time */
+    int a = atomic_load_explicit(&avail, memory_order_relaxed);
+    if (a < 0) {
+        a = __builtin_cpu_supports("avx512f") && !getenv("ATH_NO_AVX512");
+        atomic_store_explicit(&avail, a, memory_order_relaxed);
+    }
+    return a;
+}
+#endif
+
 ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                         const ath_tensor *g, const ath_tensor *beta, float q_scale,
                         ath_tensor *state, ath_tensor *out, ath_pool *pool)
@@ -155,6 +233,12 @@ ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tens
     /* per token and head, about 4 dk dv multiply-adds */
     if ((double)j.T * (double)j.nv * 4.0 * (double)j.dk * (double)j.dv < MIN_WORK_PER_RUN)
         pool = NULL;
+#ifdef HAVE_COLS
+    if (j.dv % COLS == 0 && j.dk <= COLS_MAX_DK && cols_available()) {
+        ath_pool_run(pool, (int32_t)(j.nv * (j.dv / COLS)), cols_task, &j);
+        return ATH_OK;
+    }
+#endif
     ath_pool_run(pool, (int32_t)j.nv, task, &j);
     return ATH_OK;
 }

@@ -57,9 +57,13 @@ ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *
 
 /* The same contract and the same bits as ath_matmul_ref, faster: several
  * outputs at a time per thread, spread over the threads of pool (NULL: the
- * calling thread only). The CPU forward pass uses it; src/ops/README.md,
- * Fast CPU paths. */
-ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *out, ath_pool *pool);
+ * calling thread only). With a scratch arena, on a CPU with AVX-512 and at
+ * least 8 rows of x, tiles of 16 rows × 16 outputs in vector registers,
+ * packed in scratch and released before returning (NULL: never). The CPU
+ * forward pass uses it; src/ops/README.md, Fast CPU paths. ATH_NO_AVX512=1
+ * in the environment turns the vector path off. */
+ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *out, ath_pool *pool,
+                           ath_arena *scratch);
 
 /* ---- norm.c ---------------------------------------------------------------- */
 
@@ -122,9 +126,13 @@ ath_status ath_attn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tens
 
 /* The same contract and the same bits as ath_attn_ref, with the (query,
  * head) pairs spread over the threads of pool (NULL: the calling thread
- * only). The CPU forward pass uses it; src/ops/README.md, Fast CPU paths. */
+ * only). With a scratch arena, on a CPU with AVX-512 and at least 16
+ * queries, blocks of 16 queries in the lanes of vector registers, with keys
+ * and values converted to fp32 in scratch and released before returning
+ * (NULL: never). The CPU forward pass uses it; src/ops/README.md, Fast CPU
+ * paths. ATH_NO_AVX512=1 in the environment turns the vector path off. */
 ath_status ath_attn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, float scale,
-                         ath_tensor *out, ath_pool *pool);
+                         ath_tensor *out, ath_pool *pool, ath_arena *scratch);
 
 /* ---- conv.c ---------------------------------------------------------------- */
 

@@ -25,7 +25,9 @@ typedef struct {
     const ath_tensor *q, *k, *v, *out;
     float             scale;
     int64_t           T, S, nh, nkv, d, dv;
-    int64_t           blocks;   /* ath_attn_fast: ceil(T / QBLOCK) */
+    int64_t           blocks;   /* ath_attn_fast: ceil(T / QBLOCK)                         */
+    float            *kt;       /* tiles path: keys, [nkv][ceil(S / 16)][d][16], fp32       */
+    float            *v32;      /* tiles path: values, [nkv][S][dv], fp32                   */
 } job;
 
 static ath_status check(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, float scale,
@@ -125,8 +127,208 @@ static void task(void *ctx, int32_t i, int32_t n)
         attend(j, t, h);
 }
 
+/* ---- the tiles path (AVX-512, step C2) ------------------------------------------
+ *
+ * The same tasks, a head over a block of 16 queries, with the 16 queries in
+ * the lanes of a register. A score is Σ_i q[i] k[i] in order of i, then
+ * times the scale, as in attend(); a tile of 16 keys × 16 queries keeps 16
+ * scores per register and 16 registers, each lane one chain, like the
+ * matmul's tiles. The two passes are attend()'s: the largest score per
+ * query (compare and blend, which is `if (s > max) max = s`), then per key
+ * in order e = expf(s · scale − max) with libm's expf, one lane at a time,
+ * sum += e and acc += e · v. The second pass runs in chunks of 256 keys:
+ * the chunk's scores again, their e, then each query's acc over the chunk
+ * (dv / 16 registers). A lane sees only the keys of its query (causal), and
+ * a lane past the last query sees none.
+ *
+ * Keys and values are converted to fp32 once per call, in scratch: the keys
+ * as tiles of 16 keys interleaved by i (a key tile's value of i is one
+ * 64-byte line, so a register multiplies by a broadcast of each), the
+ * values as rows per kv head. A call with fewer than 16 queries (decode)
+ * takes the path above: its conversion would cost more than its scores.
+ */
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#define HAVE_TILES 1
+
+enum { KTILE = 16, KCHUNK = 256, TILES_MAX_D = 512, TILES_MAX_DV = 256 };
+
+static void pack_kv_task(void *ctx, int32_t t, int32_t n)
+{
+    const job *j = ctx;
+    const int64_t d = j->d, dv = j->dv, nkv = j->nkv, S = j->S;
+    const int64_t ktiles = (S + KTILE - 1) / KTILE, units = nkv * ktiles;
+    for (int64_t u = units * t / n; u < units * (t + 1) / n; u++) {
+        const int64_t kh = u / ktiles, k0 = (u % ktiles) * KTILE;
+        float *dst = j->kt + (size_t)(u * d * KTILE);
+        for (int64_t jj = 0; jj < KTILE; jj++) {
+            const int64_t key = k0 + jj;
+            for (int64_t i = 0; i < d; i++)
+                dst[i * KTILE + jj] = key < S ? ld(j->k, (key * nkv + kh) * d + i) : 0.0f;
+            if (key < S)
+                for (int64_t i = 0; i < dv; i++)
+                    j->v32[(size_t)((kh * S + key) * dv + i)] = ld(j->v, (key * nkv + kh) * dv + i);
+        }
+    }
+}
+
+/* acc[jj], lane l: Σ_i qp[i][l] · kt[i][jj], in order of i. */
+__attribute__((target("avx512f"), always_inline))
+static inline void score_tile(const float *qp, const float *kt, int64_t d, __m512 *acc)
+{
+#pragma GCC unroll 16
+    for (int jj = 0; jj < KTILE; jj++)
+        acc[jj] = _mm512_setzero_ps();
+    for (int64_t i = 0; i < d; i++) {
+        const __m512 qv = _mm512_load_ps(qp + i * QBLOCK);
+        const float *ki = kt + i * KTILE;
+#pragma GCC unroll 16
+        for (int jj = 0; jj < KTILE; jj++)
+            acc[jj] = _mm512_add_ps(acc[jj], _mm512_mul_ps(qv, _mm512_set1_ps(ki[jj])));
+    }
+}
+
+/* Lanes that see key: queries t0 + l with l >= key − first (first: the last
+ * key of query t0), and l < nq. */
+static inline __mmask16 sees(int64_t key, int64_t first, uint32_t nqmask)
+{
+    const int64_t off = key - first;
+    return (__mmask16)(off <= 0 ? nqmask : off >= 16 ? 0u : (0xffffu << off) & nqmask);
+}
+
+/* acc_l += e · v over keys k0 .. k1 (inclusive) for one query; nvec = dv / 16
+ * registers, a constant where it is called so that acc stays in registers. */
+__attribute__((target("avx512f"), always_inline))
+static inline void pv_lane(float *acc_l, const float *e, int64_t l, const float *v, int64_t dv, int64_t k0,
+                           int64_t k1, int64_t key0, const int nvec)
+{
+    __m512 a[TILES_MAX_DV / 16];
+    for (int vi = 0; vi < nvec; vi++)
+        a[vi] = _mm512_load_ps(acc_l + vi * 16);
+    for (int64_t key = k0; key <= k1; key++) {
+        const __m512 ev = _mm512_set1_ps(e[(key - key0) * QBLOCK + l]);
+        const float *vr = v + key * dv;
+        for (int vi = 0; vi < nvec; vi++)
+            a[vi] = _mm512_add_ps(a[vi], _mm512_mul_ps(ev, _mm512_loadu_ps(vr + vi * 16)));
+    }
+    for (int vi = 0; vi < nvec; vi++)
+        _mm512_store_ps(acc_l + vi * 16, a[vi]);
+}
+
+__attribute__((target("avx512f")))
+static void attend_tiles(const job *j, int64_t b, int64_t h)
+{
+    const int64_t d = j->d, dv = j->dv, nh = j->nh, kh = h / (nh / j->nkv);
+    const int64_t t0 = b * QBLOCK, nq = j->T - t0 < QBLOCK ? j->T - t0 : QBLOCK;
+    const int64_t first = j->S - j->T + t0, last_max = first + nq - 1;
+    const uint32_t nqmask = (1u << nq) - 1u;
+    const float *kt = j->kt + (size_t)(kh * ((j->S + KTILE - 1) / KTILE) * d * KTILE);
+    const float *v = j->v32 + (size_t)(kh * j->S * dv);
+    _Alignas(64) float qp[TILES_MAX_D * QBLOCK];
+    _Alignas(64) float e[KCHUNK * QBLOCK];
+    _Alignas(64) float acc[QBLOCK * TILES_MAX_DV];
+    _Alignas(64) float x[QBLOCK];
+    float sum[QBLOCK] = {0};
+    for (int64_t i = 0; i < d; i++)
+        for (int64_t l = 0; l < QBLOCK; l++)
+            qp[i * QBLOCK + l] = l < nq ? ld(j->q, ((t0 + l) * nh + h) * d + i) : 0.0f;
+    const __m512 scale = _mm512_set1_ps(j->scale);
+
+    /* the largest score of each query */
+    __m512 maxv = _mm512_set1_ps(-INFINITY);
+    for (int64_t k0 = 0; k0 <= last_max; k0 += KTILE) {
+        __m512 s[KTILE];
+        score_tile(qp, kt + k0 * d, d, s);
+#pragma GCC unroll 16
+        for (int jj = 0; jj < KTILE; jj++) {
+            const __m512 sv = _mm512_mul_ps(s[jj], scale);
+            const __mmask16 gt = _mm512_mask_cmp_ps_mask(sees(k0 + jj, first, nqmask), sv, maxv, _CMP_GT_OQ);
+            maxv = _mm512_mask_mov_ps(maxv, gt, sv);
+        }
+    }
+
+    /* e = exp(s · scale − max), their sum and the weighted sum of the values */
+    for (int64_t i = 0; i < nq * dv; i++)
+        acc[i] = 0.0f;
+    for (int64_t key0 = 0; key0 <= last_max; key0 += KCHUNK) {
+        const int64_t kend = key0 + KCHUNK - 1 < last_max ? key0 + KCHUNK - 1 : last_max;
+        for (int64_t k0 = key0; k0 <= kend; k0 += KTILE) {
+            __m512 s[KTILE];
+            score_tile(qp, kt + k0 * d, d, s);
+            for (int jj = 0; jj < KTILE; jj++) {
+                const __mmask16 m = sees(k0 + jj, first, nqmask);
+                if (!m)
+                    continue;
+                _mm512_store_ps(x, _mm512_sub_ps(_mm512_mul_ps(s[jj], scale), maxv));
+                for (int l = 0; l < QBLOCK; l++)
+                    if (m >> l & 1u) {
+                        const float ev = expf(x[l]);
+                        sum[l] += ev;
+                        e[(k0 + jj - key0) * QBLOCK + l] = ev;
+                    }
+            }
+        }
+        for (int64_t l = 0; l < nq; l++) {
+            const int64_t k1 = first + l < kend ? first + l : kend;
+            if (k1 < key0)
+                continue;
+            float *acc_l = acc + l * dv;
+            if (dv == 256)
+                pv_lane(acc_l, e, l, v, dv, key0, k1, key0, 16);
+            else if (dv == 128)
+                pv_lane(acc_l, e, l, v, dv, key0, k1, key0, 8);
+            else
+                pv_lane(acc_l, e, l, v, dv, key0, k1, key0, (int)(dv / 16));
+        }
+    }
+    for (int64_t l = 0; l < nq; l++)
+        for (int64_t vi = 0; vi < dv; vi += 16) {
+            _mm512_store_ps(x, _mm512_div_ps(_mm512_load_ps(acc + l * dv + vi), _mm512_set1_ps(sum[l])));
+            for (int ii = 0; ii < 16; ii++)
+                st(j->out, ((t0 + l) * nh + h) * dv + vi + ii, x[ii]);
+        }
+}
+
+static void tiles_task(void *ctx, int32_t i, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    attend_tiles(j, j->blocks - 1 - i / j->nh, i % j->nh);
+}
+
+static bool tiles_available(void)
+{
+    static atomic_int avail = -1;   /* computed once: the same answer every time */
+    int a = atomic_load_explicit(&avail, memory_order_relaxed);
+    if (a < 0) {
+        a = __builtin_cpu_supports("avx512f") && !getenv("ATH_NO_AVX512");
+        atomic_store_explicit(&avail, a, memory_order_relaxed);
+    }
+    return a;
+}
+
+/* The tiles path, if it applies: true when it ran. */
+static bool run_tiles(job *j, ath_pool *pool, ath_arena *scratch)
+{
+    if (!scratch || j->T < QBLOCK || j->d > TILES_MAX_D || j->dv > TILES_MAX_DV || j->dv % 16 ||
+        !tiles_available())
+        return false;
+    const int64_t ktiles = (j->S + KTILE - 1) / KTILE;
+    j->kt = ath_arena_alloc(scratch, (size_t)(j->nkv * ktiles * j->d * KTILE) * sizeof(float), 64);
+    j->v32 = ath_arena_alloc(scratch, (size_t)(j->nkv * j->S * j->dv) * sizeof(float), 64);
+    if (!j->kt || !j->v32)
+        return false;
+    const int64_t units = j->nkv * ktiles, threads = ath_pool_threads(pool);
+    ath_pool_run(pool, (int32_t)(units < threads * 4 ? units : threads * 4), pack_kv_task, j);
+    ath_pool_run(pool, (int32_t)(j->blocks * j->nh), tiles_task, j);
+    return true;
+}
+#endif
+
 ath_status ath_attn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, float scale,
-                         ath_tensor *out, ath_pool *pool)
+                         ath_tensor *out, ath_pool *pool, ath_arena *scratch)
 {
     job j;
     ATH_CHECK(check(q, k, v, scale, out, &j));
@@ -137,6 +339,17 @@ ath_status ath_attn_fast(const ath_tensor *q, const ath_tensor *k, const ath_ten
     const double keys = (double)j.T * (double)(j.S - j.T) + 0.5 * (double)j.T * (double)(j.T + 1);
     if (keys * (double)j.nh * (double)(2 * j.d + j.dv) < MIN_WORK_PER_RUN)
         pool = NULL;
+#ifdef HAVE_TILES
+    if (scratch) {
+        const ath_arena_pos mark = ath_arena_mark(scratch);
+        const bool ran = run_tiles(&j, pool, scratch);
+        ath_arena_reset(scratch, mark);
+        if (ran)
+            return ATH_OK;
+    }
+#else
+    (void)scratch;
+#endif
     ath_pool_run(pool, (int32_t)(j.blocks * j.nh), task, &j);
     return ATH_OK;
 }
