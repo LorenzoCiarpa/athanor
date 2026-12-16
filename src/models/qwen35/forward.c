@@ -1,6 +1,7 @@
 /* forward.c: the Qwen3.5 forward pass, composed from the reference ops and
- * ath_matmul_fast, which gives the matmuls the same bits as ath_matmul_ref
- * on the threads of the caller's pool.
+ * the fast CPU paths, which give the same bits as their references on the
+ * threads of the caller's pool: ath_matmul_fast, ath_attn_fast (query and
+ * head pairs) and ath_gdn_fast (value heads).
  *
  * One call runs T tokens of one sequence at positions P … P + T − 1, where P
  * is the number of tokens the state has already seen: a whole prompt
@@ -44,7 +45,7 @@ typedef struct {
     const ath_qwen35_config *c;
     ath_state               *s;
     ath_arena               *a;
-    ath_pool                *pool;  /* threads for the matmuls, or NULL */
+    ath_pool                *pool;  /* threads for the fast paths, or NULL */
     ath_dtype                act;
     int64_t                  T;     /* tokens in this call            */
     int64_t                  P;     /* tokens before them (n_past)    */
@@ -146,7 +147,7 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     /* attention over positions 0 … S − 1, output gate, output projection */
     ath_tensor o, o_flat, gate_flat, og;
     ATH_CHECK(tmp(f, &o, act, 3, T, nh, hd));
-    ATH_CHECK(ath_attn_ref(&qr, &k_all, &v_all, (float)(1.0 / sqrt((double)hd)), &o));
+    ATH_CHECK(ath_attn_fast(&qr, &k_all, &v_all, (float)(1.0 / sqrt((double)hd)), &o, f->pool));
     ATH_CHECK(view(&o, &o_flat, 2, T, nh * hd, 0));
     ATH_CHECK(view(&gate, &gate_flat, 2, T, nh * hd, 0));
     ATH_CHECK(tmp(f, &og, act, 2, T, nh * hd, 0));
@@ -204,7 +205,7 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     ATH_CHECK(ath_gdn_gates_ref(&a, &b, &L->a_log->t, &L->dt_bias->t, &g, &beta));
     ATH_CHECK(wrap(&rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, nv, dk, dv));
     ATH_CHECK(tmp(f, &o, act, 3, T, nv, dv));
-    ATH_CHECK(ath_gdn_ref(&qn, &kn, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), &rec, &o));
+    ATH_CHECK(ath_gdn_fast(&qn, &kn, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), &rec, &o, f->pool));
 
     /* gated RMSNorm per value head, then the output projection */
     ath_tensor o_rows, z_rows, on, on_flat;
