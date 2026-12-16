@@ -72,6 +72,8 @@ make && make test                                  # 72 tests; the model tests n
 
 The tests that need a checkpoint or golden data read them from `ATH_MODEL_DIR` and `ATH_GOLDEN_DIR` (defaults `models/Qwen3.5-0.8B` and `tests/golden/data/qwen35-0.8b`) and are skipped when they are absent.
 
+A study guide in Italian, file by file and step by step, with the path of a message from `athanor chat` to the answer: [docs/GUIDA-CPU.md](docs/GUIDA-CPU.md).
+
 Reading order, one step at a time (`git log --oneline cpu-only` shows the commits of each step; the `step1-…` to `step5-…` branches end where each step ended):
 
 | Step | What it added | Where to read |
