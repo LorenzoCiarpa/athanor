@@ -103,8 +103,10 @@ typedef struct {
     int64_t           blocks;     /* rows path: ceil(M / CHAINS)                   */
     int64_t           tiles;      /* tiles path: ceil(N / TILE) tiles of x        */
     int64_t           panels;     /* tiles path: M / PANEL panels of weights      */
+    int64_t           group_tiles, groups;   /* tiles path: tiles per group, groups */
+    int64_t           pgroups;    /* tiles path: ranges of panels                 */
     float            *xp;         /* tiles path: x packed, [tiles][K][TILE]       */
-    float            *wp;         /* tiles path: one panel per task, [K][PANEL]   */
+    float            *wp;         /* tiles path: weights packed, [panels][K][PANEL] */
 } job;
 
 /* ---- the rows path --------------------------------------------------------- */
@@ -178,72 +180,148 @@ static int32_t tasks_for(const job *j, ath_pool *pool, int64_t units)
 
 enum { TILE = 16, PANEL = 16, TILE_MIN_ROWS = 8 };
 
+/* Bytes of packed x a group of tiles may take, so that the group and one
+ * panel of weights stay in a core's L2 (1 MB on Zen 5) while every panel of
+ * the task passes over the group. */
+#define GROUP_BYTES (512.0 * 1024.0)
+
+/* r[0 .. 15] transposed in place: lane c of r[i] becomes lane i of r[c]. */
+__attribute__((target("avx512f"), always_inline))
+static inline void transpose16(__m512 *r)
+{
+    __m512 t[16];
+    for (int i = 0; i < 16; i += 2) {   /* within each 128-bit lane: a0 b0 a1 b1, a2 b2 a3 b3 */
+        t[i] = _mm512_unpacklo_ps(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
+    }
+    for (int q = 0; q < 4; q++) {       /* r[4q + c]: rows 4q .. 4q + 3 of columns c, 4 + c, 8 + c, 12 + c */
+        r[4 * q + 0] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0x44);
+        r[4 * q + 1] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0xee);
+        r[4 * q + 2] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0x44);
+        r[4 * q + 3] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0xee);
+    }
+    for (int c = 0; c < 4; c++) {       /* the four row groups of column c, 4 + c, 8 + c, 12 + c */
+        const __m512 a = _mm512_shuffle_f32x4(r[c], r[4 + c], 0x88), b = _mm512_shuffle_f32x4(r[c], r[4 + c], 0xdd);
+        const __m512 e = _mm512_shuffle_f32x4(r[8 + c], r[12 + c], 0x88);
+        const __m512 f = _mm512_shuffle_f32x4(r[8 + c], r[12 + c], 0xdd);
+        t[c] = _mm512_shuffle_f32x4(a, e, 0x88);
+        t[8 + c] = _mm512_shuffle_f32x4(a, e, 0xdd);
+        t[4 + c] = _mm512_shuffle_f32x4(b, f, 0x88);
+        t[12 + c] = _mm512_shuffle_f32x4(b, f, 0xdd);
+    }
+    for (int i = 0; i < 16; i++)
+        r[i] = t[i];
+}
+
+/* dst[k * 16 + l] = t[row0 + l, k] in fp32 for l < rows, 0 for the rows
+ * past them: 16 rows of a [*, K] tensor interleaved by k. Converting bf16
+ * to fp32 is exact, so this is a copy. */
+__attribute__((target("avx512f")))
+static void pack16(const ath_tensor *t, int64_t row0, int64_t rows, int64_t K, float *dst)
+{
+    const bool bf16 = t->dtype == ATH_DTYPE_BF16;
+    int64_t k0 = 0;
+    for (; k0 + 16 <= K; k0 += 16) {
+        __m512 r[16];
+        for (int64_t l = 0; l < 16; l++) {
+            const int64_t e = (row0 + l) * K + k0;
+            if (l >= rows)
+                r[l] = _mm512_setzero_ps();
+            else if (bf16)
+                r[l] = _mm512_castsi512_ps(_mm512_slli_epi32(
+                    _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)((const uint16_t *)t->data + e))), 16));
+            else
+                r[l] = _mm512_loadu_ps((const float *)t->data + e);
+        }
+        transpose16(r);
+        for (int k = 0; k < 16; k++)
+            _mm512_store_ps(dst + (k0 + k) * 16, r[k]);
+    }
+    for (int64_t k = k0; k < K; k++)
+        for (int64_t l = 0; l < 16; l++)
+            dst[k * 16 + l] = l < rows ? ld(t, (row0 + l) * K + k) : 0.0f;
+}
+
 /* Tile t of x: rows 16t .. 16t + 15 as [K][16] fp32, rows past N zero. */
 static void pack_x_task(void *ctx, int32_t t, int32_t n)
 {
     const job *j = ctx;
-    const int64_t K = j->K;
     for (int64_t tile = j->tiles * t / n; tile < j->tiles * (t + 1) / n; tile++) {
-        float *dst = j->xp + (size_t)(tile * K * TILE);
         const int64_t r0 = tile * TILE;
-        for (int64_t l = 0; l < TILE; l++) {
-            if (r0 + l < j->N)
-                for (int64_t k = 0; k < K; k++)
-                    dst[k * TILE + l] = ld(j->x, (r0 + l) * K + k);
-            else
-                for (int64_t k = 0; k < K; k++)
-                    dst[k * TILE + l] = 0.0f;
-        }
+        pack16(j->x, r0, j->N - r0 < TILE ? j->N - r0 : TILE, j->K, j->xp + (size_t)(tile * j->K * TILE));
     }
 }
 
-/* Weight rows m0 .. m0 + 15 as [K][16] fp32. */
-static void pack_w(const job *j, int64_t m0, float *dst)
-{
-    const int64_t K = j->K;
-    for (int64_t i = 0; i < PANEL; i++)
-        for (int64_t k = 0; k < K; k++)
-            dst[k * PANEL + i] = ld(j->w, (m0 + i) * K + k);
-}
-
-/* res[jj * 16 + l] = Σ_k xp[k][l] · wp[k][jj], in order of k, for 16 rows l
- * and 16 outputs jj: lane l of acc[jj] is one chain. */
-__attribute__((target("avx512f")))
-static void tile_16x16(const float *xp, const float *wp, int64_t K, float *res)
-{
-    __m512 acc[PANEL];
-#pragma GCC unroll 16
-    for (int i = 0; i < PANEL; i++)
-        acc[i] = _mm512_setzero_ps();
-    for (int64_t k = 0; k < K; k++) {
-        const __m512 xv = _mm512_load_ps(xp + k * TILE);
-        const float *wk = wp + k * PANEL;
-#pragma GCC unroll 16
-        for (int i = 0; i < PANEL; i++)
-            acc[i] = _mm512_add_ps(acc[i], _mm512_mul_ps(xv, _mm512_set1_ps(wk[i])));
-    }
-#pragma GCC unroll 16
-    for (int i = 0; i < PANEL; i++)
-        _mm512_store_ps(res + i * TILE, acc[i]);
-}
-
-/* Task t of n: a contiguous range of panels, each packed into the task's
- * buffer and run against every tile of x. */
-static void tiles_task(void *ctx, int32_t t, int32_t n)
+/* Panel p of the weights: rows 16p .. 16p + 15 as [K][16] fp32. */
+static void pack_w_task(void *ctx, int32_t t, int32_t n)
 {
     const job *j = ctx;
+    for (int64_t p = j->panels * t / n; p < j->panels * (t + 1) / n; p++)
+        pack16(j->w, p * PANEL, PANEL, j->K, j->wp + (size_t)(p * j->K * PANEL));
+}
+
+/* acc[l], lane i: Σ_k wp[k][i] · xp[k][l], in order of k, for 16 outputs i
+ * and 16 rows l: one chain per lane, a rounded product (the reference's
+ * x · w: the product does not depend on the order of its factors) and a
+ * rounded sum. Lane i of acc[l] is out[row l, output i]: a register is 16
+ * consecutive outputs of one row. */
+__attribute__((target("avx512f"), always_inline))
+static inline void tile_16x16(const float *xp, const float *wp, int64_t K, __m512 *acc)
+{
+#pragma GCC unroll 16
+    for (int l = 0; l < TILE; l++)
+        acc[l] = _mm512_setzero_ps();
+    for (int64_t k = 0; k < K; k++) {
+        const __m512 wv = _mm512_load_ps(wp + k * PANEL);
+        const float *xk = xp + k * TILE;
+#pragma GCC unroll 16
+        for (int l = 0; l < TILE; l++)
+            acc[l] = _mm512_add_ps(acc[l], _mm512_mul_ps(wv, _mm512_set1_ps(xk[l])));
+    }
+}
+
+/* 16 fp32 values to bf16 at dst, as ath_f32_to_bf16 rounds them: to
+ * nearest, ties to even, every NaN to 0x7fc0. */
+__attribute__((target("avx512f"), always_inline))
+static inline void store_bf16(uint16_t *dst, __m512 v)
+{
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    __m512i r = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(lsb, _mm512_set1_epi32(0x7fff))), 16);
+    const __mmask16 nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff)),
+                                                  _mm512_set1_epi32(0x7f800000));
+    r = _mm512_mask_mov_epi32(r, nan, _mm512_set1_epi32(0x7fc0));
+    _mm256_storeu_si256((__m256i *)dst, _mm512_cvtepi32_epi16(r));
+}
+
+/* Task t of n: a group of tiles of x (they stay in L2) against a range of
+ * panels, each panel over every tile of the group. */
+__attribute__((target("avx512f")))
+static void tiles_task(void *ctx, int32_t t, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
     const int64_t K = j->K, M = j->M;
-    float *wp = j->wp + (size_t)t * (size_t)(K * PANEL);
-    _Alignas(64) float res[PANEL * TILE];
-    for (int64_t p = j->panels * t / n; p < j->panels * (t + 1) / n; p++) {
+    const int64_t g = t % j->groups, pg = t / j->groups;
+    const int64_t tile0 = g * j->group_tiles;
+    const int64_t tile1 = tile0 + j->group_tiles < j->tiles ? tile0 + j->group_tiles : j->tiles;
+    const int64_t p0 = j->panels * pg / j->pgroups, p1 = j->panels * (pg + 1) / j->pgroups;
+    for (int64_t p = p0; p < p1; p++) {
+        const float *wp = j->wp + (size_t)(p * K * PANEL);
         const int64_t m0 = p * PANEL;
-        pack_w(j, m0, wp);
-        for (int64_t tile = 0; tile < j->tiles; tile++) {
-            tile_16x16(j->xp + (size_t)(tile * K * TILE), wp, K, res);
+        for (int64_t tile = tile0; tile < tile1; tile++) {
+            __m512 acc[TILE];
+            tile_16x16(j->xp + (size_t)(tile * K * TILE), wp, K, acc);
             const int64_t r0 = tile * TILE, rows = j->N - r0 < TILE ? j->N - r0 : TILE;
-            for (int64_t l = 0; l < rows; l++)
-                for (int64_t i = 0; i < PANEL; i++)
-                    st(j->out, (r0 + l) * M + m0 + i, res[i * TILE + l]);
+            if (j->out->dtype == ATH_DTYPE_BF16) {
+                uint16_t *o = (uint16_t *)j->out->data + r0 * M + m0;
+                for (int64_t l = 0; l < rows; l++)
+                    store_bf16(o + l * M, acc[l]);
+            } else {
+                float *o = (float *)j->out->data + r0 * M + m0;
+                for (int64_t l = 0; l < rows; l++)
+                    _mm512_storeu_ps(o + l * M, acc[l]);
+            }
         }
     }
 }
@@ -266,14 +344,22 @@ static bool run_tiles(job *j, ath_pool *pool, ath_arena *scratch)
         return false;
     j->tiles = (j->N + TILE - 1) / TILE;
     j->panels = j->M / PANEL;
-    const int32_t n = tasks_for(j, pool, j->panels);
-    const size_t xp_n = (size_t)(j->tiles * j->K * TILE), wp_n = (size_t)n * (size_t)(j->K * PANEL);
-    j->xp = ath_arena_alloc(scratch, xp_n * sizeof(float), 64);
-    j->wp = ath_arena_alloc(scratch, wp_n * sizeof(float), 64);
+    j->xp = ath_arena_alloc(scratch, (size_t)(j->tiles * j->K * TILE) * sizeof(float), 64);
+    j->wp = ath_arena_alloc(scratch, (size_t)(j->panels * j->K * PANEL) * sizeof(float), 64);
     if (!j->xp || !j->wp)
         return false;
+    /* groups of tiles that fit GROUP_BYTES, and enough ranges of panels for
+     * TASKS_PER_THREAD tasks per thread */
+    const int64_t threads = ath_pool_threads(pool);
+    j->group_tiles = (int64_t)(GROUP_BYTES / (double)(j->K * TILE * (int64_t)sizeof(float)));
+    j->group_tiles = j->group_tiles < 1 ? 1 : j->group_tiles;
+    j->groups = (j->tiles + j->group_tiles - 1) / j->group_tiles;
+    const int64_t want = threads > 1 ? threads * TASKS_PER_THREAD : 1;
+    j->pgroups = (want + j->groups - 1) / j->groups;
+    j->pgroups = j->pgroups > j->panels ? j->panels : j->pgroups;
     ath_pool_run(pool, tasks_for(j, pool, j->tiles), pack_x_task, j);
-    ath_pool_run(pool, n, tiles_task, j);
+    ath_pool_run(pool, tasks_for(j, pool, j->panels), pack_w_task, j);
+    ath_pool_run(pool, (int32_t)(j->groups * j->pgroups), tiles_task, j);
     if (j->panels * PANEL < j->M)   /* the outputs past the last whole panel */
         one_at_a_time(j, j->panels * PANEL, j->M);
     return true;
