@@ -1,11 +1,17 @@
 /* threads.c: fixed pthread pool, fork and join. See threads.h.
  *
- * A run publishes (fn, ctx, n_tasks) under the mutex, bumps the generation
- * and wakes the workers; each worker runs its share, decrements `pending`
- * and goes back to sleep, and the last one wakes the caller. A worker
- * remembers the generation it last ran, so a wake-up without a new run (a
- * spurious one) puts it back to sleep. The caller waits until every worker
- * has finished before returning, so a worker can never miss a run.
+ * A run publishes (fn, ctx, n_tasks) under the mutex, resets the task
+ * counter, bumps the generation and wakes the workers. Every thread, the
+ * caller included, then takes tasks from the counter until none is left;
+ * each worker decrements `pending` and goes back to sleep, and the last one
+ * wakes the caller. A worker remembers the generation it last ran, so a
+ * wake-up without a new run (a spurious one) puts it back to sleep. The
+ * caller waits until every worker has finished before returning, so a
+ * worker can never miss a run, and a late one never takes a task of the
+ * next run.
+ *
+ * The counter needs no ordering of its own: the run's arguments reach the
+ * workers through the mutex, and their results reach the caller through it.
  */
 #include "core/threads.h"
 
@@ -18,10 +24,15 @@ struct ath_pool_worker {
     pthread_t thread;
 };
 
-static void run_share(ath_pool_fn fn, void *ctx, int32_t first, int32_t step, int32_t n_tasks)
+/* Take tasks from the counter until none is left. */
+static void run_tasks(ath_pool *p, ath_pool_fn fn, void *ctx, int32_t n_tasks)
 {
-    for (int32_t t = first; t < n_tasks; t += step)
+    for (;;) {
+        int32_t t = atomic_fetch_add_explicit(&p->next, 1, memory_order_relaxed);
+        if (t >= n_tasks)
+            return;
         fn(ctx, t, n_tasks);
+    }
 }
 
 static void *worker_main(void *arg)
@@ -40,7 +51,7 @@ static void *worker_main(void *arg)
         void *ctx = p->ctx;
         int32_t n_tasks = p->n_tasks;
         pthread_mutex_unlock(&p->mu);
-        run_share(fn, ctx, w->index, p->n_threads, n_tasks);
+        run_tasks(p, fn, ctx, n_tasks);
         pthread_mutex_lock(&p->mu);
         if (--p->pending == 0)
             pthread_cond_signal(&p->done);
@@ -127,7 +138,8 @@ void ath_pool_run(ath_pool *p, int32_t n_tasks, ath_pool_fn fn, void *ctx)
     if (!fn || n_tasks < 1)
         return;
     if (ath_pool_threads(p) == 1 || n_tasks == 1) {
-        run_share(fn, ctx, 0, 1, n_tasks);
+        for (int32_t t = 0; t < n_tasks; t++)
+            fn(ctx, t, n_tasks);
         return;
     }
     pthread_mutex_lock(&p->turn);
@@ -135,11 +147,12 @@ void ath_pool_run(ath_pool *p, int32_t n_tasks, ath_pool_fn fn, void *ctx)
     p->fn = fn;
     p->ctx = ctx;
     p->n_tasks = n_tasks;
+    atomic_store_explicit(&p->next, 0, memory_order_relaxed);
     p->pending = p->n_threads - 1;
     p->gen++;
     pthread_cond_broadcast(&p->wake);
     pthread_mutex_unlock(&p->mu);
-    run_share(fn, ctx, 0, p->n_threads, n_tasks);
+    run_tasks(p, fn, ctx, n_tasks);
     pthread_mutex_lock(&p->mu);
     while (p->pending > 0)
         pthread_cond_wait(&p->done, &p->mu);

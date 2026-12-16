@@ -2,10 +2,12 @@
  *
  * A pool of n threads is the calling thread plus n − 1 workers, started once.
  * ath_pool_run hands one function to all of them and returns when every task
- * has run (fork and join). Tasks are assigned statically: thread i runs tasks
- * i, i + n, i + 2n, ... and the caller is thread 0. The tasks of one run must
- * be independent of each other, so that which thread runs a task, and when,
- * never changes a result.
+ * has run (fork and join). Tasks are handed out in order of their index, each
+ * to the first thread that is free: a shared counter, so a thread that
+ * finishes early takes the next task and a slow thread (a core busy with
+ * something else) holds the run up by at most the task it is running. The
+ * caller works too. The tasks of one run must be independent of each other,
+ * so that which thread runs a task, and when, never changes a result.
  *
  *   ath_pool p;
  *   ATH_CHECK(ath_pool_init(&p, ath_pool_default_threads(), &arena));
@@ -22,6 +24,7 @@
 #include "core/arena.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 
 /* One task of a run: task in [0, n_tasks). */
 typedef void (*ath_pool_fn)(void *ctx, int32_t task, int32_t n_tasks);
@@ -42,6 +45,7 @@ typedef struct {
     ath_pool_fn      fn;
     void            *ctx;
     int32_t          n_tasks;
+    atomic_int       next;        /* the next task to hand out, taken without mu */
 } ath_pool;
 
 /* Number of online CPUs, at least 1: the default size of a pool. */
