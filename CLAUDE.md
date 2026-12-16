@@ -6,6 +6,5 @@ Quick reference:
 
 ```
 make && make test          # CPU build and tests
-make cuda && make test     # NVIDIA
 ./build/athanor inspect <model_dir>
 ```

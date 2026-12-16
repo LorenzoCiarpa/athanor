@@ -5,7 +5,6 @@
 #   make check-alloc  verify that inspect allocates only through arenas
 #   make golden     regenerate tests/golden/data from the reference implementation
 #   make DEBUG=1    -O0 -g, ATH_ASSERT enabled, address and UB sanitizers
-#   make cuda/hip   GPU builds (arrive in step 6 and step 11)
 #   make clean
 
 FAMILIES ?= qwen35
@@ -52,7 +51,7 @@ TOOL_OBJ := $(TOOL_SRC:%.c=$(BUILD)/obj/%.o)
 TESTS    := $(BUILD)/test_core $(BUILD)/test_model $(BUILD)/test_ops $(BUILD)/test_golden \
             $(BUILD)/test_forward $(BUILD)/test_text
 
-.PHONY: all cpu cuda hip test check-alloc golden clean FORCE
+.PHONY: all cpu test check-alloc golden clean FORCE
 .SECONDARY:
 .DEFAULT_GOAL := cpu
 
@@ -105,12 +104,6 @@ check-alloc: $(BUILD)/athanor
 golden:
 	$(GOLDEN_PYTHON) tests/golden/dump.py "$(ATH_MODEL_DIR)" --out "$(ATH_GOLDEN_DIR)"
 	$(GOLDEN_PYTHON) tests/golden/text.py "$(ATH_MODEL_DIR)" --out "$(ATH_GOLDEN_DIR)"
-
-cuda:
-	@echo "make cuda: the CUDA backend arrives in step 6 (docs/PLAN.md section 4)" >&2; exit 1
-
-hip:
-	@echo "make hip: the HIP backend arrives in step 11 (docs/PLAN.md section 4)" >&2; exit 1
 
 clean:
 	rm -rf build
