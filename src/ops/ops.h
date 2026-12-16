@@ -86,6 +86,16 @@ ath_status ath_rmsnorm_gated_ref(const ath_tensor *x, const ath_tensor *z, const
  * x, out [..., D]. */
 ath_status ath_l2norm_ref(const ath_tensor *x, float eps, ath_tensor *out);
 
+/* The _fast versions below have the contract and the bits of their _ref
+ * versions, with ranges of rows (or of channels, for the convolution) on the
+ * threads of pool (NULL: the calling thread only). The CPU forward pass uses
+ * them; src/ops/README.md, Fast CPU paths (step C2). */
+ath_status ath_rmsnorm_fast(const ath_tensor *x, const ath_tensor *w, float w_offset, float eps,
+                            ath_tensor *out, ath_pool *pool);
+ath_status ath_rmsnorm_gated_fast(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w,
+                                  float eps, ath_tensor *out, ath_pool *pool);
+ath_status ath_l2norm_fast(const ath_tensor *x, float eps, ath_tensor *out, ath_pool *pool);
+
 /* ---- rope.c ---------------------------------------------------------------- */
 
 /* Rotary position embedding, rotate-half convention, on the first rope_dim
@@ -100,6 +110,10 @@ ath_status ath_l2norm_ref(const ath_tensor *x, float eps, ath_tensor *out);
 ath_status ath_rope_ref(const ath_tensor *x, const ath_tensor *pos, int32_t rope_dim, float theta,
                         ath_tensor *out);
 
+/* As ath_rope_ref, tokens on the threads of pool (see the norms' _fast). */
+ath_status ath_rope_fast(const ath_tensor *x, const ath_tensor *pos, int32_t rope_dim, float theta,
+                         ath_tensor *out, ath_pool *pool);
+
 /* ---- act.c ----------------------------------------------------------------- */
 
 /* out = silu(gate) · up, elementwise. gate, up, out of the same shape. */
@@ -110,6 +124,12 @@ ath_status ath_sigmoid_mul_ref(const ath_tensor *x, const ath_tensor *gate, ath_
 
 /* out = a + b, elementwise. a, b, out of the same shape; out may alias a or b. */
 ath_status ath_add_ref(const ath_tensor *a, const ath_tensor *b, ath_tensor *out);
+
+/* As the _ref versions above, elements on the threads of pool (see the
+ * norms' _fast). */
+ath_status ath_swiglu_fast(const ath_tensor *gate, const ath_tensor *up, ath_tensor *out, ath_pool *pool);
+ath_status ath_sigmoid_mul_fast(const ath_tensor *x, const ath_tensor *gate, ath_tensor *out, ath_pool *pool);
+ath_status ath_add_fast(const ath_tensor *a, const ath_tensor *b, ath_tensor *out, ath_pool *pool);
 
 /* ---- attn.c ---------------------------------------------------------------- */
 
@@ -145,6 +165,10 @@ ath_status ath_attn_fast(const ath_tensor *q, const ath_tensor *k, const ath_ten
  * [K − 1, C], read and overwritten (zero it at the start of a sequence). */
 ath_status ath_conv_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
                         ath_tensor *out);
+
+/* As ath_conv_ref, channels on the threads of pool (see the norms' _fast). */
+ath_status ath_conv_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
+                         ath_tensor *out, ath_pool *pool);
 
 /* ---- gdn.c ----------------------------------------------------------------- */
 

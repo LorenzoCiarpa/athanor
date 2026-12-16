@@ -224,6 +224,103 @@ ATH_TEST(matmul_fast_same_bits)
     ATH_EXPECT_STATUS(ath_matmul_fast(&xv, &w, &out, &pool, &arena), ATH_ERR_UNSUPPORTED);
 }
 
+/* ---- the row-wise fast ops (step C2) ------------------------------------------ */
+
+/* A copy of t in new memory (for ops that update a tensor in place). */
+static ath_tensor copy_of(const ath_tensor *t)
+{
+    ath_tensor c = mk(t->dtype, t->ndim, t->shape, NULL);
+    memcpy(c.data, t->data, ath_tensor_nbytes(t));
+    return c;
+}
+
+/* Every row-wise _fast op runs its reference's function over ranges of rows
+ * (or channels): the same bits, on one thread or several, in bf16 and f32,
+ * with sizes on both sides of the threshold below which the pool is not
+ * woken, a partial rotary dimension, an add in place and a convolution that
+ * continues from a state. */
+ATH_TEST(rows_fast_same_bits)
+{
+    static const int64_t sizes[] = {3, 300};   /* rows (tokens) */
+    static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
+    for (size_t si = 0; si < ATH_ARRAY_LEN(sizes); si++)
+        for (int c = 0; c < 2; c++) {
+            const int64_t T = sizes[si];
+            const ath_dtype a = dt[c];
+            ath_pool *pools[2] = {NULL, &pool};
+            for (int pi = 0; pi < 2; pi++) {
+                ath_pool *p = pools[pi];
+                /* norms */
+                ath_tensor x = random_tensor(a, 2, (const int64_t[]){T, 1024});
+                ath_tensor w = random_tensor(ATH_DTYPE_BF16, 1, (const int64_t[]){1024});
+                ath_tensor r = mk(a, 2, (const int64_t[]){T, 1024}, NULL), f = mk(a, 2, (const int64_t[]){T, 1024}, NULL);
+                ATH_EXPECT_OK(ath_rmsnorm_ref(&x, &w, 1.0f, 1e-6f, &r));
+                ATH_EXPECT_OK(ath_rmsnorm_fast(&x, &w, 1.0f, 1e-6f, &f, p));
+                ATH_EXPECT(same_bits(&r, &f));
+                ath_tensor x3 = random_tensor(a, 3, (const int64_t[]){T, 16, 128});
+                ath_tensor r3 = mk(ATH_DTYPE_F32, 3, (const int64_t[]){T, 16, 128}, NULL);
+                ath_tensor f3 = mk(ATH_DTYPE_F32, 3, (const int64_t[]){T, 16, 128}, NULL);
+                ATH_EXPECT_OK(ath_l2norm_ref(&x3, 1e-6f, &r3));
+                ATH_EXPECT_OK(ath_l2norm_fast(&x3, 1e-6f, &f3, p));
+                ATH_EXPECT(same_bits(&r3, &f3));
+                ath_tensor xg = random_tensor(a, 2, (const int64_t[]){T * 16, 128});
+                ath_tensor zg = random_tensor(a, 2, (const int64_t[]){T * 16, 128});
+                ath_tensor wg = random_tensor(ATH_DTYPE_BF16, 1, (const int64_t[]){128});
+                ath_tensor rg = mk(a, 2, (const int64_t[]){T * 16, 128}, NULL), fg = mk(a, 2, (const int64_t[]){T * 16, 128}, NULL);
+                ATH_EXPECT_OK(ath_rmsnorm_gated_ref(&xg, &zg, &wg, 1e-6f, &rg));
+                ATH_EXPECT_OK(ath_rmsnorm_gated_fast(&xg, &zg, &wg, 1e-6f, &fg, p));
+                ATH_EXPECT(same_bits(&rg, &fg));
+                /* RoPE on a partial rotary dimension, positions after a cache */
+                int32_t pos[300];
+                for (int64_t t = 0; t < T; t++)
+                    pos[t] = (int32_t)(1000 + t);
+                ath_tensor pt = ids_tensor(T, pos);
+                ath_tensor xr = random_tensor(a, 3, (const int64_t[]){T, 8, 256});
+                ath_tensor rr = mk(a, 3, (const int64_t[]){T, 8, 256}, NULL), fr = mk(a, 3, (const int64_t[]){T, 8, 256}, NULL);
+                ATH_EXPECT_OK(ath_rope_ref(&xr, &pt, 64, 1e7f, &rr));
+                ATH_EXPECT_OK(ath_rope_fast(&xr, &pt, 64, 1e7f, &fr, p));
+                ATH_EXPECT(same_bits(&rr, &fr));
+                /* elementwise, the add also in place */
+                ath_tensor ga = random_tensor(a, 2, (const int64_t[]){T, 3584});
+                ath_tensor ub = random_tensor(a, 2, (const int64_t[]){T, 3584});
+                ath_tensor re = mk(a, 2, (const int64_t[]){T, 3584}, NULL), fe = mk(a, 2, (const int64_t[]){T, 3584}, NULL);
+                ATH_EXPECT_OK(ath_swiglu_ref(&ga, &ub, &re));
+                ATH_EXPECT_OK(ath_swiglu_fast(&ga, &ub, &fe, p));
+                ATH_EXPECT(same_bits(&re, &fe));
+                ATH_EXPECT_OK(ath_sigmoid_mul_ref(&ga, &ub, &re));
+                ATH_EXPECT_OK(ath_sigmoid_mul_fast(&ga, &ub, &fe, p));
+                ATH_EXPECT(same_bits(&re, &fe));
+                ath_tensor ra = copy_of(&ga), fa = copy_of(&ga);
+                ATH_EXPECT_OK(ath_add_ref(&ra, &ub, &ra));
+                ATH_EXPECT_OK(ath_add_fast(&fa, &ub, &fa, p));
+                ATH_EXPECT(same_bits(&ra, &fa));
+                /* convolution from a state; outputs and new state */
+                ath_tensor xc = random_tensor(a, 2, (const int64_t[]){T, 6144});
+                ath_tensor wc = random_tensor(ATH_DTYPE_BF16, 3, (const int64_t[]){6144, 1, 4});
+                ath_tensor s0 = random_tensor(a, 2, (const int64_t[]){3, 6144});
+                ath_tensor sr = copy_of(&s0), sf = copy_of(&s0);
+                ath_tensor rc = mk(a, 2, (const int64_t[]){T, 6144}, NULL), fc = mk(a, 2, (const int64_t[]){T, 6144}, NULL);
+                ATH_EXPECT_OK(ath_conv_ref(&xc, &wc, &sr, ATH_ACT_SILU, &rc));
+                ATH_EXPECT_OK(ath_conv_fast(&xc, &wc, &sf, ATH_ACT_SILU, &fc, p));
+                ATH_EXPECT(same_bits(&rc, &fc));
+                ATH_EXPECT(same_bits(&sr, &sf));
+            }
+        }
+
+    /* the arguments are checked as in the references */
+    ath_tensor x = F(SHAPE(2, 4), NULL), o = F(SHAPE(2, 3), NULL), w = F(SHAPE(4), NULL);
+    ATH_EXPECT_STATUS(ath_rmsnorm_fast(&x, &w, 0.0f, 1e-6f, &o, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_l2norm_fast(&x, 1e-6f, &o, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_rmsnorm_gated_fast(&x, &o, &w, 1e-6f, &x, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_swiglu_fast(&x, &o, &x, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_sigmoid_mul_fast(&x, &o, &x, &pool), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_add_fast(&x, &o, &x, &pool), ATH_ERR_INVALID_ARG);
+    ath_tensor x3 = F(SHAPE(2, 1, 4), NULL), pt = ids_tensor(1, (const int32_t[]){0});
+    ATH_EXPECT_STATUS(ath_rope_fast(&x3, &pt, 4, 1e4f, &x3, &pool), ATH_ERR_INVALID_ARG);
+    ath_tensor st0 = F(SHAPE(1, 4), NULL), wc = F(SHAPE(4, 3), NULL);   /* state must be [2, 4] */
+    ATH_EXPECT_STATUS(ath_conv_fast(&x, &wc, &st0, ATH_ACT_SILU, &x, &pool), ATH_ERR_INVALID_ARG);
+}
+
 /* ---- norms ------------------------------------------------------------------- */
 
 ATH_TEST(rmsnorm_hand)
@@ -663,6 +760,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(gdn_hand),
     ATH_TEST_ENTRY(gdn_heads_and_streaming),
     ATH_TEST_ENTRY(gdn_fast_same_bits),
+    ATH_TEST_ENTRY(rows_fast_same_bits),
 };
 
 int main(int argc, char **argv)
