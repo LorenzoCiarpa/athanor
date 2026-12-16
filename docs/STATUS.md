@@ -6,11 +6,65 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step 5: tokenizer, sampling, CPU chat** (see `docs/PLAN.md` §4, gate amended by CHANGE-001). Started 2026-11-24 on branch `step5-tokenizer-chat`. **Done 2026-11-24** (pushed, to be merged into `main`); step 6 is next.
+**Step C1: CPU prefill on every core** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-16 on branch `c1-cpu-prefill`, from `cpu-only`. **Done 2026-12-16** (committed locally, not pushed: `cpu-only` has no remote branch; merge into `cpu-only` at the maintainer's request).
+
+Goal: the prefill of a long prompt uses every core, with the same bits as before. Measured before the step (log, 2026-12-16): on a 1298-token prompt about two thirds of the time at 8 threads ran on one thread. Only the matmuls used the pool. Attention (`ath_attn_ref`, whose cost grows with the square of the prompt) and the Gated DeltaNet recurrence (`ath_gdn_ref`) ran on the calling thread.
+
+### Tasks
+
+- [x] **C1.1 The pool hands out tasks from a shared counter.** `src/core/threads.c`: every thread, the caller included, takes the next task from an atomic counter until none is left. It replaces the static assignment of task 4.7, where thread i ran tasks i, i + n, … A core slowed by other work now holds a run up by one task at most.
+- [x] **C1.2 `ath_attn_fast`.** `src/ops/attn.c`: the (query, head) pairs are independent. A task is one head over 16 queries, and tasks go out from the last block of queries (the costliest under the causal mask) to the first. The reference computes each pair with the same function, `attend()`.
+- [x] **C1.3 `ath_gdn_fast`.** `src/ops/gdn.c`: one task per value head, its tokens in order on one thread. The reference now runs head by head with the same function, `run_head()`.
+- [x] **C1.4 The forward pass on the fast paths; matmul tasks.** `src/models/qwen35/forward.c` calls `ath_attn_fast` and `ath_gdn_fast` on the caller's pool. `ath_matmul_fast` splits into 4 tasks per thread instead of 1, so that a slowed core runs fewer of them.
+- [x] **C1.5 Tests and documentation.** `attn_fast_same_bits` and `gdn_fast_same_bits` in `tests/test_ops.c`; `docs/PLAN.md` §10 and §11, module READMEs, `README.md`, `docs/GUIDA-CPU.md`, this file and `status_extended.md`.
+
+### Acceptance criteria
+
+1. `ath_attn_fast` and `ath_gdn_fast` give the same bits as their references, without a pool and with threads: bf16 and f32, prompts, prompts after a cache, single tokens, grouped heads.
+2. The restructured references give the same bits as before the step.
+3. The forward pass gives the same bits as before: the golden and forward tests unchanged, and a greedy generation identical.
+4. Prefill of a 1298-token prompt and decode measured before and after, on the same machine in the same session (for the record, `docs/PLAN.md` §11).
+5. `make test` green with zero warnings, also with `DEBUG=1`; the pool and op tests clean under ThreadSanitizer; `ldd build/athanor` shows no new library.
+6. Documentation listed in C1.5 updated.
+
+Result (2026-12-16, Qwen3.5-0.8B, gcc 15.2, glibc 2.43, Ryzen 7 9800X3D with SMT off, 8 threads unless stated):
+
+| # | Criterion | Result |
+| --- | --- | --- |
+| 1 | fast = reference | `attn_fast_same_bits`: 6 shapes × 4 dtype combinations, without a pool and with 3 threads. The shapes are one query, a query after 8 cached keys, prompts with a partial block, prompts after 13 and 384 cached keys, and 1 to 4 query heads per KV head; the larger ones pass the threading threshold. `gdn_fast_same_bits`: 5 shapes × 2 dtypes from a random state, outputs and final state. Argument checks as in the references |
+| 2 | references unchanged | A scratch program linked the references of `cpu-only` next to the new ones. Attention on the 0.8B's shapes (100 queries after 60 cached keys, 8 query heads, 2 KV heads, dim 256) and Gated DeltaNet (50 tokens, 16 heads, 128 × 128, random state), in bf16 and f32: 6 comparisons, 0 different |
+| 3 | forward unchanged | `test_golden` and `test_forward` pass with the same numbers. `athanor chat -p <635-token prompt> --temp 0 --max-tokens 48` prints the same bytes as `cpu-only` (same md5) |
+| 4 | speed | table below |
+| 5 | tests | 24 + 11 + 19 + 1 + 7 + 12 tests pass in release (about 18 s) and with ASan/UBSan (about 4 min). `test_core` and `test_ops` built with `-fsanitize=thread`: no report. `ldd build/athanor`: `libm`, `libc` only |
+| 6 | documentation | as listed |
+
+Speed, for the record (no performance claim; single runs, alternating the binaries of `cpu-only` and C1; `athanor chat -p … --temp 0 --stats`):
+
+| Workload | `cpu-only` | C1 |
+| --- | --- | --- |
+| prefill, 1298 tokens, 2 / 4 / 8 threads | 78.3 / 52.5 / 40.1 s | 72.2 / 38.5 / 21.6 s |
+| serial part, fitted as t = s + p / n on 2 and 4 threads | about 27 s | about 5 s |
+| prefill, 635 tokens | 16.2 s | 10.2 s |
+| decode, 128 tokens after a short prompt | 24.9 tokens/s | 31.3 tokens/s |
+| the same two with one core busy (`yes > /dev/null`) | 18.8 s, 21.0 tokens/s | 11.5 s, 29.9 tokens/s |
+
+With one matmul task per thread (C1.1 to C1.3 only), one busy core gave 13.2 s and 24.4 tokens/s. The four tasks per thread of C1.4 are what keep decode at speed then.
+
+Possible later work (not scheduled):
+
+- **The remaining serial part**, about 5 s of the 21.6 s: norms, RoPE, the convolution, the elementwise ops and the copies still run on the calling thread. Most are independent per token (the convolution per channel), so they could split by rows with the same bits.
+- **Faster kernels per core.** The attention reference computes each score twice, and every dot product is one chain of additions. Keeping the scores of a task, and several keys at a time as independent chains (as in `ath_matmul_fast`), would keep the bits. The parallel part is about 135 s of single-thread work (fitted), most of it matmuls (`docs/proposals/cpu-matmul-avx512.md`).
+- **SMT.** The machine runs with SMT off; whether 16 threads on 8 cores help was not measured.
+
+## Completed steps
+
+### Step 5
+
+**Step 5: tokenizer, sampling, CPU chat** (see `docs/PLAN.md` §4, gate amended by CHANGE-001). Started 2026-11-24 on branch `step5-tokenizer-chat`. **Done 2026-11-24** (pushed, to be merged into `main`); step 6 is next. On the `cpu-only` line step C1 followed (2026-12-16).
 
 Goal: text in and out of the model on the CPU. A byte-level BPE tokenizer that gives the reference tokenizer's ids, the family's chat template (with tool definitions and the thinking switch) rendered byte for byte as the reference renders it, a parser that turns the model's output into text, thinking and tool calls, sampling, and a first `athanor chat` on the CPU forward pass of step 4.
 
-### Tasks
+#### Tasks
 
 - [x] **5.1 Text golden data.** `tests/golden/text.py`: with the pinned reference (transformers 5.24.0, tokenizers 0.23.3), the token ids and decoded text of a corpus (hand-written cases in many languages, emoji, code, white space, contractions, added tokens; repository files; every Unicode code point in five contexts; every canonical decomposition with shuffled marks), conversations rendered by the checkpoint's chat template with and without tools and thinking (and the ones it rejects), and a greedy chat generation of the fp32 reference with its top-2 margins and the bf16 noise. `make golden` runs it.
 - [x] **5.2 Unicode.** `tools/dev/gen_unicode.py` generates `src/text/unicode_tables.h` (committed): character classes (letter, mark, number, white space) and NFC data. `src/text/unicode.c`: UTF-8, classes, NFC.
@@ -22,7 +76,7 @@ Goal: text in and out of the model on the CPU. A byte-level BPE tokenizer that g
 - [x] **5.8 `tests/test_text.c`.** Unicode, NFC, the JSON writer, pre-tokenization, parser fixtures (whole, split at every byte, byte by byte), template errors, sampling; against the golden data: the corpus, the templates, the greedy generation.
 - [x] **5.9 Documentation.** Contract docs, the chat template and tokenizer in `docs/contract/qwen35-0.8b.md`, module READMEs, `tests/README.md`, `tests/golden/README.md`, `docs/program/PROGRAM.md`, this file and `status_extended.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. Exact round trip on a corpus against the reference tokenizer: the same token ids for every text, and the same text decoded from them.
 2. Rendered prompts byte-identical to the reference chat template for a fixture set with and without tools, thinking on and off; where the template raises an error, `chat` fails (CHANGE-001).
@@ -45,8 +99,6 @@ Result (2026-11-24, Qwen3.5-0.8B revision `2fc0636`, transformers 5.24.0, tokeni
 | 7 | documentation | `docs/ARCHITECTURE.md`; `docs/contract/qwen35-0.8b.md` (Tokenizer, Chat template, Output markup); READMEs of `src/core`, `src/text`, `src/ops`, `src/model`, `src/models/qwen35`, `tools`, `tests`, `tests/golden`; `docs/program/PROGRAM.md` rows 5, 6, 6b; README; this file and `status_extended.md` |
 
 Speed, for the record (no performance claim; Ryzen 7 9800X3D, 8 threads, bf16 activations): the prompt runs at about 40 to 45 tokens per second and the answer decodes at about 22 to 25 tokens per second, sampling and parsing included.
-
-## Completed steps
 
 ### Step 4
 
@@ -221,7 +273,9 @@ Result (2026-11-23, Qwen3.5-0.8B revision `2fc0636`, gcc 15.2, glibc 2.43):
 
 ## Next step (preview)
 
-**Step 6: GPU backend.** `src/backend/gpu.cu` and `compat.h`: device memory, copies, streams, events and timing on CUDA, written once for CUDA and HIP. Gate: allocation, copies, streams, events, timing on CUDA. Blocked until the CUDA toolkit is upgraded (open questions: nvcc 12.4 cannot target `sm_120`).
+**Next step on the `cpu-only` line: not chosen yet.** The candidates are the possible later work of step C1 (above).
+
+Superseded preview on the `cpu-only` line, which has no GPU step (`docs/PLAN.md` §11; written in step 5): **Step 6: GPU backend.** `src/backend/gpu.cu` and `compat.h`: device memory, copies, streams, events and timing on CUDA, written once for CUDA and HIP. Gate: allocation, copies, streams, events, timing on CUDA. Blocked until the CUDA toolkit is upgraded (open questions: nvcc 12.4 cannot target `sm_120`).
 
 Superseded preview (written in step 4): **Step 5: tokenizer, sampling, CPU chat.** `src/text/bpe.c` and the generated `unicode.h` (byte-level BPE from `tokenizer.json`), the family's pre-tokenization split and chat template in `src/models/qwen35/text.c` (`pretokenize` and `chat` join the contract), `src/ops/sample.c`, and a first `athanor chat` on the CPU forward of step 4. Gate: exact token round-trip on a corpus against the reference tokenizer; a first chat, slow and correct.
 
@@ -294,3 +348,13 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - `ath_buf`, `ath_rng` and the JSON writer are in `src/core/`; the JSON writer reproduces Python's `json.dumps(ensure_ascii=False)`, because chat templates serialize tool definitions and arguments with it.
   - `athanor chat` never runs a tool (AGENTS.md, invariant 10): it prints the call, and `/tool <text>` lets the user answer as a harness would.
   - The sampling op has a CPU reference and tests; its GPU kernel comes with GPU sampling (step 9). The reference implementation has no sampling records to compare against, so the tests are hand-computed cases and a distribution check with a fixed seed.
+- 2026-12-16: the branch `cpu-only` (the tree at the end of step 5, made on 2026-12-16 as a study copy) becomes a line of development: a CPU-only engine whose steps are named C1, C2, … (`docs/PLAN.md` §11). Whether it becomes a separate project is open decision 4 in `docs/PLAN.md`.
+- 2026-12-16: measured before step C1 with `athanor chat --stats` on a 1298-token prompt. Only the matmuls ran on the pool; fitting t = s + p / n on 2 and 4 threads put about two thirds of the 8-thread prefill on one thread, and two prompt lengths (635 and 1298 tokens) showed that part growing faster than linearly, as attention does. The first runs, in the morning, took 1.3 to 1.6 times as long as the same binary later in the day, more with more threads (101.5 / 74.8 / 64.1 s at 2 / 4 / 8 threads, against 78.3 / 52.5 / 40.1 s). Another load on the machine would explain it, but this was not checked, so only comparisons made in one session are recorded.
+- 2026-12-16: step C1 implemented on branch `c1-cpu-prefill`: the pool's shared task counter, `ath_attn_fast`, `ath_gdn_fast`, the forward pass on them, 4 matmul tasks per thread, `tests/test_ops.c`. All acceptance criteria met (table above).
+- 2026-12-16: decisions taken within step C1 (`PLAN.md` §11 records the line, not these):
+  - Each reference computes one unit of work (a query and head, a value head) with a function its fast path shares, so the bits are the same by construction. The references stay scalar and obviously correct; only their loops were restructured, and a scratch program checked them against the previous ones.
+  - The Gated DeltaNet reference loops over heads, then tokens, instead of tokens, then heads. The arithmetic of each head is unchanged.
+  - Attention tasks are one head over 16 queries, from the last block to the first. 16 gives about 650 tasks on a 1298-token prompt of the 0.8B (8 heads), enough to balance 8 threads, few enough that taking a task costs nothing next to running it.
+  - Both fast paths stay on the calling thread under 2^18 multiply-adds, the threshold of `ath_matmul_fast`: a decode step over a short cache does not wake the pool for attention.
+  - The task counter uses relaxed atomics; the mutex already orders the run's arguments and results.
+  - `ath_matmul_fast` splits into 4 tasks per thread. It was measured with one core busy (table above); idle, the difference is within the noise of single runs.

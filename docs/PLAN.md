@@ -138,3 +138,17 @@ Gates are measured, not promised; every comparison records the competitor's vers
 1. Second GPU: AMD with more VRAM, or a second NVIDIA.
 2. Primary on-disk format: `.ath` only, or GGUF as an equal citizen.
 3. When Qwen3.8-Flash-Next enters scope.
+4. The `cpu-only` line (§11): a separate project, or a branch kept next to `main`. Raised 2026-12-16; the maintainer leans towards a separate project that will not be merged into `main`, and has not decided.
+
+## 11. The cpu-only line
+
+Added 2026-12-16. The branch `cpu-only` was made on 2026-12-16 as a study copy of the project at the end of step 5, the last state before any GPU code. The same day the maintainer chose to keep developing it as a CPU-only engine, probably a separate project that will not be merged into `main` (open decision 4). Its steps are named C1, C2, …, so that they never collide with the numbered steps of this plan.
+
+How the rules apply on this line, until the maintainer decides otherwise:
+
+- AGENTS.md holds in full except where it needs a GPU. Invariant 4 asks for a GPU kernel per op, and this line has none: an op gets its CPU reference, its tests and golden data where available, and a `_fast` CPU path when the forward pass needs one, tested bit for bit against the reference.
+- Invariant 8 asks for an `athanor bench` report behind every performance claim, and `bench` arrives with step 9, which this line does not have. Until the line has its own benchmark command, speeds are recorded "for the record, not a performance claim", as step 5 did, and only comparisons made in one session.
+
+| Step | Deliverable | Main files | Gate |
+| --- | --- | --- | --- |
+| C1 | CPU prefill on every core | `src/core/threads.c`, `src/ops/attn.c`, `src/ops/gdn.c`, `src/ops/matmul.c`, `src/models/qwen35/forward.c` | attention and Gated DeltaNet on the pool with the references' bits; the forward pass gives the same bits as before; prefill of a long prompt measured before and after |

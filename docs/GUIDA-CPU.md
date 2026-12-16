@@ -1,8 +1,8 @@
-# Guida al codice di athanor, versione solo CPU (fine dello step 5)
+# Guida al codice di athanor, versione solo CPU (step 1–5 e C1)
 
-Questa guida accompagna il branch `cpu-only` e serve a capire **in quale file è implementata ogni cosa** e **come i pezzi si parlano**. Il codice è quello della fine dello step 5: niente GPU, tutto in C11 su CPU.
+Questa guida accompagna il branch `cpu-only` e serve a capire **in quale file è implementata ogni cosa** e **come i pezzi si parlano**. Il codice è quello della fine dello step 5, più lo step C1 (il prefill su tutti i core): niente GPU, tutto in C11 su CPU.
 
-I numeri di riga nei link valgono per questo branch, che è congelato. I nomi delle funzioni sono il riferimento più stabile: cercali con `grep -n nome_funzione -r src tools`.
+I numeri di riga nei link valgono per il codice dello step C1 e vanno aggiornati quando il codice cambia. I nomi delle funzioni sono il riferimento più stabile: cercali con `grep -n nome_funzione -r src tools`.
 
 Come usarla:
 
@@ -74,7 +74,7 @@ ath_cmd_chat ..................................... tools/chat.c:477
    ├─ ath_model_tokenizer ........................ src/model/text.c:12
    │    └─ ath_tokenizer_load .................... src/text/bpe.c:387   legge tokenizer.json
    ├─ ath_state_init (state e snap) .............. src/model/state.c:63
-   ├─ ath_pool_init: i thread .................... src/core/threads.c:66
+   ├─ ath_pool_init: i thread .................... src/core/threads.c:77
    └─ run: il ciclo della conversazione .......... tools/chat.c:432
 ```
 
@@ -111,15 +111,15 @@ feed ............................................. tools/chat.c:158
 ath_model_forward ................................ src/model/state.c:155
    │  controlla gli argomenti, chiama la famiglia, avanza n_past
    ▼
-ath_qwen35_forward ............................... src/models/qwen35/forward.c:257
+ath_qwen35_forward ............................... src/models/qwen35/forward.c:258
    │
    ├─ ath_embed_ref: token id → vettore [1024] .... src/ops/embed.c:5
-   ├─ per ognuno dei 24 layer: layer() ............ forward.c:235       (sezione 3)
+   ├─ per ognuno dei 24 layer: layer() ............ forward.c:236       (sezione 3)
    │    ├─ ath_rmsnorm_ref
-   │    ├─ attention() oppure gated_deltanet() .... forward.c:100 / :161
+   │    ├─ attention() oppure gated_deltanet() .... forward.c:101 / :162
    │    ├─ ath_add_ref (residuo)
    │    ├─ ath_rmsnorm_ref
-   │    ├─ mlp() .................................. forward.c:220
+   │    ├─ mlp() .................................. forward.c:221
    │    └─ ath_add_ref (residuo)
    ├─ ath_rmsnorm_ref finale
    └─ ath_matmul_fast con la tabella di embedding  → logits [1, 248320] in fp32
@@ -160,7 +160,7 @@ Le dimensioni di Qwen3.5-0.8B vengono da `config.json`:
 | Gated DeltaNet | 16 teste, dk = dv = 128, convoluzione di lunghezza 4 |
 | embedding | condiviso con l'output (tie_embeddings) |
 
-### 3.1 Il layer: `layer()` in forward.c:235
+### 3.1 Il layer: `layer()` in forward.c:236
 
 ```
 x [T, 1024]  (il "residual stream")
@@ -176,7 +176,7 @@ x [T, 1024]  (il "residual stream")
 
 L'RMSNorm di Qwen3.5 è **centrata in zero**: y = x / √(media(x²) + ε) · (1 + w). Per questo `ath_rmsnorm_ref` (src/ops/norm.c:43) riceve `w_offset = 1`.
 
-### 3.2 Full attention: `attention()` in forward.c:100
+### 3.2 Full attention: `attention()` in forward.c:101
 
 ```
 xn [T,1024]
@@ -187,13 +187,15 @@ xn [T,1024]
  q, k ─► rmsnorm per testa (q_norm, k_norm) ─► RoPE sui primi 64 canali (ath_rope_ref, rope.c:13)
          le k ruotate vanno nella KV cache
 
- ath_attn_ref (attn.c:16): softmax causale su TUTTE le posizioni 0..S−1 della cache,
-                           scala 1/√256; 8 teste query condividono 2 teste KV (GQA, 4 a 1)
+ ath_attn_fast (attn.c:128): softmax causale su TUTTE le posizioni 0..S−1 della cache,
+                           scala 1/√256; 8 teste query condividono 2 teste KV (GQA, 4 a 1);
+                           le coppie (query, testa) sono divise fra i thread, e ognuna è
+                           calcolata da attend() (attn.c:56) come in ath_attn_ref
  o × sigmoid(gate) ─► ath_sigmoid_mul_ref (act.c:33)
  o_proj [1024×2048] ─► y
 ```
 
-### 3.3 Gated DeltaNet: `gated_deltanet()` in forward.c:161
+### 3.3 Gated DeltaNet: `gated_deltanet()` in forward.c:162
 
 È l'"attention lineare" di Qwen3.5. Invece di ricordare tutti i token passati (come la KV cache), ogni testa tiene **una matrice di stato fissa S [128×128]** che aggiorna a ogni token. Per questo il costo per token non cresce con la lunghezza del contesto.
 
@@ -204,13 +206,13 @@ xn [T,1024]
  │                                     ─► split: q [T,16,128], k [T,16,128], v [T,16,128]
  ├─ in_proj_z [2048×1024] ─► z  (gate dell'uscita)
  ├─ in_proj_a [16×1024]   ─► a ┐
- └─ in_proj_b [16×1024]   ─► b ┴─► ath_gdn_gates_ref (gdn.c:23):
+ └─ in_proj_b [16×1024]   ─► b ┴─► ath_gdn_gates_ref (gdn.c:31):
                                      g = −exp(A_log) · softplus(a + dt_bias)   decadimento
                                      β = sigmoid(b)                             forza di scrittura
 
  q, k ─► ath_l2norm_ref (norm.c:77), in fp32
 
- ath_gdn_ref (gdn.c:48), per ogni token e ogni testa:
+ ath_gdn_fast (gdn.c:149), una testa per task; run_head() (gdn.c:94), per ogni token:
      S ← exp(g) · S                  dimentica un po'
      u = Sᵀ k                        cosa predice lo stato per questa chiave
      S ← S + k (β (v − u))ᵀ          corregge verso il valore vero (la "delta rule")
@@ -220,7 +222,7 @@ xn [T,1024]
  out_proj [1024×2048] ─► y
 ```
 
-### 3.4 MLP: `mlp()` in forward.c:220
+### 3.4 MLP: `mlp()` in forward.c:221
 
 ```
 xn ─► gate_proj [3584×1024] ─► silu ─┐
@@ -229,7 +231,7 @@ xn ─► up_proj   [3584×1024] ─────────┴─► × (ath_sw
 
 ### 3.5 La testa finale
 
-`ath_rmsnorm_ref` con `norm.weight`, poi `ath_matmul_fast` con la **tabella di embedding** (`q->head = q->embed`, weights.c:273, perché `tie_word_embeddings` è true). Ne esce un vettore di 248320 logits in fp32. Se il batch chiede i logits di un solo token, si calcola solo l'ultima riga (forward.c:295).
+`ath_rmsnorm_ref` con `norm.weight`, poi `ath_matmul_fast` con la **tabella di embedding** (`q->head = q->embed`, weights.c:273, perché `tie_word_embeddings` è true). Ne esce un vettore di 248320 logits in fp32. Se il batch chiede i logits di un solo token, si calcola solo l'ultima riga (forward.c:296).
 
 ---
 
@@ -263,14 +265,22 @@ Tutte le firme, con forme e dtype, sono in `src/ops/ops.h`. Le convenzioni:
 | `matmul.c` | `ath_matmul_ref`, `ath_matmul_fast` | `x · wᵀ` con il peso nel layout del checkpoint `[M, K]` | tutte le proiezioni |
 | `norm.c` | `ath_rmsnorm_ref`, `ath_rmsnorm_gated_ref`, `ath_l2norm_ref` | le tre normalizzazioni | layer, attention, GDN |
 | `rope.c` | `ath_rope_ref` | rotazione "rotate-half" sui primi `rope_dim` canali | attention |
-| `attn.c` | `ath_attn_ref` | softmax causale con GQA | attention |
+| `attn.c` | `ath_attn_ref`, `ath_attn_fast` | softmax causale con GQA | attention |
 | `conv.c` | `ath_conv_ref` | convoluzione causale per canale con stato | GDN |
-| `gdn.c` | `ath_gdn_gates_ref`, `ath_gdn_ref` | i gate e la ricorrenza della delta rule | GDN |
+| `gdn.c` | `ath_gdn_gates_ref`, `ath_gdn_ref`, `ath_gdn_fast` | i gate e la ricorrenza della delta rule | GDN |
 | `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` | attivazioni e somma residua | MLP, attention, layer |
 | `sample.c` | `ath_sample_ref` | greedy, temperature, top-k, top-p, min-p | generazione |
 | `check.h` | `ld`, `st`, `ops_fail`... | controlli degli argomenti e accesso agli elementi (f32 o bf16) | tutti |
 
-**Il matmul veloce** (`ath_matmul_fast`, matmul.c:131) è l'unica ottimizzazione CPU di questo branch. Calcola 8 uscite alla volta per thread e distribuisce i blocchi sui thread del pool (`ath_pool_run`, threads.c:125). Fa **le stesse somme nello stesso ordine** del riferimento, quindi dà **gli stessi bit** con qualunque numero di thread. È 3,5 volte più veloce su un thread e 12–16 volte su 8. Lo verifica il test `matmul_fast_same_bits`.
+**Il matmul veloce** (`ath_matmul_fast`, matmul.c:137) è stata la prima ottimizzazione CPU di questo branch (step 4). Calcola 8 uscite alla volta per thread e distribuisce i blocchi sui thread del pool (`ath_pool_run`, threads.c:136). Fa **le stesse somme nello stesso ordine** del riferimento, quindi dà **gli stessi bit** con qualunque numero di thread. È 3,5 volte più veloce su un thread e 12–16 volte su 8. Lo verifica il test `matmul_fast_same_bits`.
+
+**Lo step C1** porta sul pool anche le due op che restavano su un thread solo:
+
+- `ath_attn_fast` divide le coppie (query, testa) in task: una testa su un blocco di 16 query. I blocchi partono dall'ultimo, il più costoso con la maschera causale.
+- `ath_gdn_fast` dà una testa di valore a ogni task. Dentro una testa la ricorrenza resta in ordine di token.
+- Il pool non assegna più i task in modo fisso: un contatore condiviso li dà al primo thread libero. Per questo il matmul ora si divide in 4 task per thread, e un core occupato da un altro programma ne prende di meno.
+
+Ogni `_ref` calcola una coppia, o una testa, con la stessa funzione della sua `_fast`, quindi i bit sono gli stessi per costruzione. Lo verificano `attn_fast_same_bits` e `gdn_fast_same_bits`. Su un prompt di 1298 token il prefill a 8 thread passa da circa 40 s a circa 22 s (misure in `docs/STATUS.md`, step C1).
 
 ---
 
@@ -306,7 +316,7 @@ athanor **non esegue mai i tool**: li mostra al modello e riconosce le chiamate.
 | `buf.h/.c` | buffer di byte che cresce in un'arena | `ath_buf_append`, `ath_buf_printf` |
 | `rng.h/.c` | xoshiro256** con seed: stessa sequenza su ogni macchina | `ath_rng_init`, `ath_rng_uniform` |
 
-**Come si usa l'arena nel forward pass.** Ogni tensore di lavoro si crea con `tmp()` (forward.c:58), che alloca nell'arena di scratch. Prima di ogni layer si prende un `mark`, dopo il layer si fa `reset` (forward.c:283-285). Così la memoria temporanea non supera mai quella di un layer e i blocchi vengono riusati, senza `malloc`.
+**Come si usa l'arena nel forward pass.** Ogni tensore di lavoro si crea con `tmp()` (forward.c:59), che alloca nell'arena di scratch. Prima di ogni layer si prende un `mark`, dopo il layer si fa `reset` (forward.c:284-286). Così la memoria temporanea non supera mai quella di un layer e i blocchi vengono riusati, senza `malloc`.
 
 ---
 
@@ -398,6 +408,23 @@ Obiettivo: parlare con il modello.
 ./build/athanor chat models/Qwen3.5-0.8B -p "Quanto fa 17 * 23?" --think --stats
 ```
 
+### Step C1: il prefill su tutti i core
+
+Obiettivo: un prompt lungo usa tutti i core, con gli stessi bit di prima.
+
+1. `src/core/threads.c`: `run_tasks` e il contatore `next` (il commento in testa spiega l'ordinamento).
+2. `src/ops/attn.c`: `attend`, `ath_attn_ref`, poi il commento e il codice di `ath_attn_fast`.
+3. `src/ops/gdn.c`: `run_head`, `ath_gdn_ref`, `ath_gdn_fast`.
+4. `src/ops/matmul.c`: `TASKS_PER_THREAD`.
+5. `tests/test_ops.c`: `attn_fast_same_bits`, `gdn_fast_same_bits`.
+
+```
+./build/test_ops
+# il tempo del prefill al variare dei thread: la parte che non scende è quella seriale
+for t in 1 2 4 8; do ./build/athanor chat models/Qwen3.5-0.8B -p "$(cat prompt_lungo.txt)" \
+    --temp 0 --max-tokens 1 --threads $t --stats; done
+```
+
 ---
 
 ## 9. Esperimenti utili
@@ -427,7 +454,7 @@ Un file `tools.json` minimo (formato OpenAI):
 | --- | --- | --- |
 | `tests/test_core.c` | arene, file, JSON, tensori, safetensors, pool di thread | 24 |
 | `tests/test_model.c` | config, binding dei tensori (anche su checkpoint finti, `tests/tiny.h`), errori, il modello vero | 11 |
-| `tests/test_ops.c` | ogni op su valori calcolati a mano; `_fast` uguale a `_ref` bit per bit | 17 |
+| `tests/test_ops.c` | ogni op su valori calcolati a mano; ogni `_fast` (matmul, attention, Gated DeltaNet) uguale a `_ref` bit per bit | 19 |
 | `tests/test_golden.c` | ogni op di ogni layer contro i tensori del riferimento (906 record) | 1 |
 | `tests/test_forward.c` | stato, forward a pezzi uguale al forward intero, hook, KL del modello intero | 7 |
 | `tests/test_text.c` | UTF-8, NFC, tokenizer su 28 milioni di token, chat template byte per byte, parser, sampling | 12 |
@@ -442,7 +469,7 @@ I dati golden (`tests/golden/data/`, ignorati da git) li genera `make golden` co
 | --- | --- |
 | `docs/contract/qwen35-0.8b.md` | la matematica esatta di ogni op, i tensori, il tokenizer e il chat template di Qwen3.5 |
 | `docs/ARCHITECTURE.md` | i livelli e il contratto, con le motivazioni |
-| `docs/status_extended.md` | per ogni task degli step 1–5: i file creati o modificati e cosa contengono |
+| `docs/status_extended.md` | per ogni task degli step 1–5 e C1: i file creati o modificati e cosa contengono |
 | `docs/STATUS.md` | i task e i criteri di accettazione di ogni step |
 | il `README.md` di ogni cartella | la tabella dei file del modulo |
 

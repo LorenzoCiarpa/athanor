@@ -9,7 +9,7 @@ It follows the thesis of [DwarfStar](https://github.com/antirez/ds4), [Strata](h
 
 ## Status
 
-Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md).
+Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md). On this branch, `cpu-only`, step C1 is done too: attention and the Gated DeltaNet recurrence run on every core with the same bits, so the prefill of a long prompt takes about half the time (section below).
 
 ## What it does
 
@@ -57,14 +57,14 @@ make test
 
 Linux first. Requirements: a C11 compiler. Python is used only by contributors to generate golden test data, never at runtime. This branch has no GPU build: see the next section.
 
-## Branch `cpu-only`: the engine at the end of step 5
+## Branch `cpu-only`: the CPU engine
 
-This branch freezes the project at the end of step 5 (commit `4449876`), the last state before any GPU code: a study copy, not a line of development. It holds only what runs on the CPU; the build has no GPU target and links libc and libm only. Everything from step 6 on (GPU backend and kernels, the engine, `bench`, `serve`, MoE and GGUF, long context) lives on `main` and the later step branches. The documents under `docs/` are kept as they were at step 5, so they also describe the plan for those later steps.
+This branch started as a copy of the project at the end of step 5 (commit `4449876`), the last state before any GPU code, made to study the CPU engine. Since 2026-12-16 it is also a line of development of its own: a CPU-only engine whose steps are named C1, C2, … (`docs/PLAN.md` §11). Whether it becomes a separate project is not decided yet. It holds only what runs on the CPU; the build has no GPU target and links libc and libm only. Everything from step 6 on (GPU backend and kernels, the engine, `bench`, `serve`, MoE and GGUF, long context) lives on `main` and the later step branches. The documents under `docs/` describe steps 1 to 5 and the C steps; they also keep the plan for the GPU steps as it was at step 5.
 
 What works:
 
 ```
-make && make test                                  # 72 tests; the model tests need models/Qwen3.5-0.8B
+make && make test                                  # 74 tests; the model tests need models/Qwen3.5-0.8B
 ./build/athanor inspect models/Qwen3.5-0.8B --roles
 ./build/athanor chat models/Qwen3.5-0.8B --stats   # interactive chat on the CPU
 ./build/athanor chat models/Qwen3.5-0.8B -p "Hello" --temp 0
@@ -83,6 +83,7 @@ Reading order, one step at a time (`git log --oneline cpu-only` shows the commit
 | 3 | CPU reference ops, golden tests against the reference implementation | `src/ops/ops.h`, `src/ops/*.c`, `tests/test_ops.c`, `tests/test_golden.c`, `tests/golden/dump.py` |
 | 4 | the whole forward pass on the CPU, the fast matmul on a thread pool | `src/models/qwen35/forward.c`, `src/model/state.c`, `src/ops/matmul.c`, `src/core/threads.c`, `tests/test_forward.c` |
 | 5 | tokenizer, chat template, sampling, `athanor chat` | `src/text/`, `src/models/qwen35/text.c`, `src/model/text.c`, `src/ops/sample.c`, `src/core/rng.c`, `tools/chat.c`, `tests/test_text.c` |
+| C1 | prefill on every core: the pool hands tasks to whichever thread is free; attention and Gated DeltaNet on it with the references' bits | `src/core/threads.c`, `src/ops/attn.c`, `src/ops/gdn.c`, `src/ops/matmul.c`, `tests/test_ops.c` (`*_fast_same_bits`) |
 
 ## Documentation map
 
