@@ -8,6 +8,14 @@
  * token-by-token form (torch_recurrent_gated_delta_rule in the reference); the
  * chunked form used for prefill by the reference and, from step 10, by the GPU
  * computes the same recurrence (contract, Gated DeltaNet layer).
+ *
+ * Value heads never interact either: head h reads its own state and its
+ * query/key head and writes its own outputs. So the loop runs head by head,
+ * every token of a head before the next head, which keeps one head's state
+ * in cache for the whole sequence; and ath_gdn_fast hands the heads to the
+ * threads of a pool. Both versions compute a head with the same function,
+ * run_head(), so their results are the same bits whatever the number of
+ * threads.
  */
 #include "ops/check.h"
 #include "ops/ops.h"
@@ -45,9 +53,15 @@ ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath
     return ATH_OK;
 }
 
-ath_status ath_gdn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
-                       const ath_tensor *g, const ath_tensor *beta, float q_scale,
-                       ath_tensor *state, ath_tensor *out)
+typedef struct {
+    const ath_tensor *q, *k, *v, *g, *beta, *state, *out;
+    float             q_scale;
+    int64_t           T, nk, dk, nv, dv;
+} job;
+
+static ath_status check(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, const ath_tensor *g,
+                        const ath_tensor *beta, float q_scale, const ath_tensor *state, const ath_tensor *out,
+                        job *j)
 {
     static const char op[] = "gdn";
     ATH_CHECK(ops_float(q, op, "q"));
@@ -71,30 +85,76 @@ ath_status ath_gdn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tenso
                         "state [nv, dk, dv], nv a multiple of nk",
                         (long long)T, (long long)nk, (long long)dk, (long long)v->shape[0],
                         (long long)nv, (long long)dv);
+    *j = (job){.q = q, .k = k, .v = v, .g = g, .beta = beta, .state = state, .out = out,
+               .q_scale = q_scale, .T = T, .nk = nk, .dk = dk, .nv = nv, .dv = dv};
+    return ATH_OK;
+}
 
+/* Value head h over every token: its state, then out[:, h, :]. */
+static void run_head(const job *j, int64_t h)
+{
+    const ath_tensor *q = j->q, *k = j->k, *v = j->v, *g = j->g, *beta = j->beta, *out = j->out;
+    const int64_t nk = j->nk, dk = j->dk, nv = j->nv, dv = j->dv;
     const int64_t group = nv / nk;
-    float *S0 = state->data;
-    for (int64_t t = 0; t < T; t++)
-        for (int64_t h = 0; h < nv; h++) {
-            float *S = S0 + h * dk * dv;
-            const int64_t qk = (t * nk + h / group) * dk;   /* query/key head of value head h */
-            const int64_t vb = (t * nv + h) * dv;
-            const float alpha = expf(ld(g, t * nv + h));
-            const float b = ld(beta, t * nv + h);
-            for (int64_t j = 0; j < dv; j++) {
-                float u = 0.0f;
-                for (int64_t i = 0; i < dk; i++) {
-                    S[i * dv + j] *= alpha;
-                    u += S[i * dv + j] * ld(k, qk + i);
-                }
-                float delta = (ld(v, vb + j) - u) * b;
-                float o = 0.0f;
-                for (int64_t i = 0; i < dk; i++) {
-                    S[i * dv + j] += ld(k, qk + i) * delta;
-                    o += S[i * dv + j] * (ld(q, qk + i) * q_scale);
-                }
-                st(out, vb + j, o);
+    float *S = (float *)j->state->data + h * dk * dv;
+    for (int64_t t = 0; t < j->T; t++) {
+        const int64_t qk = (t * nk + h / group) * dk;   /* query/key head of value head h */
+        const int64_t vb = (t * nv + h) * dv;
+        const float alpha = expf(ld(g, t * nv + h));
+        const float b = ld(beta, t * nv + h);
+        for (int64_t c = 0; c < dv; c++) {
+            float u = 0.0f;
+            for (int64_t i = 0; i < dk; i++) {
+                S[i * dv + c] *= alpha;
+                u += S[i * dv + c] * ld(k, qk + i);
             }
+            float delta = (ld(v, vb + c) - u) * b;
+            float o = 0.0f;
+            for (int64_t i = 0; i < dk; i++) {
+                S[i * dv + c] += ld(k, qk + i) * delta;
+                o += S[i * dv + c] * (ld(q, qk + i) * j->q_scale);
+            }
+            st(out, vb + c, o);
         }
+    }
+}
+
+ath_status ath_gdn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                       const ath_tensor *g, const ath_tensor *beta, float q_scale,
+                       ath_tensor *state, ath_tensor *out)
+{
+    job j;
+    ATH_CHECK(check(q, k, v, g, beta, q_scale, state, out, &j));
+    for (int64_t h = 0; h < j.nv; h++)
+        run_head(&j, h);
+    return ATH_OK;
+}
+
+/* ---- ath_gdn_fast ------------------------------------------------------------
+ *
+ * One task per value head. The heads cost the same, so the tasks are even;
+ * a head's tokens stay in order on one thread, as the recurrence needs.
+ */
+
+/* Multiply-adds below which waking the pool costs more than it saves (the
+ * threshold of ath_matmul_fast). */
+#define MIN_WORK_PER_RUN 262144.0
+
+static void task(void *ctx, int32_t h, int32_t n)
+{
+    (void)n;
+    run_head(ctx, h);
+}
+
+ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                        const ath_tensor *g, const ath_tensor *beta, float q_scale,
+                        ath_tensor *state, ath_tensor *out, ath_pool *pool)
+{
+    job j;
+    ATH_CHECK(check(q, k, v, g, beta, q_scale, state, out, &j));
+    /* per token and head, about 4 dk dv multiply-adds */
+    if ((double)j.T * (double)j.nv * 4.0 * (double)j.dk * (double)j.dv < MIN_WORK_PER_RUN)
+        pool = NULL;
+    ath_pool_run(pool, (int32_t)j.nv, task, &j);
     return ATH_OK;
 }

@@ -465,6 +465,42 @@ ATH_TEST(conv_streaming)
 
 /* ---- Gated DeltaNet ------------------------------------------------------------------ */
 
+/* The fast path computes every (query, head) pair with the reference's
+ * function: the same bits for every dtype, on one thread or several, for a
+ * prompt, a prompt after a cache, a single query, and grouped heads. The
+ * larger shapes pass the threshold below which the pool is not woken. */
+ATH_TEST(attn_fast_same_bits)
+{
+    static const int64_t shapes[][6] = {   /* T, S, nh, nkv, d, dv */
+        {1, 1, 1, 1, 4, 4}, {1, 9, 4, 2, 8, 8}, {5, 5, 4, 1, 8, 6}, {37, 50, 8, 2, 16, 16},
+        {70, 70, 8, 2, 64, 64}, {16, 400, 4, 4, 32, 24},
+    };
+    static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
+    for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
+        for (int c = 0; c < 4; c++) {   /* dtypes of q, k, v and of out */
+            const int64_t T = shapes[i][0], S = shapes[i][1], nh = shapes[i][2], nkv = shapes[i][3];
+            const int64_t d = shapes[i][4], dv = shapes[i][5];
+            ath_tensor q = random_tensor(dt[c & 1], 3, (const int64_t[]){T, nh, d});
+            ath_tensor k = random_tensor(dt[c & 1], 3, (const int64_t[]){S, nkv, d});
+            ath_tensor v = random_tensor(dt[c & 1], 3, (const int64_t[]){S, nkv, dv});
+            ath_tensor ref = mk(dt[c >> 1], 3, (const int64_t[]){T, nh, dv}, NULL);
+            ath_tensor one = mk(dt[c >> 1], 3, (const int64_t[]){T, nh, dv}, NULL);
+            ath_tensor many = mk(dt[c >> 1], 3, (const int64_t[]){T, nh, dv}, NULL);
+            ATH_EXPECT_OK(ath_attn_ref(&q, &k, &v, 0.3f, &ref));
+            ATH_EXPECT_OK(ath_attn_fast(&q, &k, &v, 0.3f, &one, NULL));
+            ATH_EXPECT_OK(ath_attn_fast(&q, &k, &v, 0.3f, &many, &pool));
+            ATH_EXPECT(same_bits(&ref, &one));
+            ATH_EXPECT(same_bits(&ref, &many));
+        }
+
+    /* the arguments are checked as in the reference */
+    ath_tensor q = F(SHAPE(2, 2, 4), NULL), k = F(SHAPE(3, 1, 4), NULL), out = F(SHAPE(2, 2, 4), NULL);
+    ATH_EXPECT_OK(ath_attn_fast(&q, &k, &k, 1.0f, &out, &pool));
+    ATH_EXPECT_STATUS(ath_attn_fast(NULL, &k, &k, 1.0f, &out, &pool), ATH_ERR_INVALID_ARG);
+    ath_tensor late = F(SHAPE(1, 1, 4), NULL);   /* fewer keys than queries */
+    ATH_EXPECT_STATUS(ath_attn_fast(&q, &late, &late, 1.0f, &out, &pool), ATH_ERR_INVALID_ARG);
+}
+
 ATH_TEST(gdn_gates_hand)
 {
     ath_tensor a = F(SHAPE(2, 2), VALS(0, 30, 0, -30)), b = F(SHAPE(2, 2), VALS(0, 2, -2, 0));
@@ -552,6 +588,52 @@ ATH_TEST(gdn_heads_and_streaming)
     ATH_EXPECT(same_bits(&S, &S3));
 }
 
+/* The fast path runs each value head with the reference's function: the
+ * same outputs and the same final state, bit for bit, on one thread or
+ * several, from a state that is not zero, with grouped heads. */
+ATH_TEST(gdn_fast_same_bits)
+{
+    static const int64_t shapes[][5] = {   /* T, nk, nv, dk, dv */
+        {1, 1, 1, 4, 3}, {5, 2, 4, 4, 3}, {20, 4, 8, 32, 32}, {3, 2, 6, 64, 64}, {1, 16, 16, 128, 128},
+    };
+    static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
+    for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
+        for (int c = 0; c < 2; c++) {   /* dtype of v and out */
+            const int64_t T = shapes[i][0], nk = shapes[i][1], nv = shapes[i][2], dk = shapes[i][3];
+            const int64_t dv = shapes[i][4];
+            ath_tensor q = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){T, nk, dk});
+            ath_tensor k = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){T, nk, dk});
+            ath_tensor v = random_tensor(dt[c], 3, (const int64_t[]){T, nv, dv});
+            ath_tensor g = random_tensor(ATH_DTYPE_F32, 2, (const int64_t[]){T, nv});
+            ath_tensor beta = random_tensor(dt[c], 2, (const int64_t[]){T, nv});
+            for (int64_t e = 0; e < T * nv; e++) {               /* g <= 0, beta in (0, 1) */
+                ath_store_f32(g.data, g.dtype, e, -fabsf(at(&g, e)));
+                ath_store_f32(beta.data, beta.dtype, e, 0.5f + 0.5f * at(&beta, e));
+            }
+            ath_tensor s_ref = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){nv, dk, dv});
+            ath_tensor s_one = F(SHAPE(nv, dk, dv), NULL), s_many = F(SHAPE(nv, dk, dv), NULL);
+            memcpy(s_one.data, s_ref.data, ath_tensor_nbytes(&s_ref));
+            memcpy(s_many.data, s_ref.data, ath_tensor_nbytes(&s_ref));
+            ath_tensor ref = mk(dt[c], 3, (const int64_t[]){T, nv, dv}, NULL);
+            ath_tensor one = mk(dt[c], 3, (const int64_t[]){T, nv, dv}, NULL);
+            ath_tensor many = mk(dt[c], 3, (const int64_t[]){T, nv, dv}, NULL);
+            ATH_EXPECT_OK(ath_gdn_ref(&q, &k, &v, &g, &beta, 0.25f, &s_ref, &ref));
+            ATH_EXPECT_OK(ath_gdn_fast(&q, &k, &v, &g, &beta, 0.25f, &s_one, &one, NULL));
+            ATH_EXPECT_OK(ath_gdn_fast(&q, &k, &v, &g, &beta, 0.25f, &s_many, &many, &pool));
+            ATH_EXPECT(same_bits(&ref, &one) && same_bits(&s_ref, &s_one));
+            ATH_EXPECT(same_bits(&ref, &many) && same_bits(&s_ref, &s_many));
+        }
+
+    /* the arguments are checked as in the reference */
+    ath_tensor q = F(SHAPE(1, 1, 2), NULL), v = F(SHAPE(1, 2, 2), NULL), g = F(SHAPE(1, 2), NULL);
+    ath_tensor st = F(SHAPE(2, 2, 2), NULL), out = F(SHAPE(1, 2, 2), NULL);
+    ATH_EXPECT_OK(ath_gdn_fast(&q, &q, &v, &g, &g, 1.0f, &st, &out, &pool));
+    ath_tensor bad = F(SHAPE(3, 2, 2), NULL);   /* one state per value head */
+    ATH_EXPECT_STATUS(ath_gdn_fast(&q, &q, &v, &g, &g, 1.0f, &bad, &out, &pool), ATH_ERR_INVALID_ARG);
+    ath_tensor sb = B(SHAPE(2, 2, 2), NULL);    /* the state is f32 */
+    ATH_EXPECT_STATUS(ath_gdn_fast(&q, &q, &v, &g, &g, 1.0f, &sb, &out, &pool), ATH_ERR_TYPE);
+}
+
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(bf16_rounding),
     ATH_TEST_ENTRY(op_argument_checks),
@@ -565,11 +647,13 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(act_hand),
     ATH_TEST_ENTRY(attn_hand),
     ATH_TEST_ENTRY(attn_decode_matches_prefill),
+    ATH_TEST_ENTRY(attn_fast_same_bits),
     ATH_TEST_ENTRY(conv_hand),
     ATH_TEST_ENTRY(conv_streaming),
     ATH_TEST_ENTRY(gdn_gates_hand),
     ATH_TEST_ENTRY(gdn_hand),
     ATH_TEST_ENTRY(gdn_heads_and_streaming),
+    ATH_TEST_ENTRY(gdn_fast_same_bits),
 };
 
 int main(int argc, char **argv)

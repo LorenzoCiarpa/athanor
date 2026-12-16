@@ -120,6 +120,12 @@ ath_status ath_add_ref(const ath_tensor *a, const ath_tensor *b, ath_tensor *out
 ath_status ath_attn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, float scale,
                         ath_tensor *out);
 
+/* The same contract and the same bits as ath_attn_ref, with the (query,
+ * head) pairs spread over the threads of pool (NULL: the calling thread
+ * only). The CPU forward pass uses it; src/ops/README.md, Fast CPU paths. */
+ath_status ath_attn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, float scale,
+                         ath_tensor *out, ath_pool *pool);
+
 /* ---- conv.c ---------------------------------------------------------------- */
 
 /* Causal depthwise convolution over time, with a running state:
@@ -154,6 +160,13 @@ ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath
 ath_status ath_gdn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                        const ath_tensor *g, const ath_tensor *beta, float q_scale,
                        ath_tensor *state, ath_tensor *out);
+
+/* The same contract and the same bits as ath_gdn_ref, with the value heads
+ * spread over the threads of pool (NULL: the calling thread only). The CPU
+ * forward pass uses it; src/ops/README.md, Fast CPU paths. */
+ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                        const ath_tensor *g, const ath_tensor *beta, float q_scale,
+                        ath_tensor *state, ath_tensor *out, ath_pool *pool);
 
 /* ---- sample.c (step 5) ----------------------------------------------------- */
 
