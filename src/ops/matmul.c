@@ -74,6 +74,12 @@ enum { CHAINS = 8 };
 /* Multiply-adds below which waking the pool costs more than it saves. */
 #define MIN_WORK_PER_RUN 262144.0
 
+/* Tasks per thread. The pool hands tasks to whichever thread is free
+ * (core/threads.h), so with several tasks per thread a core slowed by other
+ * work runs fewer of them, instead of holding up the run with a share as
+ * large as the others'. */
+enum { TASKS_PER_THREAD = 4 };
+
 typedef struct {
     const ath_tensor *x, *w, *out;
     int64_t           N, M, K;
@@ -133,7 +139,8 @@ ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor 
     job j = {.x = x, .w = w, .out = out};
     ATH_CHECK(check(x, w, out, &j.N, &j.M, &j.K));
     j.blocks = (j.M + CHAINS - 1) / CHAINS;
-    int64_t n = ath_pool_threads(pool);
+    const int64_t threads = ath_pool_threads(pool);
+    int64_t n = threads > 1 ? threads * TASKS_PER_THREAD : 1;
     if (n > j.blocks)
         n = j.blocks;
     if (n > 1 && (double)j.N * (double)j.M * (double)j.K < MIN_WORK_PER_RUN)
