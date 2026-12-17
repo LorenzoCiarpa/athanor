@@ -223,8 +223,10 @@ enum { CHAINS = 8 };
 /* Tasks per thread. The pool hands tasks to whichever thread is free
  * (core/threads.h), so with several tasks per thread a core slowed by other
  * work runs fewer of them, instead of holding up the run with a share as
- * large as the others'. */
-enum { TASKS_PER_THREAD = 4 };
+ * large as the others'. Step C1 chose 4; with the vector paths of step C2,
+ * 16 evens out the end of a run better (A/B: decode +1.5 %, prefill of 2048
+ * tokens +3 %, with 8 in between). */
+enum { TASKS_PER_THREAD = 16 };
 
 typedef struct {
     const ath_tensor *x, *w, *out;
