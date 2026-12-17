@@ -506,12 +506,11 @@ static void pairs_tiles_task(void *ctx, int32_t t, int32_t n)
  * register q holds pair q of the 16 outputs, then one VDPBF16PS per row of x
  * and pair. The pairs past the last 16 continue in dp_step, lane by lane. */
 __attribute__((target("avx512f,avx512bf16,fma")))
-static void pairs_rows_task(void *ctx, int32_t t, int32_t n)
+static void pairs_rows(const job *j, int64_t b0, int64_t b1)
 {
-    const job *j = ctx;
     const int64_t K = j->K, M = j->M, N = j->N;
     const uint16_t *x = j->x->data, *wall = j->w->data;
-    for (int64_t b = j->blocks * t / n; b < j->blocks * (t + 1) / n; b++) {
+    for (int64_t b = b0; b < b1; b++) {
         const int64_t m0 = b * 16;
         const uint16_t *w = wall + m0 * K;
         __m512 acc[TILE_MIN_ROWS];
@@ -555,6 +554,35 @@ static void pairs_rows_task(void *ctx, int32_t t, int32_t n)
             }
             ops_store16(j->out, r * M + m0, acc[r]);
         }
+    }
+}
+
+static void pairs_rows_task(void *ctx, int32_t t, int32_t n)
+{
+    const job *j = ctx;
+    pairs_rows(j, j->blocks * t / n, j->blocks * (t + 1) / n);
+}
+
+/* Several matmuls in one run: the blocks of all of them, numbered in order,
+ * split into ranges. */
+typedef struct {
+    const job *jobs;
+    int32_t    n;
+    int64_t    blocks;   /* of all the jobs */
+} multi;
+
+static void pairs_rows_multi_task(void *ctx, int32_t t, int32_t n)
+{
+    const multi *mu = ctx;
+    int64_t u0 = mu->blocks * t / n, u1 = mu->blocks * (t + 1) / n, base = 0;
+    for (int32_t i = 0; i < mu->n && u0 < u1; i++) {
+        const job *j = &mu->jobs[i];
+        if (u0 < base + j->blocks) {
+            const int64_t e = u1 < base + j->blocks ? u1 : base + j->blocks;
+            pairs_rows(j, u0 - base, e - base);
+            u0 = e;
+        }
+        base += j->blocks;
     }
 }
 
@@ -604,5 +632,46 @@ ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor 
 #endif
     j.blocks = (j.M + CHAINS - 1) / CHAINS;
     ath_pool_run(pool, tasks_for(&j, pool, j.blocks), rows_task, &j);
+    return ATH_OK;
+}
+
+ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_tensor *const *w, ath_tensor *const *out, int32_t n,
+                             ath_pool *pool, ath_arena *scratch)
+{
+    enum { MAX_N = 8 };
+    if (n < 1 || n > MAX_N)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "ath_matmul_fast_n takes 1 to %d matmuls, not %d", MAX_N, n);
+    job jobs[MAX_N];
+    bool together = true;
+    for (int32_t i = 0; i < n; i++) {
+        jobs[i] = (job){.x = x, .w = w[i], .out = out[i]};
+        ATH_CHECK(check(x, w[i], out[i], &jobs[i].N, &jobs[i].M, &jobs[i].K));
+#ifdef HAVE_TILES
+        together = together && pairs_order(x, w[i]) && jobs[i].N < TILE_MIN_ROWS && jobs[i].M >= PANEL;
+#else
+        together = false;
+#endif
+    }
+#ifdef HAVE_TILES
+    if (together && ops_avx512_bf16()) {   /* decode: every block of every matmul in one run */
+        multi mu = {.jobs = jobs, .n = n};
+        double work = 0;
+        for (int32_t i = 0; i < n; i++) {
+            jobs[i].blocks = jobs[i].M / 16;
+            mu.blocks += jobs[i].blocks;
+            work += (double)jobs[i].N * (double)jobs[i].M * (double)jobs[i].K;
+        }
+        const int64_t threads = ath_pool_threads(pool);
+        int64_t tasks = threads > 1 && work >= MIN_WORK_PER_RUN ? threads * TASKS_PER_THREAD : 1;
+        tasks = tasks > mu.blocks ? mu.blocks : tasks;
+        ath_pool_run(pool, (int32_t)tasks, pairs_rows_multi_task, &mu);
+        for (int32_t i = 0; i < n; i++)
+            if (jobs[i].M % 16)
+                one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
+        return ATH_OK;
+    }
+#endif
+    for (int32_t i = 0; i < n; i++)
+        ATH_CHECK(ath_matmul_fast(x, w[i], out[i], pool, scratch));
     return ATH_OK;
 }

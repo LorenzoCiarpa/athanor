@@ -384,6 +384,43 @@ ATH_TEST(rows_fast_same_bits)
     ATH_EXPECT_STATUS(ath_conv_fast(&x, &wc, &st0, ATH_ACT_SILU, &x, &pool), ATH_ERR_INVALID_ARG);
 }
 
+/* ath_matmul_fast_n gives each matmul's reference bits: one run of the pool
+ * in decode (bf16, fewer than 8 rows, several weights of different heights,
+ * one not a multiple of 16), one matmul after the other otherwise; its
+ * arguments are checked. */
+ATH_TEST(matmul_fast_n_same_bits)
+{
+    static const int64_t rows[] = {1, 3, 7, 20};
+    static const int64_t heights[] = {48, 16, 300, 33};
+    static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
+    for (size_t ri = 0; ri < ATH_ARRAY_LEN(rows); ri++)
+        for (int c = 0; c < 2; c++) {
+            const int64_t N = rows[ri], K = 100;
+            ath_tensor x = random_tensor(dt[c], 2, (const int64_t[]){N, K});
+            ath_tensor w[4], r[4], o[4];
+            const ath_tensor *wp[4];
+            ath_tensor *op[4];
+            for (int i = 0; i < 4; i++) {
+                w[i] = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){heights[i], K});
+                r[i] = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, heights[i]}, NULL);
+                o[i] = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, heights[i]}, NULL);
+                ATH_EXPECT_OK(ath_matmul_ref(&x, &w[i], &r[i]));
+                wp[i] = &w[i];
+                op[i] = &o[i];
+            }
+            ATH_EXPECT_OK(ath_matmul_fast_n(&x, wp, op, 4, &pool, &arena));
+            for (int i = 0; i < 4; i++)
+                ATH_EXPECT(same_bits(&r[i], &o[i]));
+        }
+    ath_tensor x = B(SHAPE(1, 8), NULL), w = B(SHAPE(16, 8), NULL), o = B(SHAPE(1, 16), NULL), bad = B(SHAPE(1, 5), NULL);
+    const ath_tensor *wp[2] = {&w, &w};
+    ath_tensor *op[2] = {&o, &bad};
+    ATH_EXPECT_STATUS(ath_matmul_fast_n(&x, wp, op, 0, &pool, &arena), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_matmul_fast_n(&x, wp, op, 9, &pool, &arena), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_matmul_fast_n(&x, wp, op, 2, &pool, &arena), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_OK(ath_matmul_fast_n(&x, wp, op, 1, &pool, &arena));
+}
+
 /* ---- norms ------------------------------------------------------------------- */
 
 ATH_TEST(rmsnorm_hand)
@@ -825,6 +862,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(gdn_hand),
     ATH_TEST_ENTRY(gdn_heads_and_streaming),
     ATH_TEST_ENTRY(gdn_fast_same_bits),
+    ATH_TEST_ENTRY(matmul_fast_n_same_bits),
     ATH_TEST_ENTRY(expf_same_bits),
     ATH_TEST_ENTRY(rows_fast_same_bits),
 };

@@ -65,6 +65,14 @@ ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *
 ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *out, ath_pool *pool,
                            ath_arena *scratch);
 
+/* out[i] = x · w[i]ᵀ for i < n (n at most 8), each with the contract and the
+ * bits of ath_matmul_fast. In a decode step (bf16, fewer than 8 rows, a CPU
+ * with AVX512_BF16) the n matmuls run as one run of the pool, which saves
+ * the pool's start and end per matmul; otherwise one after the other
+ * (step C2). */
+ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_tensor *const *w, ath_tensor *const *out, int32_t n,
+                             ath_pool *pool, ath_arena *scratch);
+
 /* ---- norm.c ---------------------------------------------------------------- */
 
 /* RMSNorm over the last dimension:

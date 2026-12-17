@@ -118,7 +118,13 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     /* projections; the values go straight into the cache */
     ath_tensor qg, qg_rows, q, q_rows, gate, gate_rows, k, k_rows, v_flat;
     ATH_CHECK(tmp(f, &qg, act, 2, T, nh * 2 * hd, 0));
-    ATH_CHECK(ath_matmul_fast(xn, &L->q_proj->t, &qg, f->pool, f->a));
+    ATH_CHECK(tmp(f, &k, act, 2, T, nkv * hd, 0));
+    ATH_CHECK(view(&v_new, &v_flat, 2, T, nkv * hd, 0));
+    {
+        const ath_tensor *w[3] = {&L->q_proj->t, &L->k_proj->t, &L->v_proj->t};
+        ath_tensor *o[3] = {&qg, &k, &v_flat};
+        ATH_CHECK(ath_matmul_fast_n(xn, w, o, 3, f->pool, f->a));
+    }
     ATH_CHECK(tmp(f, &q, act, 3, T, nh, hd));
     ATH_CHECK(tmp(f, &gate, act, 3, T, nh, hd));
     ATH_CHECK(view(&qg, &qg_rows, 2, T * nh, 2 * hd, 0));
@@ -126,10 +132,6 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     ATH_CHECK(view(&gate, &gate_rows, 2, T * nh, hd, 0));
     copy_cols(&qg_rows, 0, &q_rows);     /* per head: query [0, hd), gate [hd, 2 hd) */
     copy_cols(&qg_rows, hd, &gate_rows);
-    ATH_CHECK(tmp(f, &k, act, 2, T, nkv * hd, 0));
-    ATH_CHECK(ath_matmul_fast(xn, &L->k_proj->t, &k, f->pool, f->a));
-    ATH_CHECK(view(&v_new, &v_flat, 2, T, nkv * hd, 0));
-    ATH_CHECK(ath_matmul_fast(xn, &L->v_proj->t, &v_flat, f->pool, f->a));
 
     /* QK-norm (zero-centered, per head), then RoPE; rotated keys into the cache */
     ath_tensor qn, kn, qn3, kn3, qr;
@@ -172,10 +174,11 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     ATH_CHECK(tmp(f, &z, act, 2, T, value_dim, 0));
     ATH_CHECK(tmp(f, &a, act, 2, T, nv, 0));
     ATH_CHECK(tmp(f, &b, act, 2, T, nv, 0));
-    ATH_CHECK(ath_matmul_fast(xn, &L->qkv_proj->t, &qkv, f->pool, f->a));
-    ATH_CHECK(ath_matmul_fast(xn, &L->z_proj->t, &z, f->pool, f->a));
-    ATH_CHECK(ath_matmul_fast(xn, &L->a_proj->t, &a, f->pool, f->a));
-    ATH_CHECK(ath_matmul_fast(xn, &L->b_proj->t, &b, f->pool, f->a));
+    {
+        const ath_tensor *w[4] = {&L->qkv_proj->t, &L->z_proj->t, &L->a_proj->t, &L->b_proj->t};
+        ath_tensor *o[4] = {&qkv, &z, &a, &b};
+        ATH_CHECK(ath_matmul_fast_n(xn, w, o, 4, f->pool, f->a));
+    }
 
     /* convolution over all conv_dim channels, then the split into q, k, v */
     ath_tensor conv_state, mixed, q, k, v, q2, k2, v2;
@@ -225,8 +228,11 @@ static ath_status mlp(fwd *f, const ath_qwen35_layer *L, const ath_tensor *xn, a
     ATH_CHECK(tmp(f, &gate, f->act, 2, T, I, 0));
     ATH_CHECK(tmp(f, &up, f->act, 2, T, I, 0));
     ATH_CHECK(tmp(f, &h, f->act, 2, T, I, 0));
-    ATH_CHECK(ath_matmul_fast(xn, &L->gate_proj->t, &gate, f->pool, f->a));
-    ATH_CHECK(ath_matmul_fast(xn, &L->up_proj->t, &up, f->pool, f->a));
+    {
+        const ath_tensor *w[2] = {&L->gate_proj->t, &L->up_proj->t};
+        ath_tensor *o[2] = {&gate, &up};
+        ATH_CHECK(ath_matmul_fast_n(xn, w, o, 2, f->pool, f->a));
+    }
     ATH_CHECK(ath_swiglu_fast(&gate, &up, &h, f->pool));
     return ath_matmul_fast(&h, &L->down_proj->t, out, f->pool, f->a);
 }
