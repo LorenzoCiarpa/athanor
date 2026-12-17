@@ -9,7 +9,7 @@ src/ops/<op>.cu   GPU kernel(s), CUDA C compiled for CUDA and HIP
 tests/test_ops.c  ref vs golden data; GPU vs ref; fast vs ref
 ```
 
-`ops.h` declares the functions with their shapes, dtypes and math. Step 3 landed the CPU references; step 4 the first fast CPU path, `ath_matmul_fast`; step C1 (the `cpu-only` line) `ath_attn_fast` and `ath_gdn_fast`. The entry point per op that dispatches on the device of its arguments joins `ops.h` with the GPU kernels (step 7). Until then callers use the `_ref` functions, and the forward pass uses the three fast paths.
+`ops.h` declares the functions with their shapes, dtypes and math. Step 3 landed the CPU references; step 4 the first fast CPU path, `ath_matmul_fast`; step C1 (the `cpu-only` line) `ath_attn_fast` and `ath_gdn_fast`; step C2 the `_fast` versions of the row-wise ops and the AVX-512 paths. The entry point per op that dispatches on the device of its arguments joins `ops.h` with the GPU kernels (step 7). Until then callers use the `_ref` functions, and the forward pass uses the fast paths.
 
 ## The references (step 3)
 
@@ -17,8 +17,10 @@ tests/test_ops.c  ref vs golden data; GPU vs ref; fast vs ref
 | --- | --- |
 | `ops.h` | every signature, with shapes, dtypes and math; the conventions below |
 | `check.h` | private: argument checks shared by the `_ref` functions, element access (`ld`, `st`) |
+| `par.h`, `par.c` (step C2) | private: `ops_par_rows`, an op's rows in ranges on the threads of a pool |
+| `simd.h`, `simd.c` (step C2) | private: the CPU checks (`ops_avx512`, `ops_avx512_bf16`, `ops_fma`), `ops_expf` and `ops_expf16`, 16-lane loads and stores of f32 and bf16 |
 | `embed.c` | `ath_embed_ref` |
-| `matmul.c` | `ath_matmul_ref`: `x · wᵀ` against a weight in checkpoint layout `[M, K]`; `ath_matmul_fast` (step 4, below) |
+| `matmul.c` | `ath_matmul_ref`: `x · wᵀ` against a weight in checkpoint layout `[M, K]`, in the order of the bf16 dot product for bf16 × bf16 (step C2, below); `ath_matmul_fast` (step 4, below) |
 | `norm.c` | `ath_rmsnorm_ref` (plain or zero-centered: `w_offset` 0 or 1), `ath_rmsnorm_gated_ref` (SiLU gate), `ath_l2norm_ref` |
 | `rope.c` | `ath_rope_ref`: rotate-half on the first `rope_dim` dimensions of each head |
 | `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` |
@@ -31,6 +33,8 @@ Conventions, stated once in `ops.h`:
 
 - Tensors are `ath_tensor` descriptors: contiguous, row-major, in host memory. Activations and weights are f32 or bf16 in any mix; the dtype of an output is the dtype the result is rounded to.
 - Arithmetic and accumulation in fp32, one rounding at the end. An intermediate rounding happens only where the reference does it and the contract records it (the normalized value in `rmsnorm_gated`, the cos/sin tables in `rope`).
+- exp is `ops_expf` (`simd.h`, step C2): glibc's `expf` algorithm with its FMA build's roundings, the same bits as this project's development machine's libm for every input, and the same on every machine.
+- A bf16 × bf16 matmul sums in the order of the CPU's bf16 dot product, VDPBF16PS (step C2, the maintainer's decision under invariant 6): pairs of k in order, the odd term of each pair first, the exact product added with one rounding per step, values below 2^-126 flushed to zero. Any other dtype combination sums in order of k, a rounded product and a rounded sum per step.
 - `_ref` functions allocate nothing: the state of `conv` and `gdn` is the caller's tensor, read and updated in place, which is also how decode works.
 - Ops know shapes, never models: the zero-centered RMSNorm is `w_offset = 1`, the Gated DeltaNet query scale and L2-norm epsilon are arguments, the L2 norm is a separate op that the family composes before the recurrence.
 
@@ -68,18 +72,41 @@ Every function is tested on hand-computed cases in `tests/test_ops.c` and agains
 
 On a 1298-token prompt at 8 threads the prefill went from about 40 s to about 22 s (Ryzen 7 9800X3D, measured in one session; not a performance claim; `docs/STATUS.md`, step C1).
 
+### Every op on the pool, and AVX-512 (step C2)
+
+The rule stays the one of step 4: a fast path gives its reference's bits, with any number of threads. Step C2 adds two ways of keeping it.
+
+- **Ranges of rows.** `ath_rmsnorm_fast`, `ath_rmsnorm_gated_fast`, `ath_l2norm_fast`, `ath_rope_fast`, `ath_swiglu_fast`, `ath_sigmoid_mul_fast`, `ath_add_fast` and `ath_conv_fast` run their reference's loop, written as a function of a range of rows (elements; channels for the convolution), through `ops_par_rows` (`par.h`).
+- **One lane, one chain.** The AVX-512 paths put different outputs in the 16 lanes of a register (matmul outputs, attention queries, Gated DeltaNet state columns, elements), never different terms of one sum. Each lane then does the reference's operations in the reference's order, with a separate multiply and add where the reference rounds twice.
+
+| Path | Used when | What a register holds |
+| --- | --- | --- |
+| matmul, bf16 tiles | x and w bf16, AVX512_BF16, at least 8 rows, a scratch arena | 16 outputs of one row; one VDPBF16PS per row and pair of k, on x and the weights packed as 32-bit pairs `[pairs][16]` in scratch |
+| matmul, bf16 rows | x and w bf16, AVX512_BF16, fewer than 8 rows (decode) | 16 outputs of one row, from 16 weight rows × 16 pairs transposed in registers; the next 32 KB block prefetched into L2 |
+| matmul, fp32 tiles | x or w f32, AVX-512, at least 8 rows, a scratch arena | 16 outputs of one row; multiply by a broadcast of x, then add |
+| attention | AVX-512, at least 16 queries, a scratch arena | 16 queries; score tiles of 16 keys, keys and values converted to fp32 once per call; the scaled scores kept per thread (`ath_pool_self`); exp on 16 lanes |
+| Gated DeltaNet | AVX-512, dv a multiple of 16 | 16 columns of a head's state, over every token |
+| norms, activations, convolution | AVX-512 | 16 elements (16 channels for the convolution); the statistic of a norm stays one chain per row |
+
+- The paths are chosen at run time (`simd.h`); the build has no `-march`. `ATH_NO_AVX512=1` turns them off (the tests use it to check the scalar paths).
+- Without AVX512_BF16 a bf16 × bf16 matmul runs `dot_pairs`, the order in scalar C, the same bits.
+- The packing of the tiles lives in the scratch arena for one call: the weights keep the checkpoint layout.
+- `tests/test_ops.c` checks every path against its reference (`*_fast_same_bits`, `expf_same_bits`); `tests/test_golden.c` runs the matmul records through both the rows and the tiles path.
+
+At 8192 tokens the prefill went from 40.6 to 1480 tokens/s, against llama.cpp's 1257 in the same session (report `docs/results/2026-12-17-c2-cpu-compare/`).
+
 ## Op list
 
 | Op | Content | Step |
 | --- | --- | --- |
 | `embed` | token embedding lookup | 3 |
-| `norm` | RMSNorm (parameterization per contract), gated RMSNorm, L2 norm | 3 |
-| `rope` | rotary embedding, full or partial | 3 |
-| `act` | SwiGLU, sigmoid gates, residual add | 3 |
-| `matmul` | dense GEMM/GEMV for bf16 and f32; per-format GEMV/GEMM from phase 2 | 3 (ref), 4 (fast CPU), 7 (GPU), 9–10 (fast GPU) |
-| `attn` | causal attention with GQA: naive reference, on the CPU pool since C1; tiled prefill and split-K decode on GPU | 3, C1, 7, 9, 10 |
-| `conv` | short depthwise causal conv1d with state | 3 |
-| `gdn` | Gated DeltaNet: gates; recurrent reference (CPU and GPU decode), on the CPU pool per head since C1; chunkwise-parallel GPU prefill | 3, C1, 7, 10 |
+| `norm` | RMSNorm (parameterization per contract), gated RMSNorm, L2 norm | 3, C2 (fast) |
+| `rope` | rotary embedding, full or partial | 3, C2 (fast) |
+| `act` | SwiGLU, sigmoid gates, residual add | 3, C2 (fast) |
+| `matmul` | dense GEMM/GEMV for bf16 and f32; per-format GEMV/GEMM from phase 2 | 3 (ref), 4 (fast CPU), C2 (AVX-512, the bf16 order), 7 (GPU), 9–10 (fast GPU) |
+| `attn` | causal attention with GQA: naive reference, on the CPU pool since C1, AVX-512 prefill since C2; tiled prefill and split-K decode on GPU | 3, C1, C2, 7, 9, 10 |
+| `conv` | short depthwise causal conv1d with state | 3, C2 (fast) |
+| `gdn` | Gated DeltaNet: gates; recurrent reference (CPU and GPU decode), on the CPU pool per head since C1, per 16 state columns on AVX-512 since C2; chunkwise-parallel GPU prefill | 3, C1, C2, 7, 10 |
 | `moe` | router top-k, expert dispatch, grouped GEMM, shared expert | 12 |
 | `sample` | greedy, temperature, top-k, top-p, min-p (step 5); presence and repetition penalties later; GPU sampling | 5, 9 |
 | `quant` | (de)quantization per format | Q1 |
@@ -94,4 +121,4 @@ Backward functions for each op are added in phase 4 (T1) in the same files, with
 
 - Kernels are parameterized by shape; specializations for hot shapes (head dimension, group size) are instantiated by macros in one place per op.
 - Fused or model-specific kernels do not belong here: they go in `src/models/<family>/fused.cu`.
-- The `_ref` functions are the truth. Optimizations go in `_fast` or `.cu`, never in `_ref`.
+- The `_ref` functions are the truth. Optimizations go in `_fast` or `.cu`, never in `_ref`. A change of a reference's numerics (step C2: `ops_expf`, the bf16 order of the matmul) is a decision under invariant 6, not an optimization.

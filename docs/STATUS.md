@@ -6,11 +6,75 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C1: CPU prefill on every core** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-16 on branch `c1-cpu-prefill`, from `cpu-only`. **Done 2026-12-16** (committed locally, not pushed: `cpu-only` has no remote branch; merge into `cpu-only` at the maintainer's request).
+**Step C2: CPU prefill at llama.cpp's speed** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-16 on branch `c2-cpu-bench`, from `c1-cpu-prefill`. **Done 2026-12-17** (committed locally, not pushed).
+
+Goal: measure athanor against llama.cpp, ollama and vLLM on the CPU with the same model, then bring athanor's CPU prefill to llama.cpp's speed (the maintainer's goal, 2026-12-17). At the end of step C1 athanor prefilled 40.6 tokens/s at 8192 tokens against llama.cpp's 1176; decode was closer (30.4 against 36.7 tokens/s). Report: `docs/results/2026-12-17-c2-cpu-compare/`.
+
+### Tasks
+
+- [x] **C2.1 `athanor bench` on the CPU.** `tools/bench.c`: `ppN` and `tgN@dD` as llama-bench names them, pseudo-random ids, warm-up and measured runs, the median with min and max, and the JSON report of `docs/BENCHMARKS.md`. A tg test runs its depth prompt once and starts every run from a copy of the state. The Makefile writes the commit into `build/gen/version.h`; `make test` runs the command once as a smoke test.
+- [x] **C2.2 The comparison.** llama.cpp `5220a2d` built without CUDA, ollama 0.34.2 on an instance of its own without GPU, vLLM 0.35.0 from its CPU wheel; scripts and raw outputs in the report. ollama turned out to run llama.cpp's `llama-server` for this model, so llama.cpp stands for it. The maintainer stopped the full run once the prefill gap was clear and chose to work on prefill first.
+- [x] **C2.3 AVX-512 tiles for matmul, attention and Gated DeltaNet.** Vector paths with the references' bits: each lane is one chain in the reference's order, a rounded product then a rounded sum. Matmul in tiles of 16 rows × 16 outputs, attention in blocks of 16 queries with score tiles of 16 keys, Gated DeltaNet in blocks of 16 state columns over every token. `ath_matmul_fast` and `ath_attn_fast` take a scratch arena for their packing; `ATH_NO_AVX512=1` turns the vector paths off.
+- [x] **C2.4 The row-wise ops on the pool.** `src/ops/par.c`: `ops_par_rows` runs an op's rows in ranges on the pool. `ath_rmsnorm_fast`, `ath_rmsnorm_gated_fast`, `ath_l2norm_fast`, `ath_rope_fast`, `ath_swiglu_fast`, `ath_sigmoid_mul_fast`, `ath_add_fast` split rows or elements, `ath_conv_fast` channels; each runs its reference's function.
+- [x] **C2.5 Matmul tiles: row registers, vector stores, L2 groups.** A register holds 16 consecutive outputs of one row, stored with one instruction (rounded to bf16 in vector code); the weights are packed once per call, by 16 × 16 transposes in registers; a task runs a group of tiles of x that fits in L2 against a range of panels.
+- [x] **C2.6 `ops_expf`; exp, norms and the convolution on AVX-512; attention keeps its scores.** `src/ops/simd.{h,c}`: `ops_expf` is glibc's `expf` algorithm (table, polynomial, special cases, the fused multiply-adds of its FMA build), equal to this machine's libm on all 2^32 inputs, and `ops_expf16` its 16-lane version; the references use it instead of libm's. The fast versions of SwiGLU, sigmoid_mul, add, the three norms and the convolution run 16 elements per register. Attention stores each block's scaled scores per thread (`ath_pool_self`, the index of the running thread) instead of computing them twice, and takes exp on 16 lanes.
+- [x] **C2.7 The bf16 × bf16 matmul in the order of the bf16 dot product** (invariant 6, the maintainer's decision of 2026-12-17). The reference sums a bf16 × bf16 dot product as VDPBF16PS does: pairs of k in order, the odd term first, the exact product added with one rounding per step, values below 2^-126 flushed to zero. `dp_step` emulates one step in C; prefill runs tiles of VDPBF16PS, decode a GEMV over blocks of 16 weight rows transposed in registers, with the next block prefetched into L2 in order. The other dtype combinations (the f32 forward pass, the tests) keep the order of k.
+- [x] **C2.8 Report and documentation.** `docs/results/2026-12-17-c2-cpu-compare/`; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+
+### Acceptance criteria
+
+1. `athanor bench` reports as `docs/BENCHMARKS.md` asks: hardware, software with the commit, model files, workload, method and every measured run.
+2. Every fast path gives the bits of its reference: every dtype combination, with and without a pool and a scratch arena, on AVX-512 and with `ATH_NO_AVX512=1`.
+3. C2.3 to C2.6 do not change the forward pass: the golden and forward tests give the same numbers, and a greedy generation the same bytes.
+4. `ops_expf` gives libm's bits on all 2^32 inputs on the development machine, `ops_expf16` gives `ops_expf`'s, and `dp_step` gives VDPBF16PS's on random and boundary cases.
+5. C2.7 follows invariant 6: the reason stated, the golden tests green, the KL against the fp32 reference reported before and after.
+6. Prefill at llama.cpp's speed: athanor and llama.cpp measured in one session, from 128 to 8192 tokens (report).
+7. `make test` green with zero warnings, also with `DEBUG=1`; the pool and op tests clean under ThreadSanitizer; `ldd build/athanor` shows no new library.
+8. Documentation listed in C2.8 updated.
+
+Result (2026-12-17, Qwen3.5-0.8B, gcc 15.2, glibc 2.43, Ryzen 7 9800X3D with SMT off, 8 threads):
+
+| # | Criterion | Result |
+| --- | --- | --- |
+| 1 | bench report | `final/athanor.json` and `raw/athanor.json` in the report |
+| 2 | fast = reference | `matmul_fast_same_bits` (13 shapes, odd K, partial tiles and blocks, 8 dtype combinations × 4 pool and scratch variants), `attn_fast_same_bits` (10 shapes, the model's head sizes), `gdn_fast_same_bits` (6 shapes), `rows_fast_same_bits` (8 ops, bf16 and f32, below and above the threading threshold, an add in place, a convolution from a state); also with `ATH_NO_AVX512=1`. `test_golden` checks the matmul records through both fast paths |
+| 3 | forward unchanged until C2.6 | after each of C2.3 to C2.6, `test_golden` and `test_forward` passed with the numbers of step C1 (mean KL 3.018e-04), and `athanor chat -p <635-token prompt> --temp 0 --max-tokens 48` printed the same bytes as step C1 (md5 `9a39e093…`), also with `ATH_NO_AVX512=1` |
+| 4 | exp and dot product | all 2^32 inputs: `ops_expf` = libm `expf`, `ops_expf16` = `ops_expf`, also with C's `fma()` in place of the hardware's (0 differences; a scratch program). 192 million lanes of random, subnormal and 2^-126-boundary cases: `dp_step` = VDPBF16PS (0 differences). `expf_same_bits` keeps the special cases and a sample in the suite |
+| 5 | invariant 6 | reason: the bf16 dot product runs at twice the fp32 rate (one core: 613 against 280 GFLOP/s, measured with the tile kernel). Golden tests green. Mean KL against the fp32 reference over 119 positions: 3.018e-04 before, 1.907e-04 after (bf16 reference implementation 5.005e-04) |
+| 6 | prefill | final session: pp128 1497 against 1493, pp512 1822 against 1706, pp2048 1864 against 1582, pp8192 1480 against 1257 tokens/s (athanor against llama.cpp's best setting) |
+| 7 | tests | 24 + 11 + 21 + 1 + 7 + 12 tests pass, zero warnings, also with ASan/UBSan; `test_core` and `test_ops` under ThreadSanitizer: no report; `ldd`: `libm`, `libc` only |
+| 8 | documentation | as listed |
+
+Speed (report `docs/results/2026-12-17-c2-cpu-compare/`, tokens/s, median of 5 runs):
+
+| Test | end of C1 | end of C2 | llama.cpp, same session as C2 |
+| --- | --- | --- | --- |
+| pp128 | 62.4 | 1496.6 | 1493.1 |
+| pp512 | 62.9 | 1821.6 | 1706.1 |
+| pp2048 | 57.6 | 1864.0 | 1582.4 |
+| pp8192 | 40.6 | 1480.4 | 1257.3 |
+| tg128@d0 | 30.4 | 32.4 | 35.2 |
+| tg128@d2048 | 24.8 | 26.7 | 34.1 |
+| tg128@d8192 | 16.4 | 17.1 | 31.0 |
+
+Where the time of an 8192-token prefill went after C2.6, measured with a temporary timer around each op (not committed; about 8 s then): matmul 4.7, attention 1.7, Gated DeltaNet 0.85, convolution 0.25, the rest 0.6 s. C2.7 halved the matmul's share.
+
+Possible later work (not scheduled):
+
+- **Decode attention.** A decode step runs attention through the reference's function, one chain per score. At 8192 tokens of context decode runs at 17 tokens/s against llama.cpp's 31. A vector path with 16 keys in the lanes of a register keeps the bits.
+- **Decode overheads.** A decode step wakes the pool for every op (about 20 per layer). Fewer, larger runs, or ops fused per layer, would cut that.
+- **Short prompts.** At 128 tokens the packing of the weights per call costs as much as the products; packing the weights once at load would remove it, at the price of a second copy of the weights (`docs/proposals/cpu-matmul-avx512.md`, decision 1).
+- **vLLM.** Its CPU prefill was faster than llama.cpp's at 512 and 2048 tokens (one check, report); it was not measured against the end of the step.
+
+## Completed steps
+
+### Step C1
+
+**Step C1: CPU prefill on every core** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-16 on branch `c1-cpu-prefill`, from `cpu-only`. **Done 2026-12-16** (committed locally, not pushed: `cpu-only` has no remote branch; merge into `cpu-only` at the maintainer's request); step C2 followed.
 
 Goal: the prefill of a long prompt uses every core, with the same bits as before. Measured before the step (log, 2026-12-16): on a 1298-token prompt about two thirds of the time at 8 threads ran on one thread. Only the matmuls used the pool. Attention (`ath_attn_ref`, whose cost grows with the square of the prompt) and the Gated DeltaNet recurrence (`ath_gdn_ref`) ran on the calling thread.
 
-### Tasks
+#### Tasks
 
 - [x] **C1.1 The pool hands out tasks from a shared counter.** `src/core/threads.c`: every thread, the caller included, takes the next task from an atomic counter until none is left. It replaces the static assignment of task 4.7, where thread i ran tasks i, i + n, … A core slowed by other work now holds a run up by one task at most.
 - [x] **C1.2 `ath_attn_fast`.** `src/ops/attn.c`: the (query, head) pairs are independent. A task is one head over 16 queries, and tasks go out from the last block of queries (the costliest under the causal mask) to the first. The reference computes each pair with the same function, `attend()`.
@@ -18,7 +82,7 @@ Goal: the prefill of a long prompt uses every core, with the same bits as before
 - [x] **C1.4 The forward pass on the fast paths; matmul tasks.** `src/models/qwen35/forward.c` calls `ath_attn_fast` and `ath_gdn_fast` on the caller's pool. `ath_matmul_fast` splits into 4 tasks per thread instead of 1, so that a slowed core runs fewer of them.
 - [x] **C1.5 Tests and documentation.** `attn_fast_same_bits` and `gdn_fast_same_bits` in `tests/test_ops.c`; `docs/PLAN.md` §10 and §11, module READMEs, `README.md`, `docs/GUIDA-CPU.md`, this file and `status_extended.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. `ath_attn_fast` and `ath_gdn_fast` give the same bits as their references, without a pool and with threads: bf16 and f32, prompts, prompts after a cache, single tokens, grouped heads.
 2. The restructured references give the same bits as before the step.
@@ -50,13 +114,11 @@ Speed, for the record (no performance claim; single runs, alternating the binari
 
 With one matmul task per thread (C1.1 to C1.3 only), one busy core gave 13.2 s and 24.4 tokens/s. The four tasks per thread of C1.4 are what keep decode at speed then.
 
-Possible later work (not scheduled):
+Possible later work (not scheduled; step C2 took up the first two):
 
 - **The remaining serial part**, about 5 s of the 21.6 s: norms, RoPE, the convolution, the elementwise ops and the copies still run on the calling thread. Most are independent per token (the convolution per channel), so they could split by rows with the same bits.
 - **Faster kernels per core.** The attention reference computes each score twice, and every dot product is one chain of additions. Keeping the scores of a task, and several keys at a time as independent chains (as in `ath_matmul_fast`), would keep the bits. The parallel part is about 135 s of single-thread work (fitted), most of it matmuls (`docs/proposals/cpu-matmul-avx512.md`).
 - **SMT.** The machine runs with SMT off; whether 16 threads on 8 cores help was not measured.
-
-## Completed steps
 
 ### Step 5
 
@@ -273,7 +335,9 @@ Result (2026-11-23, Qwen3.5-0.8B revision `2fc0636`, gcc 15.2, glibc 2.43):
 
 ## Next step (preview)
 
-**Next step on the `cpu-only` line: not chosen yet.** The candidates are the possible later work of step C1 (above).
+**Next step on the `cpu-only` line: not chosen yet.** The candidates are the possible later work of step C2 (above), and running larger models on the CPU, which on this line needs a GGUF reader and quantized formats (`main` has both since steps 12 and 14).
+
+Superseded preview (written in step C1): the candidates were the possible later work of step C1; step C2 took up the remaining serial part and faster kernels per core.
 
 Superseded preview on the `cpu-only` line, which has no GPU step (`docs/PLAN.md` §11; written in step 5): **Step 6: GPU backend.** `src/backend/gpu.cu` and `compat.h`: device memory, copies, streams, events and timing on CUDA, written once for CUDA and HIP. Gate: allocation, copies, streams, events, timing on CUDA. Blocked until the CUDA toolkit is upgraded (open questions: nvcc 12.4 cannot target `sm_120`).
 
@@ -358,3 +422,15 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - Both fast paths stay on the calling thread under 2^18 multiply-adds, the threshold of `ath_matmul_fast`: a decode step over a short cache does not wake the pool for attention.
   - The task counter uses relaxed atomics; the mutex already orders the run's arguments and results.
   - `ath_matmul_fast` splits into 4 tasks per thread. It was measured with one core busy (table above); idle, the difference is within the noise of single runs.
+- 2026-12-16: step C2 started on branch `c2-cpu-bench`, from `c1-cpu-prefill`: `athanor bench` on the CPU (`ee0e395`); llama.cpp `5220a2d` built without CUDA in `~/opt/llama.cpp/build-cpu`; ollama 0.34.2 on an instance of its own without GPU; vLLM 0.35.0 from its CPU wheel in `~/opt/vllm-cpu-venv`.
+- 2026-12-17: baseline measured (report `docs/results/2026-12-17-c2-cpu-compare/`, `raw/`): athanor at the end of C1 prefilled 62.4, 62.9, 57.6 and 40.6 tokens/s at 128, 512, 2048 and 8192 tokens, llama.cpp 1577, 1770, 1573 and 1176; decode 30.4 against 36.7. The maintainer stopped the run of the four engines there and set the goal: llama.cpp's prefill speed, prefill first. The first profile (a temporary timer around each op) put most of the time in the scalar matmul, the scalar attention and the ops still on one thread.
+- 2026-12-17: step C2 implemented: AVX-512 tiles for matmul, attention and Gated DeltaNet (`7105e92`), the row-wise ops on the pool (`9aef2be`), matmul tiles with row registers, vector stores and L2 groups (`2241401`), `ops_expf` and the vector exp, norms and convolution, attention scores kept per thread (`71d40da`), the bf16 × bf16 matmul in the order of VDPBF16PS (`7400bd7`). Prefill at 8192 tokens: 40.6 → 391 (C2.3) → 767 (C2.4) → 850 (C2.5) → 912 (C2.6) → 1490 tokens/s (C2.7), single checks between the commits; the report has the final numbers.
+- 2026-12-17: decisions taken within step C2:
+  - The vector paths are chosen at run time (`__builtin_cpu_supports`) and compiled with function target attributes; the build keeps no `-march`, so the binary still runs on any x86-64. `ATH_NO_AVX512=1` turns them off, for the tests of the scalar paths and for A/B runs.
+  - The tiles are packed per call in the scratch arena, not at load: no second copy of the weights (decision 1 of `docs/proposals/cpu-matmul-avx512.md` stays open; packing at load would help short prompts).
+  - The references stay scalar. A `_fast` path either runs its reference's function on part of the work (rows, channels, a head) or reproduces its operations lane by lane.
+  - The references use `ops_expf` instead of libm's `expf`: the same bits on this machine for every input, and the bits no longer depend on the libm a machine has.
+  - The maintainer chose to move the bf16 × bf16 matmul to the order of VDPBF16PS (invariant 6). The bf16 dot product does two products per lane and instruction, so the order of the sum is no longer free: the emulation in C keeps the reference and the fast paths identical on any CPU. The f32 forward pass keeps the order of k.
+  - `ath_pool_self` (the index of the running thread) gives a run working memory per thread: attention's scores of a block of queries need S × 64 bytes, too much for a worker's stack with long contexts.
+  - Decode's GEMV prefetches the next 32 KB block of weight rows into L2, in order. Without it, reading 16 rows at once from RAM made decode 10 % slower than the scalar rows path (A/B: 34.1 against 30.6 ms per token); with it decode is 2 % faster than before (29.9 against 30.5).
+- 2026-12-17: a process of another session (`athanor_cpu`, a sibling directory) ran during one of the checks; its numbers (pp512 914 instead of 1169) were discarded and measured again after the maintainer stopped it. One run of the final session's pp512 overlapped a documentation script (report).

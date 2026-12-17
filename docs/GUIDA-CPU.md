@@ -1,8 +1,8 @@
-# Guida al codice di athanor, versione solo CPU (step 1–5 e C1)
+# Guida al codice di athanor, versione solo CPU (step 1–5, C1 e C2)
 
-Questa guida accompagna il branch `cpu-only` e serve a capire **in quale file è implementata ogni cosa** e **come i pezzi si parlano**. Il codice è quello della fine dello step 5, più lo step C1 (il prefill su tutti i core): niente GPU, tutto in C11 su CPU.
+Questa guida accompagna il branch `cpu-only` e serve a capire **in quale file è implementata ogni cosa** e **come i pezzi si parlano**. Il codice è quello della fine dello step 5, più gli step C1 (il prefill su tutti i core) e C2 (il prefill alla velocità di llama.cpp: AVX-512, il prodotto scalare bf16, `athanor bench`): niente GPU, tutto in C11 su CPU.
 
-I numeri di riga nei link valgono per il codice dello step C1 e vanno aggiornati quando il codice cambia. I nomi delle funzioni sono il riferimento più stabile: cercali con `grep -n nome_funzione -r src tools`.
+I numeri di riga nei link valgono per il codice dello step C2 e vanno aggiornati quando il codice cambia. I nomi delle funzioni sono il riferimento più stabile: cercali con `grep -n nome_funzione -r src tools`.
 
 Come usarla:
 
@@ -74,7 +74,7 @@ ath_cmd_chat ..................................... tools/chat.c:477
    ├─ ath_model_tokenizer ........................ src/model/text.c:12
    │    └─ ath_tokenizer_load .................... src/text/bpe.c:387   legge tokenizer.json
    ├─ ath_state_init (state e snap) .............. src/model/state.c:63
-   ├─ ath_pool_init: i thread .................... src/core/threads.c:77
+   ├─ ath_pool_init: i thread .................... src/core/threads.c:87
    └─ run: il ciclo della conversazione .......... tools/chat.c:432
 ```
 
@@ -174,7 +174,7 @@ x [T, 1024]  (il "residual stream")
  x = x + ◄───────────────────────────────────────────┘
 ```
 
-L'RMSNorm di Qwen3.5 è **centrata in zero**: y = x / √(media(x²) + ε) · (1 + w). Per questo `ath_rmsnorm_ref` (src/ops/norm.c:43) riceve `w_offset = 1`.
+L'RMSNorm di Qwen3.5 è **centrata in zero**: y = x / √(media(x²) + ε) · (1 + w). Per questo `ath_rmsnorm_ref` (src/ops/norm.c:186) riceve `w_offset = 1`.
 
 ### 3.2 Full attention: `attention()` in forward.c:101
 
@@ -184,14 +184,14 @@ xn [T,1024]
  ├─ k_proj [512×1024]  ──► k [T, 2, 256]
  └─ v_proj [512×1024]  ──► v scritti DIRETTAMENTE nella KV cache alle posizioni P..P+T−1
 
- q, k ─► rmsnorm per testa (q_norm, k_norm) ─► RoPE sui primi 64 canali (ath_rope_ref, rope.c:13)
+ q, k ─► rmsnorm per testa (q_norm, k_norm) ─► RoPE sui primi 64 canali (ath_rope_ref, rope.c:66)
          le k ruotate vanno nella KV cache
 
- ath_attn_fast (attn.c:128): softmax causale su TUTTE le posizioni 0..S−1 della cache,
+ ath_attn_fast (attn.c:318): softmax causale su TUTTE le posizioni 0..S−1 della cache,
                            scala 1/√256; 8 teste query condividono 2 teste KV (GQA, 4 a 1);
                            le coppie (query, testa) sono divise fra i thread, e ognuna è
-                           calcolata da attend() (attn.c:56) come in ath_attn_ref
- o × sigmoid(gate) ─► ath_sigmoid_mul_ref (act.c:33)
+                           calcolata da attend() (attn.c:61) come in ath_attn_ref
+ o × sigmoid(gate) ─► ath_sigmoid_mul_ref (act.c:125)
  o_proj [1024×2048] ─► y
 ```
 
@@ -201,24 +201,24 @@ xn [T,1024]
 
 ```
 xn [T,1024]
- ├─ in_proj_qkv [6144×1024] ─► qkv ─► conv1d causale, kernel 4, + SiLU (ath_conv_ref, conv.c:22)
+ ├─ in_proj_qkv [6144×1024] ─► qkv ─► conv1d causale, kernel 4, + SiLU (ath_conv_ref, conv.c:139)
  │                                     (lo stato conv tiene gli ultimi 3 input)
  │                                     ─► split: q [T,16,128], k [T,16,128], v [T,16,128]
  ├─ in_proj_z [2048×1024] ─► z  (gate dell'uscita)
  ├─ in_proj_a [16×1024]   ─► a ┐
- └─ in_proj_b [16×1024]   ─► b ┴─► ath_gdn_gates_ref (gdn.c:31):
+ └─ in_proj_b [16×1024]   ─► b ┴─► ath_gdn_gates_ref (gdn.c:32):
                                      g = −exp(A_log) · softplus(a + dt_bias)   decadimento
                                      β = sigmoid(b)                             forza di scrittura
 
- q, k ─► ath_l2norm_ref (norm.c:77), in fp32
+ q, k ─► ath_l2norm_ref (norm.c:222), in fp32
 
- ath_gdn_fast (gdn.c:149), una testa per task; run_head() (gdn.c:94), per ogni token:
+ ath_gdn_fast (gdn.c:216), una testa per task; run_head() (gdn.c:95), per ogni token:
      S ← exp(g) · S                  dimentica un po'
      u = Sᵀ k                        cosa predice lo stato per questa chiave
      S ← S + k (β (v − u))ᵀ          corregge verso il valore vero (la "delta rule")
      o = Sᵀ (q / √128)               legge con la query
 
- ath_rmsnorm_gated_ref (norm.c:56): rmsnorm(o) · w · silu(z), per testa
+ ath_rmsnorm_gated_ref (norm.c:204): rmsnorm(o) · w · silu(z), per testa
  out_proj [1024×2048] ─► y
 ```
 
@@ -226,7 +226,7 @@ xn [T,1024]
 
 ```
 xn ─► gate_proj [3584×1024] ─► silu ─┐
-xn ─► up_proj   [3584×1024] ─────────┴─► × (ath_swiglu_ref, act.c:22) ─► down_proj [1024×3584] ─► y
+xn ─► up_proj   [3584×1024] ─────────┴─► × (ath_swiglu_ref, act.c:110) ─► down_proj [1024×3584] ─► y
 ```
 
 ### 3.5 La testa finale
@@ -257,22 +257,26 @@ Tutte le firme, con forme e dtype, sono in `src/ops/ops.h`. Le convenzioni:
 
 - tensori contigui in memoria host;
 - calcolo e accumulo in fp32, un solo arrotondamento alla fine;
-- le funzioni `_ref` non allocano nulla.
+- le funzioni `_ref` non allocano nulla;
+- l'esponenziale è `ops_expf` (simd.c:109), non quella di libm (step C2, sotto);
+- un matmul bf16 × bf16 somma nell'ordine del prodotto scalare bf16 della CPU (step C2, sotto); con un operando f32 somma in ordine di k.
 
 | File | Funzioni | Cosa fa | Usata in |
 | --- | --- | --- | --- |
 | `embed.c` | `ath_embed_ref` | riga della tabella per ogni token | inizio del forward |
 | `matmul.c` | `ath_matmul_ref`, `ath_matmul_fast` | `x · wᵀ` con il peso nel layout del checkpoint `[M, K]` | tutte le proiezioni |
-| `norm.c` | `ath_rmsnorm_ref`, `ath_rmsnorm_gated_ref`, `ath_l2norm_ref` | le tre normalizzazioni | layer, attention, GDN |
-| `rope.c` | `ath_rope_ref` | rotazione "rotate-half" sui primi `rope_dim` canali | attention |
+| `norm.c` | `ath_rmsnorm_ref`, `ath_rmsnorm_gated_ref`, `ath_l2norm_ref` e le loro `_fast` | le tre normalizzazioni | layer, attention, GDN |
+| `rope.c` | `ath_rope_ref`, `ath_rope_fast` | rotazione "rotate-half" sui primi `rope_dim` canali | attention |
 | `attn.c` | `ath_attn_ref`, `ath_attn_fast` | softmax causale con GQA | attention |
-| `conv.c` | `ath_conv_ref` | convoluzione causale per canale con stato | GDN |
+| `conv.c` | `ath_conv_ref`, `ath_conv_fast` | convoluzione causale per canale con stato | GDN |
 | `gdn.c` | `ath_gdn_gates_ref`, `ath_gdn_ref`, `ath_gdn_fast` | i gate e la ricorrenza della delta rule | GDN |
-| `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` | attivazioni e somma residua | MLP, attention, layer |
+| `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` e le loro `_fast` | attivazioni e somma residua | MLP, attention, layer |
 | `sample.c` | `ath_sample_ref` | greedy, temperature, top-k, top-p, min-p | generazione |
 | `check.h` | `ld`, `st`, `ops_fail`... | controlli degli argomenti e accesso agli elementi (f32 o bf16) | tutti |
+| `par.h`, `par.c` | `ops_par_rows` (par.c:26) | le righe di un'op divise in intervalli sul pool (step C2) | le `_fast` per righe |
+| `simd.h`, `simd.c` | `ops_avx512`, `ops_expf`, `ops_expf16`, `ops_load16`, `ops_store16` | i controlli della CPU, l'esponenziale con i bit di glibc, caricamenti e scritture da 16 lane (step C2) | i percorsi AVX-512 |
 
-**Il matmul veloce** (`ath_matmul_fast`, matmul.c:137) è stata la prima ottimizzazione CPU di questo branch (step 4). Calcola 8 uscite alla volta per thread e distribuisce i blocchi sui thread del pool (`ath_pool_run`, threads.c:136). Fa **le stesse somme nello stesso ordine** del riferimento, quindi dà **gli stessi bit** con qualunque numero di thread. È 3,5 volte più veloce su un thread e 12–16 volte su 8. Lo verifica il test `matmul_fast_same_bits`.
+**Il matmul veloce** (`ath_matmul_fast`, matmul.c:621) è stata la prima ottimizzazione CPU di questo branch (step 4). Calcola 8 uscite alla volta per thread e distribuisce i blocchi sui thread del pool (`ath_pool_run`, threads.c:146). Fa **le stesse somme nello stesso ordine** del riferimento, quindi dà **gli stessi bit** con qualunque numero di thread. È 3,5 volte più veloce su un thread e 12–16 volte su 8. Lo verifica il test `matmul_fast_same_bits`.
 
 **Lo step C1** porta sul pool anche le due op che restavano su un thread solo:
 
@@ -281,6 +285,15 @@ Tutte le firme, con forme e dtype, sono in `src/ops/ops.h`. Le convenzioni:
 - Il pool non assegna più i task in modo fisso: un contatore condiviso li dà al primo thread libero. Per questo il matmul ora si divide in 4 task per thread, e un core occupato da un altro programma ne prende di meno.
 
 Ogni `_ref` calcola una coppia, o una testa, con la stessa funzione della sua `_fast`, quindi i bit sono gli stessi per costruzione. Lo verificano `attn_fast_same_bits` e `gdn_fast_same_bits`. Su un prompt di 1298 token il prefill a 8 thread passa da circa 40 s a circa 22 s (misure in `docs/STATUS.md`, step C1).
+
+**Lo step C2** porta il prefill alla velocità di llama.cpp: a 8192 token da 40,6 a 1480 token/s, contro i 1257 di llama.cpp nella stessa sessione (report in `docs/results/2026-12-17-c2-cpu-compare/`). Le idee, nell'ordine in cui sono arrivate:
+
+- **Tutte le op sul pool.** Norme, RoPE, attivazioni e somme si dividono per righe, la convoluzione per canali: ogni intervallo esegue la funzione della `_ref` (`ops_par_rows`, par.c:26).
+- **Una lane, una catena.** Un registro AVX-512 ha 16 lane. Nei percorsi vettoriali ogni lane è un'uscita diversa (16 uscite del matmul, 16 query dell'attention, 16 colonne dello stato del Gated DeltaNet), mai 16 termini della stessa somma. Così ogni lane fa le operazioni del riferimento nel suo ordine e i bit restano gli stessi. Il matmul lavora a tile di 16 righe di x × 16 uscite in 16 registri (`tile_16x16`, matmul.c:425): per ogni k un caricamento di 16 pesi e, per ogni riga, una moltiplicazione per un valore di x ripetuto su tutte le lane, poi la somma.
+- **L'esponenziale vettoriale.** La `expf` di libm è scalare e costava quasi un terzo del tempo. `ops_expf` (simd.c:109) rifà l'algoritmo di glibc con le stesse costanti e le stesse FMA (lette dal disassemblato di libm), e `ops_expf16` (simd.h:96) lo fa su 16 lane: coincidono con libm su tutti i 2³² input.
+- **Il prodotto scalare bf16.** `VDPBF16PS` fa 32 moltiplicazioni e somme per istruzione, il doppio del fp32, ma somma in un altro ordine: a coppie di k, prima il termine dispari, un arrotondamento per passo, i valori sotto 2⁻¹²⁶ azzerati. Il riferimento ora somma così quando x e w sono bf16 (`DP_STEP`, matmul.c:80; `dot_pairs`, matmul.c:146): è una modifica dei numeri decisa sotto l'invariante 6, e la KL rispetto al riferimento fp32 è scesa da 3,0·10⁻⁴ a 1,9·10⁻⁴. Il prefill usa `tile_pairs` (matmul.c:503), il decode `pairs_rows_task` (matmul.c:538).
+
+Su una CPU senza AVX-512 tutto questo resta scalare, con gli stessi bit; `ATH_NO_AVX512=1` lo simula.
 
 ---
 
@@ -425,6 +438,27 @@ for t in 1 2 4 8; do ./build/athanor chat models/Qwen3.5-0.8B -p "$(cat prompt_l
     --temp 0 --max-tokens 1 --threads $t --stats; done
 ```
 
+### Step C2: il prefill alla velocità di llama.cpp
+
+Obiettivo: misurare athanor contro llama.cpp, ollama e vLLM, poi portare il prefill alla velocità di llama.cpp senza cambiare i bit (tranne una decisione esplicita sull'ordine del matmul bf16).
+
+1. `tools/bench.c`: `run_pp` e `run_tg`, i test `ppN` e `tgN@dD`.
+2. `src/ops/par.c` e una `_fast` per righe, per esempio `ath_swiglu_fast` in `act.c`.
+3. `src/ops/matmul.c`: il commento sopra `ath_matmul_fast`, poi `tile_16x16`, `transpose16` e `run_vector` (matmul.c:591).
+4. `src/ops/simd.h` e `simd.c`: il commento in testa, `ops_expf`, `ops_expf16`.
+5. `src/ops/matmul.c`: `DP_STEP`, `dot_pairs`, `tile_pairs`, `pairs_rows_task`.
+6. `src/ops/attn.c`: `score_tile` (attn.c:180) e `attend_tiles` (attn.c:222); `src/ops/gdn.c`: `run_cols` (gdn.c:167).
+7. `tests/test_ops.c`: `rows_fast_same_bits`, `expf_same_bits` e le varianti con e senza scratch negli altri `*_fast_same_bits`.
+8. `docs/results/2026-12-17-c2-cpu-compare/README.md`: il confronto.
+
+```
+./build/test_ops
+./build/athanor bench models/Qwen3.5-0.8B -p 512,8192 -n 128 -d 0
+# gli stessi test senza AVX-512: stessi bit, molto più lenti
+ATH_NO_AVX512=1 ./build/test_ops
+ATH_NO_AVX512=1 ./build/athanor bench models/Qwen3.5-0.8B -p 512 -n 0 -r 1
+```
+
 ---
 
 ## 9. Esperimenti utili
@@ -435,6 +469,8 @@ for t in 1 2 4 8; do ./build/athanor chat models/Qwen3.5-0.8B -p "$(cat prompt_l
 | risposta deterministica | `--temp 0` (greedy) oppure `--seed 42` |
 | l'effetto dei thread (stessi token, tempi diversi) | `--threads 1 --temp 0 --stats` contro `--temp 0 --stats` |
 | il forward esatto in fp32 (più lento) | `--f32` |
+| prefill e decode misurati come fa llama-bench | `./build/athanor bench models/Qwen3.5-0.8B -p 512,2048 -n 128 -d 0,2048` |
+| quanto contano i percorsi AVX-512 | lo stesso comando con `ATH_NO_AVX512=1` davanti |
 | il ragionamento del modello | `--think` (appare in grigio) |
 | cosa succede dentro | `ATH_LOG=debug ./build/athanor chat ...` |
 | i tool | `--tools tools.json`, poi rispondi con `/tool <risultato>` |
@@ -454,7 +490,7 @@ Un file `tools.json` minimo (formato OpenAI):
 | --- | --- | --- |
 | `tests/test_core.c` | arene, file, JSON, tensori, safetensors, pool di thread | 24 |
 | `tests/test_model.c` | config, binding dei tensori (anche su checkpoint finti, `tests/tiny.h`), errori, il modello vero | 11 |
-| `tests/test_ops.c` | ogni op su valori calcolati a mano; ogni `_fast` (matmul, attention, Gated DeltaNet) uguale a `_ref` bit per bit | 19 |
+| `tests/test_ops.c` | ogni op su valori calcolati a mano; ogni `_fast` uguale a `_ref` bit per bit, con e senza pool e scratch; `ops_expf` | 21 |
 | `tests/test_golden.c` | ogni op di ogni layer contro i tensori del riferimento (906 record) | 1 |
 | `tests/test_forward.c` | stato, forward a pezzi uguale al forward intero, hook, KL del modello intero | 7 |
 | `tests/test_text.c` | UTF-8, NFC, tokenizer su 28 milioni di token, chat template byte per byte, parser, sampling | 12 |
@@ -469,7 +505,7 @@ I dati golden (`tests/golden/data/`, ignorati da git) li genera `make golden` co
 | --- | --- |
 | `docs/contract/qwen35-0.8b.md` | la matematica esatta di ogni op, i tensori, il tokenizer e il chat template di Qwen3.5 |
 | `docs/ARCHITECTURE.md` | i livelli e il contratto, con le motivazioni |
-| `docs/status_extended.md` | per ogni task degli step 1–5 e C1: i file creati o modificati e cosa contengono |
+| `docs/status_extended.md` | per ogni task degli step 1–5, C1 e C2: i file creati o modificati e cosa contengono |
 | `docs/STATUS.md` | i task e i criteri di accettazione di ogni step |
 | il `README.md` di ogni cartella | la tabella dei file del modulo |
 

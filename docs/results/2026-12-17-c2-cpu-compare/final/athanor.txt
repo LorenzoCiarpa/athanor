@@ -1,0 +1,10 @@
+athanor bench: qwen35 on the CPU, 8 threads, bf16 activations, context 8321, 5 runs after 1 warm-up
+pp128              1496.6 tok/s  (min 1358.4, max 1520.4)  TTFT 85.7 ms
+pp512              1821.6 tok/s  (min 1145.6, max 1951.4)  TTFT 281.2 ms
+pp2048             1864.0 tok/s  (min 1848.6, max 1898.4)  TTFT 1098.9 ms
+pp8192             1480.4 tok/s  (min 1452.8, max 1501.9)  TTFT 5533.7 ms
+tg128@d0             32.4 tok/s  (min 31.7, max 32.7)  30.879 ms/token
+tg128@d512           30.9 tok/s  (min 30.7, max 31.0)  32.384 ms/token
+tg128@d2048          26.7 tok/s  (min 26.2, max 27.1)  37.459 ms/token
+tg128@d8192          17.1 tok/s  (min 17.0, max 17.2)  58.413 ms/token
+report: /home/ciarpa/Desktop/github/projects/athanor/docs/results/2026-12-17-c2-cpu-compare/final/athanor.json

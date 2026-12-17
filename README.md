@@ -9,7 +9,7 @@ It follows the thesis of [DwarfStar](https://github.com/antirez/ds4), [Strata](h
 
 ## Status
 
-Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md). On this branch, `cpu-only`, step C1 is done too: attention and the Gated DeltaNet recurrence run on every core with the same bits, so the prefill of a long prompt takes about half the time (section below).
+Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md). On this branch, `cpu-only`, steps C1 and C2 are done too: every op runs on every core, with AVX-512 where the CPU has it and the references' bits, and the prefill of Qwen3.5-0.8B on a Ryzen 7 9800X3D runs from 1500 to 1860 tokens/s between 128 and 8192 tokens, as fast as llama.cpp or faster (report `docs/results/2026-12-17-c2-cpu-compare/`; section below).
 
 ## What it does
 
@@ -59,13 +59,14 @@ Linux first. Requirements: a C11 compiler. Python is used only by contributors t
 
 ## Branch `cpu-only`: the CPU engine
 
-This branch started as a copy of the project at the end of step 5 (commit `4449876`), the last state before any GPU code, made to study the CPU engine. Since 2026-12-16 it is also a line of development of its own: a CPU-only engine whose steps are named C1, C2, … (`docs/PLAN.md` §11). Whether it becomes a separate project is not decided yet. It holds only what runs on the CPU; the build has no GPU target and links libc and libm only. Everything from step 6 on (GPU backend and kernels, the engine, `bench`, `serve`, MoE and GGUF, long context) lives on `main` and the later step branches. The documents under `docs/` describe steps 1 to 5 and the C steps; they also keep the plan for the GPU steps as it was at step 5.
+This branch started as a copy of the project at the end of step 5 (commit `4449876`), the last state before any GPU code, made to study the CPU engine. Since 2026-12-16 it is also a line of development of its own: a CPU-only engine whose steps are named C1, C2, … (`docs/PLAN.md` §11). Whether it becomes a separate project is not decided yet. It holds only what runs on the CPU; the build has no GPU target and links libc and libm only. Everything from step 6 on (GPU backend and kernels, the engine, `serve`, MoE and GGUF, long context) lives on `main` and the later step branches; this line has its own CPU `athanor bench` since step C2. The documents under `docs/` describe steps 1 to 5 and the C steps; they also keep the plan for the GPU steps as it was at step 5.
 
 What works:
 
 ```
-make && make test                                  # 74 tests; the model tests need models/Qwen3.5-0.8B
+make && make test                                  # 76 tests; the model tests need models/Qwen3.5-0.8B
 ./build/athanor inspect models/Qwen3.5-0.8B --roles
+./build/athanor bench models/Qwen3.5-0.8B -p 512,8192 -d 0  # prefill and decode speed
 ./build/athanor chat models/Qwen3.5-0.8B --stats   # interactive chat on the CPU
 ./build/athanor chat models/Qwen3.5-0.8B -p "Hello" --temp 0
 ```
@@ -84,6 +85,7 @@ Reading order, one step at a time (`git log --oneline cpu-only` shows the commit
 | 4 | the whole forward pass on the CPU, the fast matmul on a thread pool | `src/models/qwen35/forward.c`, `src/model/state.c`, `src/ops/matmul.c`, `src/core/threads.c`, `tests/test_forward.c` |
 | 5 | tokenizer, chat template, sampling, `athanor chat` | `src/text/`, `src/models/qwen35/text.c`, `src/model/text.c`, `src/ops/sample.c`, `src/core/rng.c`, `tools/chat.c`, `tests/test_text.c` |
 | C1 | prefill on every core: the pool hands tasks to whichever thread is free; attention and Gated DeltaNet on it with the references' bits | `src/core/threads.c`, `src/ops/attn.c`, `src/ops/gdn.c`, `src/ops/matmul.c`, `tests/test_ops.c` (`*_fast_same_bits`) |
+| C2 | `athanor bench`; the comparison with llama.cpp, ollama and vLLM; every op on the pool; AVX-512 paths with the references' bits; `ops_expf`; the bf16 matmul in the order of the bf16 dot product | `tools/bench.c`, `src/ops/par.c`, `src/ops/simd.{h,c}`, `src/ops/matmul.c`, `src/ops/attn.c`, `docs/results/2026-12-17-c2-cpu-compare/` |
 
 ## Documentation map
 
