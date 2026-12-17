@@ -100,17 +100,32 @@ static inline float dp_step_soft(float acc, float a, float b)
     DP_STEP(fmaf)
 }
 
+/* One step on bf16 inputs. The sum is never below 2^-126 (it is flushed),
+ * so with both inputs normal (exponent field not zero) the step is a plain
+ * fused multiply-add unless its result is at most 2^-126; the full step
+ * handles zeros, subnormals and that range. */
+#define PAIR_STEP(STEP, FMA, acc, xa, wb)                                                    \
+    do {                                                                                     \
+        const float a_ = ath_bf16_to_f32(xa), b_ = ath_bf16_to_f32(wb);                      \
+        float r_;                                                                            \
+        if (((xa) & 0x7f80u) && ((wb) & 0x7f80u) &&                                          \
+            !((r_ = FMA(a_, b_, acc)) != 0.0f && fabsf(r_) <= 0x1p-126f))                    \
+            acc = r_;                                                                        \
+        else                                                                                 \
+            acc = STEP(acc, a_, b_);                                                         \
+    } while (0)
+
 /* Σ x[k] w[k] over k < K in the bf16 × bf16 order. */
-#define DOT_PAIRS(STEP)                                                                      \
+#define DOT_PAIRS(STEP, FMA)                                                                 \
     float acc = 0.0f;                                                                        \
     int64_t k = 0;                                                                           \
     for (; k + 1 < K; k += 2) {                                                              \
-        acc = STEP(acc, ath_bf16_to_f32(x[k + 1]), ath_bf16_to_f32(w[k + 1]));               \
-        acc = STEP(acc, ath_bf16_to_f32(x[k]), ath_bf16_to_f32(w[k]));                       \
+        PAIR_STEP(STEP, FMA, acc, x[k + 1], w[k + 1]);                                       \
+        PAIR_STEP(STEP, FMA, acc, x[k], w[k]);                                               \
     }                                                                                        \
     if (k < K) {                                                                             \
         acc = STEP(acc, 0.0f, 0.0f);                                                         \
-        acc = STEP(acc, ath_bf16_to_f32(x[k]), ath_bf16_to_f32(w[k]));                       \
+        PAIR_STEP(STEP, FMA, acc, x[k], w[k]);                                               \
     }                                                                                        \
     return acc;
 
@@ -118,13 +133,13 @@ static inline float dp_step_soft(float acc, float a, float b)
 __attribute__((target("fma")))
 static float dot_pairs_fma(const uint16_t *x, const uint16_t *w, int64_t K)
 {
-    DOT_PAIRS(dp_step_fma)
+    DOT_PAIRS(dp_step_fma, __builtin_fmaf)
 }
 #endif
 
 static float dot_pairs_soft(const uint16_t *x, const uint16_t *w, int64_t K)
 {
-    DOT_PAIRS(dp_step_soft)
+    DOT_PAIRS(dp_step_soft, fmaf)
 }
 
 /* The bf16 × bf16 dot product of rows x and w (K bf16 values each). */
