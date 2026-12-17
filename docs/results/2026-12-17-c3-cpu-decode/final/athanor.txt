@@ -1,0 +1,10 @@
+athanor bench: qwen35 on the CPU, 8 threads, bf16 activations, context 8321, 5 runs after 1 warm-up
+pp128              1465.5 tok/s  (min 1334.8, max 1561.0)  TTFT 87.4 ms
+pp512              2031.4 tok/s  (min 1990.3, max 2059.9)  TTFT 252.1 ms
+pp2048             1951.6 tok/s  (min 1948.2, max 1955.6)  TTFT 1049.6 ms
+pp8192             1533.4 tok/s  (min 1528.1, max 1537.3)  TTFT 5342.5 ms
+tg128@d0             35.7 tok/s  (min 35.5, max 35.8)  28.047 ms/token
+tg128@d512           35.3 tok/s  (min 35.0, max 35.4)  28.328 ms/token
+tg128@d2048          34.5 tok/s  (min 34.4, max 34.6)  28.970 ms/token
+tg128@d8192          32.0 tok/s  (min 31.8, max 32.2)  31.245 ms/token
+report: /home/ciarpa/Desktop/github/projects/athanor/docs/results/2026-12-17-c3-cpu-decode/final/athanor.json

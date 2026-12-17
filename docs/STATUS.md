@@ -6,11 +6,61 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C2: CPU prefill at llama.cpp's speed** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-16 on branch `c2-cpu-bench`, from `c1-cpu-prefill`. **Done 2026-12-17** (committed locally, not pushed).
+**Step C3: CPU decode at llama.cpp's speed** (the `cpu-only` line, `docs/PLAN.md` §11). Started and **done 2026-12-17** on branch `c3-cpu-decode`, from `c2-cpu-bench` (committed locally, not pushed).
+
+Goal: after step C2's prefill, the decode. At the end of C2 athanor decoded 32.4 tokens/s after a short prompt and 17.1 after 8192 tokens, against llama.cpp's 35.2 and 31.0 (report of C2). A profile showed why: at 8192 tokens of context attention took 27 ms per token, through the reference's function one score at a time; at a short context the matmuls took 27.8 of 29.3 ms. Report: `docs/results/2026-12-17-c3-cpu-decode/`.
+
+### Tasks
+
+- [x] **C3.1 Decode attention with 16 keys per register.** `src/ops/attn.c`: below 16 queries each (query, head) pair runs with 16 keys in the lanes of a register; each lane accumulates one score in order of i from 16 key rows transposed in registers (`ops_transpose16`, moved to `simd.h`); the softmax and the weighted values run key by key in `attend()`'s order.
+- [x] **C3.2 Decode attention in three runs.** The same path split so that a KV head's keys and values are read once for the 4 query heads of its group: scores in tasks of 256 keys of a KV head, the softmax per (query, head), the weighted values in tasks of a KV head and 16 dimensions.
+- [x] **C3.3 `ath_matmul_fast_n`.** `src/ops/matmul.c`: the matmuls that read the same activations (q, k, v; qkv, z, a, b; gate, up) run in one run of the pool in a decode step. `src/models/qwen35/forward.c` calls it.
+- [x] **C3.4 16 matmul tasks per thread** instead of 4: a run ends more evenly.
+- [x] **C3.5 Report and documentation.** `docs/results/2026-12-17-c3-cpu-decode/`; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+
+### Acceptance criteria
+
+1. Every new path gives its reference's bits: the keys path of attention on decode shapes (one query, a few queries, the first token, a partial tile of keys, the model's head sizes), `ath_matmul_fast_n` for each of its matmuls.
+2. The forward pass gives the same bits as at the end of step C2: the golden and forward tests with the same numbers, a greedy generation the same bytes, also with `ATH_NO_AVX512=1`.
+3. Decode measured against llama.cpp in one session, from a short context to 8192 tokens (report).
+4. `make test` green with zero warnings, also with `DEBUG=1`; the pool and op tests clean under ThreadSanitizer; `ldd` unchanged.
+5. Documentation listed in C3.5 updated.
+
+Result (2026-12-17, Qwen3.5-0.8B, the machine of step C2, 8 threads):
+
+| # | Criterion | Result |
+| --- | --- | --- |
+| 1 | new paths = reference | `attn_fast_same_bits` with 5 more shapes (T 1, 3 and 7; S from 1 to 1000; d 16 to 256; 1 to 4 query heads per KV head); `matmul_fast_n_same_bits` (1, 3, 7 and 20 rows, 4 weights of heights 16 to 300, one not a multiple of 16, bf16 and f32 x; argument checks). Also with `ATH_NO_AVX512=1` |
+| 2 | forward unchanged | `test_golden` and `test_forward` as at the end of C2 (mean KL 1.907e-04); `athanor chat -p <635-token prompt> --temp 0 --max-tokens 48` gives md5 `36b52865…` after each commit, with and without `ATH_NO_AVX512=1` |
+| 3 | decode | 35.7, 35.3, 34.5, 32.0 tokens/s at 0, 512, 2048, 8192 tokens of context, against llama.cpp's 35.4, 35.1, 33.9, 31.4 with 8 threads and 37.5, 37.4, 36.8, 33.8 with 7 (its best) |
+| 4 | tests | 24 + 11 + 22 + 1 + 7 + 12 tests pass, zero warnings, also with ASan/UBSan; `test_core` and `test_ops` under ThreadSanitizer: no report; `ldd`: `libm`, `libc` only |
+| 5 | documentation | as listed |
+
+Speed (report, tokens/s):
+
+| Test | end of C2 | end of C3 | llama.cpp, 8 threads | llama.cpp, best |
+| --- | --- | --- | --- | --- |
+| tg128@d0 | 32.4 | 35.7 | 35.4 | 37.5 |
+| tg128@d2048 | 26.7 | 34.5 | 33.9 | 36.8 |
+| tg128@d8192 | 17.1 | 32.0 | 31.4 | 33.8 |
+| pp512 | 1821.6 | 2031.4 | | 1910.4 |
+| pp8192 | 1480.4 | 1533.4 | | 1345.2 |
+
+Possible later work (not scheduled):
+
+- **Decode matmul bandwidth.** About 27 ms of a 28 ms decode step read 1.5 GB at about 56 GB/s; the lm_head alone reaches 62 GB/s and the machine 62.7. llama.cpp with 7 threads is 5 % faster. The smaller matrices lose at the start and end of each run, and the memory is idle while the serial ops between runs execute (about 1.2 ms per token).
+- **Short prompts.** At 128 tokens athanor prefills 6 % slower than llama.cpp in this session: the packing of the weights per call (`docs/proposals/cpu-matmul-avx512.md`, decision 1).
+- **Larger models**, which on this line need a GGUF reader and quantized formats.
+
+## Completed steps
+
+### Step C2
+
+**Step C2: CPU prefill at llama.cpp's speed** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-16 on branch `c2-cpu-bench`, from `c1-cpu-prefill`. **Done 2026-12-17** (committed locally, not pushed); step C3 followed.
 
 Goal: measure athanor against llama.cpp, ollama and vLLM on the CPU with the same model, then bring athanor's CPU prefill to llama.cpp's speed (the maintainer's goal, 2026-12-17). At the end of step C1 athanor prefilled 40.6 tokens/s at 8192 tokens against llama.cpp's 1176; decode was closer (30.4 against 36.7 tokens/s). Report: `docs/results/2026-12-17-c2-cpu-compare/`.
 
-### Tasks
+#### Tasks
 
 - [x] **C2.1 `athanor bench` on the CPU.** `tools/bench.c`: `ppN` and `tgN@dD` as llama-bench names them, pseudo-random ids, warm-up and measured runs, the median with min and max, and the JSON report of `docs/BENCHMARKS.md`. A tg test runs its depth prompt once and starts every run from a copy of the state. The Makefile writes the commit into `build/gen/version.h`; `make test` runs the command once as a smoke test.
 - [x] **C2.2 The comparison.** llama.cpp `5220a2d` built without CUDA, ollama 0.34.2 on an instance of its own without GPU, vLLM 0.35.0 from its CPU wheel; scripts and raw outputs in the report. ollama turned out to run llama.cpp's `llama-server` for this model, so llama.cpp stands for it. The maintainer stopped the full run once the prefill gap was clear and chose to work on prefill first.
@@ -21,7 +71,7 @@ Goal: measure athanor against llama.cpp, ollama and vLLM on the CPU with the sam
 - [x] **C2.7 The bf16 × bf16 matmul in the order of the bf16 dot product** (invariant 6, the maintainer's decision of 2026-12-17). The reference sums a bf16 × bf16 dot product as VDPBF16PS does: pairs of k in order, the odd term first, the exact product added with one rounding per step, values below 2^-126 flushed to zero. `dp_step` emulates one step in C; prefill runs tiles of VDPBF16PS, decode a GEMV over blocks of 16 weight rows transposed in registers, with the next block prefetched into L2 in order. The other dtype combinations (the f32 forward pass, the tests) keep the order of k.
 - [x] **C2.8 Report and documentation.** `docs/results/2026-12-17-c2-cpu-compare/`; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. `athanor bench` reports as `docs/BENCHMARKS.md` asks: hardware, software with the commit, model files, workload, method and every measured run.
 2. Every fast path gives the bits of its reference: every dtype combination, with and without a pool and a scratch arena, on AVX-512 and with `ATH_NO_AVX512=1`.
@@ -59,14 +109,12 @@ Speed (report `docs/results/2026-12-17-c2-cpu-compare/`, tokens/s, median of 5 r
 
 Where the time of an 8192-token prefill went after C2.6, measured with a temporary timer around each op (not committed; about 8 s then): matmul 4.7, attention 1.7, Gated DeltaNet 0.85, convolution 0.25, the rest 0.6 s. C2.7 halved the matmul's share.
 
-Possible later work (not scheduled):
+Possible later work (not scheduled; step C3 took up decode attention and decode overheads):
 
 - **Decode attention.** A decode step runs attention through the reference's function, one chain per score. At 8192 tokens of context decode runs at 17 tokens/s against llama.cpp's 31. A vector path with 16 keys in the lanes of a register keeps the bits.
 - **Decode overheads.** A decode step wakes the pool for every op (about 20 per layer). Fewer, larger runs, or ops fused per layer, would cut that.
 - **Short prompts.** At 128 tokens the packing of the weights per call costs as much as the products; packing the weights once at load would remove it, at the price of a second copy of the weights (`docs/proposals/cpu-matmul-avx512.md`, decision 1).
 - **vLLM.** Its CPU prefill was faster than llama.cpp's at 512 and 2048 tokens (one check, report); it was not measured against the end of the step.
-
-## Completed steps
 
 ### Step C1
 
@@ -335,7 +383,9 @@ Result (2026-11-23, Qwen3.5-0.8B revision `2fc0636`, gcc 15.2, glibc 2.43):
 
 ## Next step (preview)
 
-**Next step on the `cpu-only` line: not chosen yet.** The candidates are the possible later work of step C2 (above), and running larger models on the CPU, which on this line needs a GGUF reader and quantized formats (`main` has both since steps 12 and 14).
+**Next step on the `cpu-only` line: not chosen yet.** The candidates are the possible later work of step C3 (above).
+
+Superseded preview (written in step C2): the candidates were the possible later work of step C2, and larger models; step C3 took up the decode.
 
 Superseded preview (written in step C1): the candidates were the possible later work of step C1; step C2 took up the remaining serial part and faster kernels per core.
 
@@ -434,3 +484,10 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - `ath_pool_self` (the index of the running thread) gives a run working memory per thread: attention's scores of a block of queries need S × 64 bytes, too much for a worker's stack with long contexts.
   - Decode's GEMV prefetches the next 32 KB block of weight rows into L2, in order. Without it, reading 16 rows at once from RAM made decode 10 % slower than the scalar rows path (A/B: 34.1 against 30.6 ms per token); with it decode is 2 % faster than before (29.9 against 30.5).
 - 2026-12-17: a process of another session (`athanor_cpu`, a sibling directory) ran during one of the checks; its numbers (pp512 914 instead of 1169) were discarded and measured again after the maintainer stopped it. One run of the final session's pp512 overlapped a documentation script (report).
+- 2026-12-17: step C3 started and done on branch `c3-cpu-decode`, from `c2-cpu-bench` (the maintainer asked for the decode before going to bed, with the machine free and no questions). A profile of a decode step: at 8192 tokens of context attention took 27 ms of 58 per token; at a short context the matmuls 27.8 of 29.3. Commits `a968644` (attention with 16 keys per register: 17.3 → 28.4 tokens/s at 8192), `fb69870` (three runs: 30.8), `f34848c` (`ath_matmul_fast_n`: 35.0 at a short context, 31.4 at 8192), `b41db2d` (16 tasks per thread: 35.5). Final session in the report: 35.7 and 32.0 against llama.cpp's 35.4 and 31.4 with 8 threads, 37.5 and 33.8 with 7.
+- 2026-12-17: decisions taken within step C3:
+  - Decode attention keeps `attend()`'s order for every pair, the maximum excepted: a maximum does not depend on the order it is taken in, but for the sign of a zero, which s − max and exp do not see. The sum of e and the weighted values stay one chain per pair (per dimension for the values) in order of keys.
+  - Attention runs three times on the pool in a decode step (scores, softmax, values): one more start of the pool per run costs less than reading a KV head's keys and values four times.
+  - `ath_matmul_fast_n` takes at most 8 matmuls of one input; outside a bf16 decode step it calls `ath_matmul_fast` once per matmul.
+  - Tried and dropped, measured in A/B: workers spinning about 50 µs before they sleep (decode 1.5 ms per token slower), spinning 100 or 400 pauses (no difference), pinning the pool's threads to cores (no difference), prefetching each task's first block of weights (no difference). athanor decodes at the same speed with 6, 7 and 8 threads.
+  - The branch `c2-cpu-bench` was moved back to the end of step C2 (`aaa31ee`) after the decode commits had been made on it; they are on `c3-cpu-decode`. Nothing was pushed.

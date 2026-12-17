@@ -9,7 +9,7 @@ It follows the thesis of [DwarfStar](https://github.com/antirez/ds4), [Strata](h
 
 ## Status
 
-Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md). On this branch, `cpu-only`, steps C1 and C2 are done too: every op runs on every core, with AVX-512 where the CPU has it and the references' bits, and the prefill of Qwen3.5-0.8B on a Ryzen 7 9800X3D runs from 1500 to 1860 tokens/s between 128 and 8192 tokens, as fast as llama.cpp or faster (report `docs/results/2026-12-17-c2-cpu-compare/`; section below).
+Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md). On this branch, `cpu-only`, steps C1 to C3 are done too: every op runs on every core, with AVX-512 where the CPU has it and the references' bits. On a Ryzen 7 9800X3D Qwen3.5-0.8B prefills at 1470 to 2030 tokens/s between 128 and 8192 tokens and decodes at 35.7 tokens/s after a short prompt and 32.0 after 8192 tokens, about as fast as llama.cpp (reports `docs/results/2026-12-17-c2-cpu-compare/` and `docs/results/2026-12-17-c3-cpu-decode/`; section below).
 
 ## What it does
 
@@ -64,7 +64,7 @@ This branch started as a copy of the project at the end of step 5 (commit `44498
 What works:
 
 ```
-make && make test                                  # 76 tests; the model tests need models/Qwen3.5-0.8B
+make && make test                                  # 77 tests; the model tests need models/Qwen3.5-0.8B
 ./build/athanor inspect models/Qwen3.5-0.8B --roles
 ./build/athanor bench models/Qwen3.5-0.8B -p 512,8192 -d 0  # prefill and decode speed
 ./build/athanor chat models/Qwen3.5-0.8B --stats   # interactive chat on the CPU
@@ -86,6 +86,7 @@ Reading order, one step at a time (`git log --oneline cpu-only` shows the commit
 | 5 | tokenizer, chat template, sampling, `athanor chat` | `src/text/`, `src/models/qwen35/text.c`, `src/model/text.c`, `src/ops/sample.c`, `src/core/rng.c`, `tools/chat.c`, `tests/test_text.c` |
 | C1 | prefill on every core: the pool hands tasks to whichever thread is free; attention and Gated DeltaNet on it with the references' bits | `src/core/threads.c`, `src/ops/attn.c`, `src/ops/gdn.c`, `src/ops/matmul.c`, `tests/test_ops.c` (`*_fast_same_bits`) |
 | C2 | `athanor bench`; the comparison with llama.cpp, ollama and vLLM; every op on the pool; AVX-512 paths with the references' bits; `ops_expf`; the bf16 matmul in the order of the bf16 dot product | `tools/bench.c`, `src/ops/par.c`, `src/ops/simd.{h,c}`, `src/ops/matmul.c`, `src/ops/attn.c`, `docs/results/2026-12-17-c2-cpu-compare/` |
+| C3 | decode at llama.cpp's speed: decode attention with 16 keys per register in three runs, the matmuls of one input in one run | `src/ops/attn.c` (the keys path), `src/ops/matmul.c` (`ath_matmul_fast_n`), `docs/results/2026-12-17-c3-cpu-decode/` |
 
 ## Documentation map
 

@@ -20,6 +20,7 @@ How to read it:
 - [The cpu-only line](#the-cpu-only-line)
   - [Step C1: CPU prefill on every core](#step-c1-cpu-prefill-on-every-core)
   - [Step C2: CPU prefill at llama.cpp's speed](#step-c2-cpu-prefill-at-llamacpps-speed)
+  - [Step C3: CPU decode at llama.cpp's speed](#step-c3-cpu-decode-at-llamacpps-speed)
 - [Files by step](#files-by-step)
 
 ---
@@ -1015,66 +1016,132 @@ Commit `7400bd7`.
 | `README.md`, `docs/GUIDA-CPU.md` | Changed | the state of the line; step C2 in the guide, its line references moved with the code |
 | `src/core/README.md`, `src/ops/README.md`, `tests/README.md` | Changed | `ath_pool_self`, the fast paths and their numerics, the tests |
 
+### Step C3: CPU decode at llama.cpp's speed
+
+Started and done on 2026-12-17 on branch `c3-cpu-decode`. At the end of step C2 decode attention still ran the reference's function one score at a time, and every matmul of a decode step was a run of the pool of its own (`STATUS.md`, report `docs/results/2026-12-17-c3-cpu-decode/`).
+
+#### C3.1 Decode attention with 16 keys per register
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/attn.c` | Changed | the keys path: `run_keys`, below 16 queries |
+| `src/ops/simd.h`, `src/ops/matmul.c` | Changed | `ops_transpose16`, moved from `matmul.c` |
+| `tests/test_ops.c` | Changed | five decode shapes in `attn_fast_same_bits` |
+
+What was implemented:
+
+- 16 keys in the lanes of a register, each lane one score accumulated in order of i. The keys are bf16 rows of the cache, so 16 keys × 16 dimensions are loaded and transposed in registers.
+- The maximum of the scaled scores is taken per lane, then across lanes: a maximum does not depend on the order, except for the sign of a zero, which s − max and exp do not see.
+
+Commit `a968644`.
+
+#### C3.2 Decode attention in three runs
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/attn.c` | Changed | `keys_scores_task`, `keys_softmax_task`, `keys_values_task` |
+
+What was implemented:
+
+- In C3.1 each query head read its KV head's keys and values itself, four times per group. Now the scores run in tasks of 256 keys of a KV head, for every query head of the group from one transpose; the softmax per pair; the values in tasks of a KV head and 16 dimensions, each row read once for the group.
+- The queries are converted to fp32 once per call, and the scores of every pair go to a buffer `[pair][S]` in scratch.
+
+Commit `fb69870`.
+
+#### C3.3 `ath_matmul_fast_n`
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/matmul.c` | Changed | `pairs_rows` (the decode GEMV of a range of blocks), `pairs_rows_multi_task`, `ath_matmul_fast_n` |
+| `src/ops/ops.h` | Changed | its declaration |
+| `src/models/qwen35/forward.c` | Changed | q, k, v; qkv, z, a, b; gate, up through it |
+| `tests/test_ops.c` | Changed | `matmul_fast_n_same_bits` |
+
+What was implemented:
+
+- In a bf16 decode step the blocks of every matmul are numbered in order and split into tasks of one run; each output keeps `ath_matmul_fast`'s bits. Otherwise the matmuls run one after the other.
+
+Commit `f34848c`.
+
+#### C3.4 16 matmul tasks per thread
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/matmul.c` | Changed | `TASKS_PER_THREAD` 16 |
+
+Commit `b41db2d`. The A/B is in `STATUS.md`, step C3.
+
+#### C3.5 Report and documentation
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `docs/results/2026-12-17-c3-cpu-decode/` | New | report, script, raw outputs |
+| `docs/PLAN.md` | Changed | §11: the C3 row |
+| `docs/STATUS.md`, `docs/status_extended.md` | Changed | step C3 |
+| `README.md`, `docs/GUIDA-CPU.md` | Changed | the state of the line; step C3 in the guide |
+| `src/ops/README.md`, `tests/README.md` | Changed | the keys path, `ath_matmul_fast_n`, the tests |
+
 ---
 
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).
 
-| File | Step 1 | Step 2 | Step 3 | Step 4 | Step 5 | C1 | C2 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `Makefile` | 1.1, 1.8 | 2.3, 2.6 | 3.3, 3.4, 3.5, 3.6 | 4.5 | 5.1, 5.3, 5.8 | | C2.1 |
-| `src/core/base.{h,c}` | 1.2 | | | | | | |
-| `src/core/arena.{h,c}` | 1.3 | | | | | | |
-| `src/core/file.{h,c}` | 1.4, 1.7 | | | | | | |
-| `src/core/json.{h,c}` | 1.5 | | | | 5.4 | | |
-| `src/core/tensor.{h,c}` | 1.6 | | 3.2 | | | | |
-| `src/core/safetensors.{h,c}` | 1.7 | | | | | | |
-| `src/core/threads.{h,c}` | | | | 4.7 | | C1.1 | C2.6 |
-| `src/model/model.h` | | 2.2 | | 4.2, 4.7, 4.8 | 5.4 | | |
-| `src/model/registry.c` | | 2.3 | | 4.8 | | | |
-| `src/model/state.c` | | | | 4.2, 4.7 | 5.4 | | |
-| `src/models/qwen35/qwen35.h`, `config.c` | | 2.4 | | 4.3, 4.7, 4.8 (`qwen35.h`) | 5.5 (`qwen35.h`) | | |
-| `src/models/qwen35/weights.c`, `family.c` | | 2.5 | | 4.3, 4.8 (`weights.c`) | 5.5 (`family.c`) | | |
-| `src/models/qwen35/forward.c` | | | | 4.3, 4.7 | | C1.4 | C2.3, C2.4 |
-| `src/ops/ops.h`, `check.h`, `embed.c`, `matmul.c`, `norm.c`, `rope.c`, `act.c`, `attn.c`, `conv.c`, `gdn.c` | | | 3.3 | 4.7 (`ops.h`, `matmul.c`) | 5.6 (`ops.h`) | C1.2 (`ops.h`, `attn.c`), C1.3 (`ops.h`, `gdn.c`), C1.4 (`matmul.c`) | C2.3 (`ops.h`, `matmul.c`, `attn.c`, `gdn.c`), C2.4 (`ops.h`, `act.c`, `norm.c`, `rope.c`, `conv.c`), C2.5, C2.7 (`matmul.c`), C2.6 (`act.c`, `norm.c`, `conv.c`, `attn.c`, `gdn.c`, `matmul.c`) |
-| `tools/athanor.c`, `commands.h` | 1.8 | | | | 5.7 | | C2.1 |
-| `tools/inspect.c` | 1.8 | 2.6 | | 4.8 | | | |
-| `tools/dev/alloc_trace.c` | 1.8 | | | | | | |
-| `tools/dev/check_alloc.sh` | 1.8 | 2.6 | | | | | |
-| `tests/test.h` | 1.9 | | | | | | |
-| `tests/test_core.c` | 1.9 | 2.7 | | 4.7 | | | |
-| `tests/util.h`, `tests/test_model.c` | | 2.7 | | 4.5, 4.8 (`test_model.c`) | | | |
-| `tests/test_ops.c` | | | 3.5 | 4.7 | | C1.2, C1.3 | C2.3, C2.4, C2.6 |
-| `tests/test_golden.c` | | | 3.6 | 4.7 | | | C2.3 |
-| `tests/tiny.h`, `tests/test_forward.c` | | | | 4.5, 4.7 (`test_forward.c`) | | | |
-| `tests/golden/dump.py`, `README.md` | | | 3.4 | 4.4, 4.8 | 5.9 (`README.md`) | | |
-| `tests/golden/requirements.in`, `requirements.txt` | | | 3.1 | | | | |
-| `src/core/buf.{h,c}`, `src/core/rng.{h,c}` | | | | | 5.4 | | |
-| `src/text/unicode.{h,c}`, `unicode_tables.h` | | | | | 5.2 | | |
-| `src/text/bpe.{h,c}` | | | | | 5.3 | | |
-| `src/model/text.c` | | | | | 5.4 | | |
-| `src/models/qwen35/text.c` | | | | | 5.5 | | |
-| `src/ops/sample.c` | | | | | 5.6 | | |
-| `tools/chat.c` | | | | | 5.7 | | |
-| `tools/dev/gen_unicode.py` | | | | | 5.2 | | |
-| `tests/test_text.c` | | | | | 5.8 | | |
-| `tests/golden/text.py` | | | | | 5.1 | | |
-| `docs/contract/qwen35-0.8b.md` | closing | 2.1 | 3.1, 3.7 | 4.6, 4.8 | 5.9 | | |
-| `docs/contract/qwen35-35b-a3b.md` | | 2.1 | | 4.8 | | | |
-| `docs/MODELS.md` | | 2.1 | 3.7 | 4.6, 4.8 | | | |
-| `docs/ARCHITECTURE.md` | closing | 2.2 | 3.7 | 4.6, 4.7, 4.8 | 5.9 | | |
-| `docs/PLAN.md` | | | | 4.8 | | C1.5 | C2.8 |
-| `docs/STATUS.md` | closing | 2.1 to 2.7, closing | 3.1, closing | 4.1, closing, 4.7, 4.8 | 5.1 to 5.9, closing | C1.1 to C1.5 | C2.8 |
-| `docs/program/PROGRAM.md` | closing | closing | 3.7 | 4.6, 4.7, 4.8 | 5.9 | | |
-| `docs/proposals/cpu-matmul-avx512.md` | | | | 4.7 | | | |
-| `docs/CHANGE-001-scope-tools-cache.md` | | | | 4.8 | | | |
-| `docs/status_extended.md` | | | closing | 4.6, 4.7, 4.8 | 5.9 | C1.5 | C2.8 |
-| `AGENTS.md` | | 2.3 | 3.7 | 4.8 | | | |
-| `README.md` | closing | | | 4.8 | 5.9 | C1.5 | C2.8 |
-| module READMEs | closing (`src/core`, `tests`, `tools`) | 2.2, 2.5, 2.6, 2.7 (`src/model`, `src/models/qwen35`, `tools`, `tests`) | 3.2, 3.3, 3.6, 3.7 (`src/core`, `src/ops`, `tests`, `tests/golden`, `src/backend`) | 4.6 (`src/model`, `src/models/qwen35`, `tests`, `tests/golden`); 4.7 (`src/core`, `src/ops`, `src/backend`, `src/model`, `src/models/qwen35`, `tests`); 4.8 (`src/model`, `src/models/qwen35`, `src/net`, `src/infer`, `src/text`, `tools`) | 5.9 (`src/core`, `src/text`, `src/ops`, `src/model`, `src/models/qwen35`, `tools`, `tests`) | C1.5 (`src/core`, `src/ops`, `src/models/qwen35`, `tests`) | C2.1 (`tools`), C2.8 (`src/core`, `src/ops`, `tests`) |
-| `docs/GUIDA-CPU.md` | | | | | | C1.5 | C2.8 |
-| `tools/bench.c` | | | | | | | C2.1 |
-| `src/ops/par.{h,c}` | | | | | | | C2.4 |
-| `src/ops/simd.{h,c}` | | | | | | | C2.6, C2.7 |
-| `docs/results/2026-12-17-c2-cpu-compare/` | | | | | | | C2.2, C2.8 |
+| File | Step 1 | Step 2 | Step 3 | Step 4 | Step 5 | C1 | C2 | C3 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `Makefile` | 1.1, 1.8 | 2.3, 2.6 | 3.3, 3.4, 3.5, 3.6 | 4.5 | 5.1, 5.3, 5.8 | | C2.1 | |
+| `src/core/base.{h,c}` | 1.2 | | | | | | | |
+| `src/core/arena.{h,c}` | 1.3 | | | | | | | |
+| `src/core/file.{h,c}` | 1.4, 1.7 | | | | | | | |
+| `src/core/json.{h,c}` | 1.5 | | | | 5.4 | | | |
+| `src/core/tensor.{h,c}` | 1.6 | | 3.2 | | | | | |
+| `src/core/safetensors.{h,c}` | 1.7 | | | | | | | |
+| `src/core/threads.{h,c}` | | | | 4.7 | | C1.1 | C2.6 | |
+| `src/model/model.h` | | 2.2 | | 4.2, 4.7, 4.8 | 5.4 | | | |
+| `src/model/registry.c` | | 2.3 | | 4.8 | | | | |
+| `src/model/state.c` | | | | 4.2, 4.7 | 5.4 | | | |
+| `src/models/qwen35/qwen35.h`, `config.c` | | 2.4 | | 4.3, 4.7, 4.8 (`qwen35.h`) | 5.5 (`qwen35.h`) | | | |
+| `src/models/qwen35/weights.c`, `family.c` | | 2.5 | | 4.3, 4.8 (`weights.c`) | 5.5 (`family.c`) | | | |
+| `src/models/qwen35/forward.c` | | | | 4.3, 4.7 | | C1.4 | C2.3, C2.4 | C3.3 |
+| `src/ops/ops.h`, `check.h`, `embed.c`, `matmul.c`, `norm.c`, `rope.c`, `act.c`, `attn.c`, `conv.c`, `gdn.c` | | | 3.3 | 4.7 (`ops.h`, `matmul.c`) | 5.6 (`ops.h`) | C1.2 (`ops.h`, `attn.c`), C1.3 (`ops.h`, `gdn.c`), C1.4 (`matmul.c`) | C2.3 (`ops.h`, `matmul.c`, `attn.c`, `gdn.c`), C2.4 (`ops.h`, `act.c`, `norm.c`, `rope.c`, `conv.c`), C2.5, C2.7 (`matmul.c`), C2.6 (`act.c`, `norm.c`, `conv.c`, `attn.c`, `gdn.c`, `matmul.c`) | C3.1, C3.2 (`attn.c`), C3.1, C3.3, C3.4 (`matmul.c`), C3.3 (`ops.h`) |
+| `tools/athanor.c`, `commands.h` | 1.8 | | | | 5.7 | | C2.1 | |
+| `tools/inspect.c` | 1.8 | 2.6 | | 4.8 | | | | |
+| `tools/dev/alloc_trace.c` | 1.8 | | | | | | | |
+| `tools/dev/check_alloc.sh` | 1.8 | 2.6 | | | | | | |
+| `tests/test.h` | 1.9 | | | | | | | |
+| `tests/test_core.c` | 1.9 | 2.7 | | 4.7 | | | | |
+| `tests/util.h`, `tests/test_model.c` | | 2.7 | | 4.5, 4.8 (`test_model.c`) | | | | |
+| `tests/test_ops.c` | | | 3.5 | 4.7 | | C1.2, C1.3 | C2.3, C2.4, C2.6 | C3.1, C3.3 |
+| `tests/test_golden.c` | | | 3.6 | 4.7 | | | C2.3 | |
+| `tests/tiny.h`, `tests/test_forward.c` | | | | 4.5, 4.7 (`test_forward.c`) | | | | |
+| `tests/golden/dump.py`, `README.md` | | | 3.4 | 4.4, 4.8 | 5.9 (`README.md`) | | | |
+| `tests/golden/requirements.in`, `requirements.txt` | | | 3.1 | | | | | |
+| `src/core/buf.{h,c}`, `src/core/rng.{h,c}` | | | | | 5.4 | | | |
+| `src/text/unicode.{h,c}`, `unicode_tables.h` | | | | | 5.2 | | | |
+| `src/text/bpe.{h,c}` | | | | | 5.3 | | | |
+| `src/model/text.c` | | | | | 5.4 | | | |
+| `src/models/qwen35/text.c` | | | | | 5.5 | | | |
+| `src/ops/sample.c` | | | | | 5.6 | | | |
+| `tools/chat.c` | | | | | 5.7 | | | |
+| `tools/dev/gen_unicode.py` | | | | | 5.2 | | | |
+| `tests/test_text.c` | | | | | 5.8 | | | |
+| `tests/golden/text.py` | | | | | 5.1 | | | |
+| `docs/contract/qwen35-0.8b.md` | closing | 2.1 | 3.1, 3.7 | 4.6, 4.8 | 5.9 | | | |
+| `docs/contract/qwen35-35b-a3b.md` | | 2.1 | | 4.8 | | | | |
+| `docs/MODELS.md` | | 2.1 | 3.7 | 4.6, 4.8 | | | | |
+| `docs/ARCHITECTURE.md` | closing | 2.2 | 3.7 | 4.6, 4.7, 4.8 | 5.9 | | | |
+| `docs/PLAN.md` | | | | 4.8 | | C1.5 | C2.8 | C3.5 |
+| `docs/STATUS.md` | closing | 2.1 to 2.7, closing | 3.1, closing | 4.1, closing, 4.7, 4.8 | 5.1 to 5.9, closing | C1.1 to C1.5 | C2.8 | C3.5 |
+| `docs/program/PROGRAM.md` | closing | closing | 3.7 | 4.6, 4.7, 4.8 | 5.9 | | | |
+| `docs/proposals/cpu-matmul-avx512.md` | | | | 4.7 | | | | |
+| `docs/CHANGE-001-scope-tools-cache.md` | | | | 4.8 | | | | |
+| `docs/status_extended.md` | | | closing | 4.6, 4.7, 4.8 | 5.9 | C1.5 | C2.8 | C3.5 |
+| `AGENTS.md` | | 2.3 | 3.7 | 4.8 | | | | |
+| `README.md` | closing | | | 4.8 | 5.9 | C1.5 | C2.8 | C3.5 |
+| module READMEs | closing (`src/core`, `tests`, `tools`) | 2.2, 2.5, 2.6, 2.7 (`src/model`, `src/models/qwen35`, `tools`, `tests`) | 3.2, 3.3, 3.6, 3.7 (`src/core`, `src/ops`, `tests`, `tests/golden`, `src/backend`) | 4.6 (`src/model`, `src/models/qwen35`, `tests`, `tests/golden`); 4.7 (`src/core`, `src/ops`, `src/backend`, `src/model`, `src/models/qwen35`, `tests`); 4.8 (`src/model`, `src/models/qwen35`, `src/net`, `src/infer`, `src/text`, `tools`) | 5.9 (`src/core`, `src/text`, `src/ops`, `src/model`, `src/models/qwen35`, `tools`, `tests`) | C1.5 (`src/core`, `src/ops`, `src/models/qwen35`, `tests`) | C2.1 (`tools`), C2.8 (`src/core`, `src/ops`, `tests`) | C3.5 (`src/ops`, `tests`) |
+| `docs/GUIDA-CPU.md` | | | | | | C1.5 | C2.8 | C3.5 |
+| `tools/bench.c` | | | | | | | C2.1 | |
+| `src/ops/par.{h,c}` | | | | | | | C2.4 | |
+| `src/ops/simd.{h,c}` | | | | | | | C2.6, C2.7 | C3.1 |
+| `docs/results/2026-12-17-c2-cpu-compare/` | | | | | | | C2.2, C2.8 | |
+| `docs/results/2026-12-17-c3-cpu-decode/` | | | | | | | | C3.5 |
