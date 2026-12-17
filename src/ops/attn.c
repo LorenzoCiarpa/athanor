@@ -29,8 +29,11 @@ typedef struct {
     int64_t           blocks;   /* ath_attn_fast: ceil(T / QBLOCK)                         */
     float            *kt;       /* tiles path: keys, [nkv][ceil(S / 16)][d][16], fp32       */
     float            *v32;      /* tiles path: values, [nkv][S][dv], fp32                   */
-    float            *sb;       /* tiles path: per thread, the scaled scores, then e, [S][16] */
-    int64_t           sb_n;     /* tiles path: floats per thread in sb                     */
+    float            *sb;       /* tiles path: per thread, the scaled scores, then e, [S][16];
+                                 * keys path: per pair, the scaled scores, then e, [S]      */
+    int64_t           sb_n;     /* floats per thread (tiles) or per pair (keys) in sb      */
+    float            *sums;     /* keys path: per pair, the sum of e                       */
+    float            *qf;       /* keys path: the queries in fp32                          */
 } job;
 
 static ath_status check(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, float scale,
@@ -297,98 +300,136 @@ static void tiles_task(void *ctx, int32_t i, int32_t n)
 
 /* ---- the keys path (AVX-512, step C2): decode and short pieces ----------
  *
- * A call with fewer than 16 queries (a decode step) runs each (query, head)
- * pair on its own, as attend() does, with 16 keys in the lanes of a
- * register: lane jj accumulates the score of key key0 + jj over i, in order
- * of i, from 16 rows of keys transposed in registers (16 keys × 16
- * dimensions at a time). The scaled scores go to the thread's buffer, with
- * the largest kept per lane; the largest of all is the reference's max (the
- * maximum of a set does not depend on the order it is taken in, except for
- * the sign of a zero, which s − max and exp do not see). Then per key in
- * order, as attend(): e = exp(s · scale − max) (16 at a time, ops_expf16),
- * sum += e in a scalar chain, acc += e · v with acc in dv / 16 registers. */
-__attribute__((target("avx512f"), always_inline))
-static inline void attend_keys(const job *j, int64_t t, int64_t h, float *sb, const int nvec)
-{
-    const ath_tensor *k = j->k, *v = j->v;
-    const int64_t nh = j->nh, nkv = j->nkv, d = j->d, dv = j->dv;
-    const int64_t last = j->S - j->T + t, kh = h / (nh / nkv);
-    float qf[TILES_MAX_D];
-    for (int64_t i = 0; i < d; i++)
-        qf[i] = ld(j->q, (t * nh + h) * d + i);
-    const __m512 scale = _mm512_set1_ps(j->scale);
+ * A call with fewer than 16 queries (a decode step) computes each (query,
+ * head) pair as attend() does, in three runs on the pool, so that the keys
+ * and values of a KV head are read once for all its query heads:
+ *
+ *   scores   tasks of 256 keys of one KV head. 16 keys sit in the lanes of a
+ *            register: from 16 key rows transposed in registers (16 keys ×
+ *            16 dimensions at a time), lane jj accumulates the score of key
+ *            jj over i, in order of i, for every query and head of the
+ *            group; the scaled scores go to sc [pair][key].
+ *   softmax  one task per pair: the largest score of the keys it sees (the
+ *            maximum of a set does not depend on the order it is taken in,
+ *            except for the sign of a zero, which s − max and exp do not
+ *            see), e = exp(s − max) in place (16 at a time, ops_expf16), and
+ *            sum += e key by key in a scalar chain, as attend() sums.
+ *   values   tasks of one KV head and 16 value dimensions: for every key in
+ *            order, 16 values times each pair's e, added to the pair's 16
+ *            accumulators (acc += e · v, as attend()); then acc / sum. */
+enum { KEYS_CHUNK = 256, KEYS_MAX_PAIRS = 64 };
 
-    /* the scaled scores and their maximum */
-    __m512 maxv = _mm512_set1_ps(-INFINITY);
-    for (int64_t key0 = 0; key0 <= last; key0 += KTILE) {
-        __m512 s = _mm512_setzero_ps();
-        for (int64_t i0 = 0; i0 < d; i0 += 16) {
-            __m512 r[16];
-            for (int jj = 0; jj < 16; jj++)
-                r[jj] = key0 + jj <= last ? ops_load16(k, ((key0 + jj) * nkv + kh) * d + i0) : _mm512_setzero_ps();
-            ops_transpose16(r);
-#pragma GCC unroll 16
-            for (int ii = 0; ii < 16; ii++)
-                s = _mm512_add_ps(s, _mm512_mul_ps(_mm512_set1_ps(qf[i0 + ii]), r[ii]));
-        }
-        const __m512 sv = _mm512_mul_ps(s, scale);
-        _mm512_store_ps(sb + key0, sv);
-        const __mmask16 valid = last - key0 >= 15 ? 0xffffu : (__mmask16)((1u << (last - key0 + 1)) - 1u);
-        maxv = _mm512_mask_mov_ps(maxv, _mm512_mask_cmp_ps_mask(valid, sv, maxv, _CMP_GT_OQ), sv);
-    }
-    const __m512 maxb = _mm512_set1_ps(_mm512_reduce_max_ps(maxv));
-
-    /* e, their sum and the weighted sum of the values, key by key */
-    float sum = 0.0f;
-    __m512 acc[TILES_MAX_DV / 16];
-    for (int vi = 0; vi < nvec; vi++)
-        acc[vi] = _mm512_setzero_ps();
-    for (int64_t key0 = 0; key0 <= last; key0 += KTILE) {
-        const int64_t n = last - key0 + 1 < KTILE ? last - key0 + 1 : KTILE;
-        const __mmask16 valid = n == KTILE ? 0xffffu : (__mmask16)((1u << n) - 1u);
-        _mm512_store_ps(sb + key0, ops_expf16(_mm512_maskz_sub_ps(valid, _mm512_load_ps(sb + key0), maxb)));
-        for (int64_t jj = 0; jj < n; jj++) {
-            const float e = sb[key0 + jj];
-            sum += e;
-            const __m512 ev = _mm512_set1_ps(e);
-            const int64_t vb = ((key0 + jj) * nkv + kh) * dv;
-            for (int vi = 0; vi < nvec; vi++)
-                acc[vi] = _mm512_add_ps(acc[vi], _mm512_mul_ps(ev, ops_load16(v, vb + vi * 16)));
-        }
-    }
-    const __m512 sumv = _mm512_set1_ps(sum);
-    for (int vi = 0; vi < nvec; vi++)
-        ops_store16(j->out, (t * nh + h) * dv + vi * 16, _mm512_div_ps(acc[vi], sumv));
-}
-
+/* Pair p = t · nh + h: query t, head h. */
 __attribute__((target("avx512f")))
-static void keys_task(void *ctx, int32_t i, int32_t n)
+static void keys_scores_task(void *ctx, int32_t task, int32_t n)
 {
     (void)n;
     const job *j = ctx;
-    const int64_t b = j->blocks - 1 - i / j->nh, h = i % j->nh;
-    const int64_t t1 = (b + 1) * QBLOCK < j->T ? (b + 1) * QBLOCK : j->T;
-    float *sb = j->sb + (size_t)ath_pool_self() * (size_t)j->sb_n;
-    for (int64_t t = b * QBLOCK; t < t1; t++) {
-        if (j->dv == 256)
-            attend_keys(j, t, h, sb, 16);
-        else if (j->dv == 128)
-            attend_keys(j, t, h, sb, 8);
-        else
-            attend_keys(j, t, h, sb, (int)(j->dv / 16));
+    const int64_t nh = j->nh, nkv = j->nkv, d = j->d, T = j->T, G = nh / nkv;
+    const int64_t chunks = (j->S + KEYS_CHUNK - 1) / KEYS_CHUNK;
+    const int64_t kh = task / chunks, c0 = (task % chunks) * KEYS_CHUNK;
+    const int64_t last_max = j->S - 1;   /* the last query sees every key */
+    const int64_t c1 = c0 + KEYS_CHUNK - 1 < last_max ? c0 + KEYS_CHUNK - 1 : last_max;
+    const __m512 scale = _mm512_set1_ps(j->scale);
+    for (int64_t key0 = c0; key0 <= c1; key0 += KTILE) {
+        __m512 acc[KEYS_MAX_PAIRS];
+        for (int64_t p = 0; p < T * G; p++)
+            acc[p] = _mm512_setzero_ps();
+        for (int64_t i0 = 0; i0 < d; i0 += 16) {
+            __m512 r[16];
+            for (int jj = 0; jj < 16; jj++)
+                r[jj] = key0 + jj <= last_max ? ops_load16(j->k, ((key0 + jj) * nkv + kh) * d + i0)
+                                              : _mm512_setzero_ps();
+            ops_transpose16(r);
+            for (int64_t t = 0; t < T; t++)
+                for (int64_t g = 0; g < G; g++) {
+                    const float *q = j->qf + ((t * nh + kh * G + g) * d + i0);
+                    __m512 s = acc[t * G + g];
+#pragma GCC unroll 16
+                    for (int ii = 0; ii < 16; ii++)
+                        s = _mm512_add_ps(s, _mm512_mul_ps(_mm512_set1_ps(q[ii]), r[ii]));
+                    acc[t * G + g] = s;
+                }
+        }
+        for (int64_t t = 0; t < T; t++)
+            for (int64_t g = 0; g < G; g++)
+                _mm512_store_ps(j->sb + (t * nh + kh * G + g) * j->sb_n + key0, _mm512_mul_ps(acc[t * G + g], scale));
     }
+}
+
+__attribute__((target("avx512f")))
+static void keys_softmax_task(void *ctx, int32_t pair, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    const int64_t t = pair / j->nh, last = j->S - j->T + t;
+    float *sc = j->sb + pair * j->sb_n;
+    __m512 maxv = _mm512_set1_ps(-INFINITY);
+    for (int64_t key0 = 0; key0 <= last; key0 += KTILE) {
+        const __mmask16 valid = last - key0 >= 15 ? 0xffffu : (__mmask16)((1u << (last - key0 + 1)) - 1u);
+        const __m512 sv = _mm512_load_ps(sc + key0);
+        maxv = _mm512_mask_mov_ps(maxv, _mm512_mask_cmp_ps_mask(valid, sv, maxv, _CMP_GT_OQ), sv);
+    }
+    const __m512 maxb = _mm512_set1_ps(_mm512_reduce_max_ps(maxv));
+    float sum = 0.0f;
+    for (int64_t key0 = 0; key0 <= last; key0 += KTILE) {
+        const int64_t m = last - key0 + 1 < KTILE ? last - key0 + 1 : KTILE;
+        const __mmask16 valid = m == KTILE ? 0xffffu : (__mmask16)((1u << m) - 1u);
+        _mm512_store_ps(sc + key0, ops_expf16(_mm512_maskz_sub_ps(valid, _mm512_load_ps(sc + key0), maxb)));
+        for (int64_t jj = 0; jj < m; jj++)
+            sum += sc[key0 + jj];
+    }
+    j->sums[pair] = sum;
+}
+
+__attribute__((target("avx512f")))
+static void keys_values_task(void *ctx, int32_t task, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    const int64_t nh = j->nh, nkv = j->nkv, dv = j->dv, T = j->T, G = nh / nkv;
+    const int64_t blocks = dv / 16, kh = task / blocks, i0 = (task % blocks) * 16;
+    __m512 acc[KEYS_MAX_PAIRS];
+    for (int64_t p = 0; p < T * G; p++)
+        acc[p] = _mm512_setzero_ps();
+    for (int64_t key = 0; key < j->S; key++) {
+        const __m512 vv = ops_load16(j->v, (key * nkv + kh) * dv + i0);
+        for (int64_t t = 0; t < T; t++) {
+            if (key > j->S - T + t)   /* query t does not see this key */
+                continue;
+            for (int64_t g = 0; g < G; g++) {
+                const int64_t pair = t * nh + kh * G + g;
+                const __m512 ev = _mm512_set1_ps(j->sb[pair * j->sb_n + key]);
+                acc[t * G + g] = _mm512_add_ps(acc[t * G + g], _mm512_mul_ps(ev, vv));
+            }
+        }
+    }
+    for (int64_t t = 0; t < T; t++)
+        for (int64_t g = 0; g < G; g++) {
+            const int64_t pair = t * nh + kh * G + g;
+            ops_store16(j->out, pair * dv + i0, _mm512_div_ps(acc[t * G + g], _mm512_set1_ps(j->sums[pair])));
+        }
 }
 
 /* The keys path, if it applies: true when it ran. */
 static bool run_keys(job *j, ath_pool *pool, ath_arena *scratch)
 {
-    if (!scratch || j->d % 16 || j->d > TILES_MAX_D || j->dv % 16 || j->dv > TILES_MAX_DV || !ops_avx512())
+    if (!scratch || j->T >= QBLOCK || j->T * (j->nh / j->nkv) > KEYS_MAX_PAIRS || j->d % 16 || j->dv % 16 ||
+        !ops_avx512())
         return false;
+    const int64_t pairs = j->T * j->nh;
     j->sb_n = (j->S + KTILE - 1) / KTILE * KTILE;
-    j->sb = ath_arena_alloc(scratch, (size_t)(ath_pool_threads(pool) * j->sb_n) * sizeof(float), 64);
-    if (!j->sb)
+    j->sb = ath_arena_alloc(scratch, (size_t)(pairs * j->sb_n) * sizeof(float), 64);
+    j->sums = ath_arena_alloc(scratch, (size_t)pairs * sizeof(float), 64);
+    j->qf = ath_arena_alloc(scratch, (size_t)(pairs * j->d) * sizeof(float), 64);
+    if (!j->sb || !j->sums || !j->qf)
         return false;
-    ath_pool_run(pool, (int32_t)(j->blocks * j->nh), keys_task, j);
+    for (int64_t i = 0; i < pairs * j->d; i++)
+        j->qf[i] = ld(j->q, i);
+    const int64_t chunks = (j->S + KEYS_CHUNK - 1) / KEYS_CHUNK;
+    ath_pool_run(pool, (int32_t)(j->nkv * chunks), keys_scores_task, j);
+    ath_pool_run(pool, (int32_t)pairs, keys_softmax_task, j);
+    ath_pool_run(pool, (int32_t)(j->nkv * (j->dv / 16)), keys_values_task, j);
     return true;
 }
 
