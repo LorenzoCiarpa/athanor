@@ -6,13 +6,15 @@
 #include <stdlib.h>
 
 #if defined(__x86_64__) && defined(__GNUC__)
+/* 0: AVX-512, 1: FMA, 2: AVX-512 with BF16 (each asked once: the same answer every time) */
 static bool cpu_has(int which)
 {
-    static atomic_int cache[2] = {-1, -1};   /* asked once: the same answer every time */
+    static atomic_int cache[3] = {-1, -1, -1};
     int a = atomic_load_explicit(&cache[which], memory_order_relaxed);
     if (a < 0) {
-        a = which == 0 ? __builtin_cpu_supports("avx512f") && !getenv("ATH_NO_AVX512")
-                       : __builtin_cpu_supports("fma");
+        const bool avx512 = __builtin_cpu_supports("avx512f") && !getenv("ATH_NO_AVX512");
+        a = which == 0 ? avx512 : which == 1 ? __builtin_cpu_supports("fma")
+                                             : avx512 && __builtin_cpu_supports("avx512bf16");
         atomic_store_explicit(&cache[which], a, memory_order_relaxed);
     }
     return a;
@@ -23,6 +25,24 @@ bool ops_avx512(void)
 {
 #if defined(__x86_64__) && defined(__GNUC__)
     return cpu_has(0);
+#else
+    return false;
+#endif
+}
+
+bool ops_avx512_bf16(void)
+{
+#if defined(__x86_64__) && defined(__GNUC__)
+    return cpu_has(2);
+#else
+    return false;
+#endif
+}
+
+bool ops_fma(void)
+{
+#if defined(__x86_64__) && defined(__GNUC__)
+    return cpu_has(1);
 #else
     return false;
 #endif

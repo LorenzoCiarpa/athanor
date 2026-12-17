@@ -1,7 +1,8 @@
 /* simd.h: what the vector paths of src/ops/ share. Private to src/ops/.
  *
- * - ops_avx512(): whether the CPU has AVX-512 (and ATH_NO_AVX512 is not
- *   set), asked once.
+ * - ops_avx512(), ops_avx512_bf16(), ops_fma(): whether the CPU has
+ *   AVX-512, AVX-512 with the bf16 dot product, a fused multiply-add, asked
+ *   once (ATH_NO_AVX512=1 turns the first two off).
  * - ops_expf(): exp(x) in fp32 with the same bits on every machine, and
  *   ops_expf16(), the same function on 16 lanes (step C2).
  * - ops_load16() and ops_store16(): 16 consecutive elements of an f32 or
@@ -37,6 +38,8 @@
 #include <string.h>
 
 bool  ops_avx512(void);
+bool  ops_avx512_bf16(void);
+bool  ops_fma(void);
 float ops_expf(float x);
 
 /* The constants of glibc's __exp2f_data: 2^(i/32) minus i in the exponent
