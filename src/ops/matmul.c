@@ -320,35 +320,6 @@ enum { TILE = 16, PANEL = 16, TILE_MIN_ROWS = 8 };
  * the task passes over the group. */
 #define GROUP_BYTES (512.0 * 1024.0)
 
-/* r[0 .. 15] transposed in place: lane c of r[i] becomes lane i of r[c]. It
- * moves 32-bit values, so it transposes pairs of bf16 as well as fp32. */
-__attribute__((target("avx512f"), always_inline))
-static inline void transpose16(__m512 *r)
-{
-    __m512 t[16];
-    for (int i = 0; i < 16; i += 2) {   /* within each 128-bit lane: a0 b0 a1 b1, a2 b2 a3 b3 */
-        t[i] = _mm512_unpacklo_ps(r[i], r[i + 1]);
-        t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
-    }
-    for (int q = 0; q < 4; q++) {       /* r[4q + c]: rows 4q .. 4q + 3 of columns c, 4 + c, 8 + c, 12 + c */
-        r[4 * q + 0] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0x44);
-        r[4 * q + 1] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0xee);
-        r[4 * q + 2] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0x44);
-        r[4 * q + 3] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0xee);
-    }
-    for (int c = 0; c < 4; c++) {       /* the four row groups of column c, 4 + c, 8 + c, 12 + c */
-        const __m512 a = _mm512_shuffle_f32x4(r[c], r[4 + c], 0x88), b = _mm512_shuffle_f32x4(r[c], r[4 + c], 0xdd);
-        const __m512 e = _mm512_shuffle_f32x4(r[8 + c], r[12 + c], 0x88);
-        const __m512 f = _mm512_shuffle_f32x4(r[8 + c], r[12 + c], 0xdd);
-        t[c] = _mm512_shuffle_f32x4(a, e, 0x88);
-        t[8 + c] = _mm512_shuffle_f32x4(a, e, 0xdd);
-        t[4 + c] = _mm512_shuffle_f32x4(b, f, 0x88);
-        t[12 + c] = _mm512_shuffle_f32x4(b, f, 0xdd);
-    }
-    for (int i = 0; i < 16; i++)
-        r[i] = t[i];
-}
-
 /* Groups of tiles that fit GROUP_BYTES, and enough ranges of panels for
  * TASKS_PER_THREAD tasks per thread. */
 static void plan_groups(job *j, ath_pool *pool, int64_t bytes_per_tile)
@@ -393,7 +364,7 @@ static void pack16(const ath_tensor *t, int64_t row0, int64_t rows, int64_t K, f
         __m512 r[16];
         for (int64_t l = 0; l < 16; l++)
             r[l] = l < rows ? ops_load16(t, (row0 + l) * K + k0) : _mm512_setzero_ps();
-        transpose16(r);
+        ops_transpose16(r);
         for (int k = 0; k < 16; k++)
             _mm512_store_ps(dst + (k0 + k) * 16, r[k]);
     }
@@ -471,7 +442,7 @@ static void pack_pairs16(const uint16_t *t, int64_t row0, int64_t rows, int64_t 
         __m512 r[16];
         for (int64_t l = 0; l < 16; l++)
             r[l] = l < rows ? _mm512_loadu_ps((const float *)(t + (row0 + l) * K + 2 * p0)) : _mm512_setzero_ps();
-        transpose16(r);
+        ops_transpose16(r);
         for (int q = 0; q < 16; q++)
             _mm512_store_ps((float *)(dst + (p0 + q) * 16), r[q]);
     }
@@ -558,7 +529,7 @@ static void pairs_rows_task(void *ctx, int32_t t, int32_t n)
             __m512 v[16];
             for (int i = 0; i < 16; i++)
                 v[i] = _mm512_loadu_ps((const float *)(w + i * K + 2 * p0));
-            transpose16(v);
+            ops_transpose16(v);
             for (int q = 0; q < 16; q++)
                 for (int64_t r = 0; r < N; r++) {
                     uint32_t xq;

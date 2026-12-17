@@ -7,7 +7,8 @@
  *   ops_expf16(), the same function on 16 lanes (step C2).
  * - ops_load16() and ops_store16(): 16 consecutive elements of an f32 or
  *   bf16 tensor as fp32 lanes, read exactly and written with
- *   ath_store_f32's rounding.
+ *   ath_store_f32's rounding; ops_transpose16(), a 16 × 16 transpose of
+ *   32-bit values in registers.
  *
  * ops_expf is glibc's expf (sysdeps/ieee754/flt-32/e_expf.c, by Szabolcs
  * Nagy) as the x86-64 libm runs it on a CPU with FMA (its __expf_fma
@@ -112,6 +113,35 @@ static inline __m512 ops_expf16(__m512 x)
         y = _mm512_load_ps(ys);
     }
     return y;
+}
+
+/* r[0 .. 15] transposed in place: lane c of r[i] becomes lane i of r[c]. It
+ * moves 32-bit values, so it transposes pairs of bf16 as well as fp32. */
+__attribute__((target("avx512f"), always_inline))
+static inline void ops_transpose16(__m512 *r)
+{
+    __m512 t[16];
+    for (int i = 0; i < 16; i += 2) {   /* within each 128-bit lane: a0 b0 a1 b1, a2 b2 a3 b3 */
+        t[i] = _mm512_unpacklo_ps(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
+    }
+    for (int q = 0; q < 4; q++) {       /* r[4q + c]: rows 4q .. 4q + 3 of columns c, 4 + c, 8 + c, 12 + c */
+        r[4 * q + 0] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0x44);
+        r[4 * q + 1] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0xee);
+        r[4 * q + 2] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0x44);
+        r[4 * q + 3] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0xee);
+    }
+    for (int c = 0; c < 4; c++) {       /* the four row groups of column c, 4 + c, 8 + c, 12 + c */
+        const __m512 a = _mm512_shuffle_f32x4(r[c], r[4 + c], 0x88), b = _mm512_shuffle_f32x4(r[c], r[4 + c], 0xdd);
+        const __m512 e = _mm512_shuffle_f32x4(r[8 + c], r[12 + c], 0x88);
+        const __m512 f = _mm512_shuffle_f32x4(r[8 + c], r[12 + c], 0xdd);
+        t[c] = _mm512_shuffle_f32x4(a, e, 0x88);
+        t[8 + c] = _mm512_shuffle_f32x4(a, e, 0xdd);
+        t[4 + c] = _mm512_shuffle_f32x4(b, f, 0x88);
+        t[12 + c] = _mm512_shuffle_f32x4(b, f, 0xdd);
+    }
+    for (int i = 0; i < 16; i++)
+        r[i] = t[i];
 }
 
 /* Elements i .. i + 15 of t (f32 or bf16) as fp32. */

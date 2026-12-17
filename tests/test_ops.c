@@ -632,9 +632,10 @@ ATH_TEST(conv_streaming)
  * arithmetic: the same bits for every dtype, on one thread or several, for
  * a prompt, a prompt after a cache, a single query, and grouped heads.
  * Without a scratch arena every pair runs through the reference's function;
- * with one, from 16 queries on a CPU with AVX-512 and dv a multiple of 16,
- * the tiles path (partial blocks and key tiles, several chunks of keys, the
- * model's head sizes). The larger shapes pass the threshold below which the
+ * with one, on a CPU with AVX-512 and d and dv multiples of 16, the tiles
+ * path from 16 queries (partial blocks and key tiles, several chunks of
+ * keys, the model's head sizes) and the keys path below 16 (decode, a
+ * partial tile of keys, the first token). The larger shapes pass the threshold below which the
  * pool is not woken. */
 ATH_TEST(attn_fast_same_bits)
 {
@@ -642,7 +643,8 @@ ATH_TEST(attn_fast_same_bits)
         {1, 1, 1, 1, 4, 4},      {1, 9, 4, 2, 8, 8},        {5, 5, 4, 1, 8, 6},
         {37, 50, 8, 2, 16, 16},  {70, 70, 8, 2, 64, 64},    {16, 400, 4, 4, 32, 24},
         {33, 300, 8, 2, 256, 256}, {20, 20, 4, 2, 32, 128}, {17, 17, 2, 1, 512, 48},
-        {40, 1000, 2, 1, 64, 32},
+        {40, 1000, 2, 1, 64, 32}, {1, 300, 8, 2, 256, 256}, {3, 50, 4, 2, 32, 128},
+        {1, 17, 2, 1, 16, 16}, {7, 1000, 4, 1, 64, 32}, {1, 1, 8, 2, 256, 256},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
