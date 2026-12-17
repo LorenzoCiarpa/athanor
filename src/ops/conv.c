@@ -10,6 +10,7 @@
  */
 #include "ops/check.h"
 #include "ops/ops.h"
+#include "ops/simd.h"
 #include "ops/par.h"
 
 #include <math.h>
@@ -65,7 +66,7 @@ static void conv_cols(const void *ctx, int64_t c0, int64_t c1)
             for (int64_t jj = 0; jj < K; jj++)
                 acc += ld(w, c * K + jj) * xx(state, x, t + jj, c);
             if (j->act == ATH_ACT_SILU)
-                acc = acc / (1.0f + expf(-acc));
+                acc = acc / (1.0f + ops_expf(-acc));
             st(j->out, t * C + c, acc);
         }
     /* New state: rows T … T + K − 2 of xx. Ascending order is safe in place:
@@ -75,6 +76,65 @@ static void conv_cols(const void *ctx, int64_t c0, int64_t c1)
         for (int64_t c = c0; c < c1; c++)
             st(state, i * C + c, xx(state, x, T + i, c));
 }
+
+/* ath_conv_fast on AVX-512 (simd.h): 16 channels per register, every
+ * token of a block of channels before the next block (channels never mix),
+ * the taps summed in the reference's order; the same bits. The channels
+ * past the last whole block run in conv_cols. */
+#ifdef OPS_HAVE_AVX512
+enum { MAX_TAPS = 16 };
+
+__attribute__((target("avx512f")))
+static void conv_cols16(const void *ctx, int64_t c0, int64_t c1)
+{
+    const cj *j = ctx;
+    const ath_tensor *x = j->x, *w = j->w, *state = j->state;
+    const int64_t T = x->shape[0], C = x->shape[1], K = j->K, past = K - 1;
+    if (K > MAX_TAPS) {
+        conv_cols(ctx, c0, c1);
+        return;
+    }
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    int64_t c = c0;
+    for (; c + 16 <= c1; c += 16) {
+        __m512 wv[MAX_TAPS];
+        for (int64_t jj = 0; jj < K; jj++) {
+            _Alignas(64) float t[16];
+            for (int l = 0; l < 16; l++)
+                t[l] = ld(w, (c + l) * K + jj);
+            wv[jj] = _mm512_load_ps(t);
+        }
+        for (int64_t t = 0; t < T; t++) {
+            __m512 acc = _mm512_setzero_ps();
+            for (int64_t jj = 0; jj < K; jj++) {
+                const int64_t row = t + jj;   /* row of xx = [state; x] */
+                const __m512 in = row < past ? ops_load16(state, row * C + c) : ops_load16(x, (row - past) * C + c);
+                acc = _mm512_add_ps(acc, _mm512_mul_ps(wv[jj], in));
+            }
+            if (j->act == ATH_ACT_SILU) {
+                const __m512 na = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(acc), sign));
+                acc = _mm512_div_ps(acc, _mm512_add_ps(one, ops_expf16(na)));
+            }
+            ops_store16(j->out, t * C + c, acc);
+        }
+        /* the new state of these channels, in conv_cols' order */
+        for (int64_t i = 0; i < past; i++) {
+            const int64_t row = T + i;
+            ops_store16(state, i * C + c, row < past ? ops_load16(state, row * C + c) : ops_load16(x, (row - past) * C + c));
+        }
+    }
+    if (c < c1)
+        conv_cols(ctx, c, c1);
+}
+
+/* Blocks b0 .. b1 − 1 of 16 channels (the last may be partial). */
+static void conv_blocks16(const void *ctx, int64_t b0, int64_t b1)
+{
+    const int64_t C = ((const cj *)ctx)->x->shape[1];
+    conv_cols16(ctx, b0 * 16, b1 * 16 < C ? b1 * 16 : C);
+}
+#endif
 
 ath_status ath_conv_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
                         ath_tensor *out)
@@ -91,6 +151,12 @@ ath_status ath_conv_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *s
     cj j;
     ATH_CHECK(check(x, w, state, act, out, &j));
     const double work = (double)ath_tensor_numel(x) * ((double)j.K + (act == ATH_ACT_SILU ? 20.0 : 0.0));
+#ifdef OPS_HAVE_AVX512
+    if (ops_avx512()) {   /* in whole blocks of 16 channels */
+        ops_par_rows(pool, (x->shape[1] + 15) / 16, work, conv_blocks16, &j);
+        return ATH_OK;
+    }
+#endif
     ops_par_rows(pool, x->shape[1], work, conv_cols, &j);
     return ATH_OK;
 }

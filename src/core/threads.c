@@ -24,6 +24,15 @@ struct ath_pool_worker {
     pthread_t thread;
 };
 
+/* The index of the running thread in the pool whose tasks it runs: a
+ * worker's index, 0 on any other thread (the caller of a run). */
+static _Thread_local int32_t self_index;
+
+int32_t ath_pool_self(void)
+{
+    return self_index;
+}
+
 /* Take tasks from the counter until none is left. */
 static void run_tasks(ath_pool *p, ath_pool_fn fn, void *ctx, int32_t n_tasks)
 {
@@ -40,6 +49,7 @@ static void *worker_main(void *arg)
     const ath_pool_worker *w = arg;
     ath_pool *p = w->pool;
     uint64_t seen = 0;
+    self_index = w->index;
     pthread_mutex_lock(&p->mu);
     for (;;) {
         while (p->gen == seen && !p->stop)

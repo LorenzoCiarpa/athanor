@@ -7,6 +7,7 @@
 
 #include "core/arena.h"
 #include "ops/ops.h"
+#include "ops/simd.h"
 
 #include <float.h>
 
@@ -222,6 +223,68 @@ ATH_TEST(matmul_fast_same_bits)
     ath_tensor xv = x;
     xv.tier = ATH_TIER_VRAM;
     ATH_EXPECT_STATUS(ath_matmul_fast(&xv, &w, &out, &pool, &arena), ATH_ERR_UNSUPPORTED);
+}
+
+/* ---- ops_expf (step C2) ---------------------------------------------------------- */
+
+static uint32_t fbits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+static float ffrom(uint32_t u)
+{
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+#ifdef OPS_HAVE_AVX512
+__attribute__((target("avx512f")))
+static uint32_t expf16_bits(float x, int lane)
+{
+    _Alignas(64) float in[16], out[16];
+    for (int l = 0; l < 16; l++)
+        in[l] = l == lane ? x : 0.5f;
+    _mm512_store_ps(out, ops_expf16(_mm512_load_ps(in)));
+    return fbits(out[lane]);
+}
+#endif
+
+/* ops_expf is glibc's expf algorithm (src/ops/simd.h): known values, the
+ * special cases and their boundaries, and on a CPU with AVX-512 the same
+ * bits from ops_expf16 for a sample of every 65537th input of the 2^32. On
+ * the development machine it was checked against libm on all of them. */
+ATH_TEST(expf_same_bits)
+{
+    ATH_EXPECT(ops_expf(0.0f) == 1.0f);
+    ATH_EXPECT(ops_expf(-0.0f) == 1.0f);
+    ATH_EXPECT_EQ_INT(fbits(ops_expf(1.0f)), 0x402df854);          /* e, rounded */
+    ATH_EXPECT(ops_expf(-INFINITY) == 0.0f);
+    ATH_EXPECT(ops_expf(INFINITY) == INFINITY);
+    ATH_EXPECT(isnan(ops_expf(NAN)));
+    ATH_EXPECT(ops_expf(88.8f) == INFINITY);                       /* above log(2^128) */
+    ATH_EXPECT(ops_expf(-104.0f) == 0.0f);                         /* below log(2^-150) */
+    ATH_EXPECT(ops_expf(-103.5f) == 0x1p-149f);                    /* the least subnormal */
+    ATH_EXPECT(ops_expf(-100.0f) > 0.0f && ops_expf(-100.0f) < 0x1p-126f);
+    ATH_EXPECT(ops_expf(88.7f) > 0x1p127f && ops_expf(88.7f) < INFINITY);
+#ifdef OPS_HAVE_AVX512
+    if (ops_avx512()) {
+        static const float edge[] = {0.0f, -0.0f, 1.0f, -1.0f, 88.0f, 88.72f, 88.8f, -88.0f, -103.0f,
+                                     -103.5f, -104.0f, INFINITY, -INFINITY, NAN, 1e-30f, -1e-30f};
+        for (size_t i = 0; i < ATH_ARRAY_LEN(edge); i++)
+            for (int lane = 0; lane < 16; lane += 5)
+                ATH_EXPECT_EQ_INT(expf16_bits(edge[i], lane), fbits(ops_expf(edge[i])));
+        int64_t bad = 0;
+        for (uint64_t u = 0; u < (1ull << 32); u += 65537) {
+            const float x = ffrom((uint32_t)u);
+            bad += expf16_bits(x, (int)(u % 16)) != fbits(ops_expf(x));
+        }
+        ATH_EXPECT_EQ_INT(bad, 0);
+    }
+#endif
 }
 
 /* ---- the row-wise fast ops (step C2) ------------------------------------------ */
@@ -760,6 +823,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(gdn_hand),
     ATH_TEST_ENTRY(gdn_heads_and_streaming),
     ATH_TEST_ENTRY(gdn_fast_same_bits),
+    ATH_TEST_ENTRY(expf_same_bits),
     ATH_TEST_ENTRY(rows_fast_same_bits),
 };
 

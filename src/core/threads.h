@@ -67,4 +67,9 @@ int32_t ath_pool_threads(const ath_pool *p);
  * threads of the pool; returns when all have returned. */
 void ath_pool_run(ath_pool *p, int32_t n_tasks, ath_pool_fn fn, void *ctx);
 
+/* Inside a task: the index of the thread running it, in [0, threads), 0
+ * for the caller of ath_pool_run. A run can give each thread its own
+ * working memory, allocated before the run (step C2). */
+int32_t ath_pool_self(void);
+
 #endif /* ATH_THREADS_H */

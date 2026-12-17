@@ -19,13 +19,14 @@
  */
 #include "ops/check.h"
 #include "ops/ops.h"
+#include "ops/simd.h"
 
 #include <math.h>
 
 /* torch.nn.functional.softplus with beta 1 and threshold 20. */
 static float softplus(float x)
 {
-    return x > 20.0f ? x : log1pf(expf(x));
+    return x > 20.0f ? x : log1pf(ops_expf(x));
 }
 
 ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
@@ -47,8 +48,8 @@ ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath
     for (int64_t t = 0; t < T; t++)
         for (int64_t h = 0; h < nv; h++) {
             int64_t e = t * nv + h;
-            st(g, e, -expf(ld(a_log, h)) * softplus(ld(a, e) + ld(dt_bias, h)));
-            st(beta, e, 1.0f / (1.0f + expf(-ld(b, e))));
+            st(g, e, -ops_expf(ld(a_log, h)) * softplus(ld(a, e) + ld(dt_bias, h)));
+            st(beta, e, 1.0f / (1.0f + ops_expf(-ld(b, e))));
         }
     return ATH_OK;
 }
@@ -100,7 +101,7 @@ static void run_head(const job *j, int64_t h)
     for (int64_t t = 0; t < j->T; t++) {
         const int64_t qk = (t * nk + h / group) * dk;   /* query/key head of value head h */
         const int64_t vb = (t * nv + h) * dv;
-        const float alpha = expf(ld(g, t * nv + h));
+        const float alpha = ops_expf(ld(g, t * nv + h));
         const float b = ld(beta, t * nv + h);
         for (int64_t c = 0; c < dv; c++) {
             float u = 0.0f;
@@ -156,8 +157,6 @@ static void task(void *ctx, int32_t h, int32_t n)
 
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
-#include <stdatomic.h>
-#include <stdlib.h>
 #define HAVE_COLS 1
 
 enum { COLS = 16, COLS_MAX_DK = 512 };
@@ -176,7 +175,7 @@ static void run_cols(const job *j, int64_t h, int64_t c0)
     for (int64_t t = 0; t < j->T; t++) {
         const int64_t qk = (t * nk + h / group) * dk;
         const int64_t vb = (t * nv + h) * dv + c0;
-        const __m512 alpha = _mm512_set1_ps(expf(ld(g, t * nv + h)));
+        const __m512 alpha = _mm512_set1_ps(ops_expf(ld(g, t * nv + h)));
         const __m512 b = _mm512_set1_ps(ld(beta, t * nv + h));
         for (int64_t i = 0; i < dk; i++) {
             kf[i] = ld(k, qk + i);
@@ -212,16 +211,6 @@ static void cols_task(void *ctx, int32_t t, int32_t n)
     run_cols(j, t / blocks, (t % blocks) * COLS);
 }
 
-static bool cols_available(void)
-{
-    static atomic_int avail = -1;   /* computed once: the same answer every time */
-    int a = atomic_load_explicit(&avail, memory_order_relaxed);
-    if (a < 0) {
-        a = __builtin_cpu_supports("avx512f") && !getenv("ATH_NO_AVX512");
-        atomic_store_explicit(&avail, a, memory_order_relaxed);
-    }
-    return a;
-}
 #endif
 
 ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
@@ -234,7 +223,7 @@ ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tens
     if ((double)j.T * (double)j.nv * 4.0 * (double)j.dk * (double)j.dv < MIN_WORK_PER_RUN)
         pool = NULL;
 #ifdef HAVE_COLS
-    if (j.dv % COLS == 0 && j.dk <= COLS_MAX_DK && cols_available()) {
+    if (j.dv % COLS == 0 && j.dk <= COLS_MAX_DK && ops_avx512()) {
         ath_pool_run(pool, (int32_t)(j.nv * (j.dv / COLS)), cols_task, &j);
         return ATH_OK;
     }

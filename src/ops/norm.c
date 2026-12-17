@@ -13,6 +13,7 @@
  */
 #include "ops/check.h"
 #include "ops/ops.h"
+#include "ops/simd.h"
 #include "ops/par.h"
 
 #include <math.h>
@@ -72,7 +73,7 @@ static void rmsnorm_gated_rows(const void *ctx, int64_t r0, int64_t r1)
             int64_t e = r * D + i;
             float v = ath_round_to(n->x->dtype, ld(n->x, e) * inv);
             float g = ld(n->z, e);
-            st(n->out, e, ld(n->w, i) * v * (g / (1.0f + expf(-g))));
+            st(n->out, e, ld(n->w, i) * v * (g / (1.0f + ops_expf(-g))));
         }
     }
 }
@@ -87,6 +88,89 @@ static void l2norm_rows(const void *ctx, int64_t r0, int64_t r1)
             st(n->out, r * D + i, ld(n->x, r * D + i) * inv);
     }
 }
+
+/* The _fast versions run these on AVX-512 (simd.h): the statistic as in
+ * the reference (one chain per row, inv_rms), then 16 elements per register
+ * with the scalar loop's operations in its order; the same bits. */
+#ifdef OPS_HAVE_AVX512
+/* v rounded to bf16 and back, as ath_round_to(ATH_DTYPE_BF16, v). */
+__attribute__((target("avx512f"), always_inline))
+static inline __m512 round_bf16(__m512 v)
+{
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    __m512i r = _mm512_add_epi32(u, _mm512_add_epi32(lsb, _mm512_set1_epi32(0x7fff)));
+    r = _mm512_and_si512(r, _mm512_set1_epi32((int)0xffff0000u));
+    const __mmask16 nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff)),
+                                                  _mm512_set1_epi32(0x7f800000));
+    return _mm512_castsi512_ps(_mm512_mask_mov_epi32(r, nan, _mm512_set1_epi32(0x7fc00000)));
+}
+
+__attribute__((target("avx512f")))
+static void rmsnorm_rows16(const void *ctx, int64_t r0, int64_t r1)
+{
+    const nj *n = ctx;
+    const int64_t D = n->D;
+    if (D % 16) {
+        rmsnorm_rows(ctx, r0, r1);
+        return;
+    }
+    const __m512 off = _mm512_set1_ps(n->w_offset);
+    for (int64_t r = r0; r < r1; r++) {
+        const __m512 inv = _mm512_set1_ps(inv_rms(n->x, r * D, D, (float)D, n->eps));
+        for (int64_t i = 0; i < D; i += 16)
+            ops_store16(n->out, r * D + i,
+                        _mm512_mul_ps(_mm512_mul_ps(ops_load16(n->x, r * D + i), inv),
+                                      _mm512_add_ps(off, ops_load16(n->w, i))));
+    }
+}
+
+__attribute__((target("avx512f")))
+static void rmsnorm_gated_rows16(const void *ctx, int64_t r0, int64_t r1)
+{
+    const nj *n = ctx;
+    const int64_t D = n->D;
+    if (D % 16) {
+        rmsnorm_gated_rows(ctx, r0, r1);
+        return;
+    }
+    const bool bf16 = n->x->dtype == ATH_DTYPE_BF16;
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    for (int64_t r = r0; r < r1; r++) {
+        const __m512 inv = _mm512_set1_ps(inv_rms(n->x, r * D, D, (float)D, n->eps));
+        for (int64_t i = 0; i < D; i += 16) {
+            const int64_t e = r * D + i;
+            __m512 v = _mm512_mul_ps(ops_load16(n->x, e), inv);
+            if (bf16)
+                v = round_bf16(v);
+            const __m512 g = ops_load16(n->z, e);
+            const __m512 ng = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(g), sign));
+            const __m512 silu = _mm512_div_ps(g, _mm512_add_ps(one, ops_expf16(ng)));
+            ops_store16(n->out, e, _mm512_mul_ps(_mm512_mul_ps(ops_load16(n->w, i), v), silu));
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+static void l2norm_rows16(const void *ctx, int64_t r0, int64_t r1)
+{
+    const nj *n = ctx;
+    const int64_t D = n->D;
+    if (D % 16) {
+        l2norm_rows(ctx, r0, r1);
+        return;
+    }
+    for (int64_t r = r0; r < r1; r++) {
+        const __m512 inv = _mm512_set1_ps(inv_rms(n->x, r * D, D, 1.0f, n->eps));
+        for (int64_t i = 0; i < D; i += 16)
+            ops_store16(n->out, r * D + i, _mm512_mul_ps(ops_load16(n->x, r * D + i), inv));
+    }
+}
+#define FAST(f) (ops_avx512() ? f##16 : f)
+#else
+#define FAST(f) (f)
+#endif
 
 static ath_status check_gated(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w,
                               const ath_tensor *out)
@@ -113,7 +197,7 @@ ath_status ath_rmsnorm_fast(const ath_tensor *x, const ath_tensor *w, float w_of
 {
     ATH_CHECK(check_rows("rmsnorm", x, out, true, w));
     const nj n = {.x = x, .w = w, .out = out, .w_offset = w_offset, .eps = eps, .D = ops_last(x)};
-    ops_par_rows(pool, ops_rows(x), 3.0 * (double)ath_tensor_numel(x), rmsnorm_rows, &n);
+    ops_par_rows(pool, ops_rows(x), 3.0 * (double)ath_tensor_numel(x), FAST(rmsnorm_rows), &n);
     return ATH_OK;
 }
 
@@ -131,7 +215,7 @@ ath_status ath_rmsnorm_gated_fast(const ath_tensor *x, const ath_tensor *z, cons
 {
     ATH_CHECK(check_gated(x, z, w, out));
     const nj n = {.x = x, .z = z, .w = w, .out = out, .eps = eps, .D = ops_last(x)};
-    ops_par_rows(pool, ops_rows(x), 24.0 * (double)ath_tensor_numel(x), rmsnorm_gated_rows, &n);
+    ops_par_rows(pool, ops_rows(x), 24.0 * (double)ath_tensor_numel(x), FAST(rmsnorm_gated_rows), &n);
     return ATH_OK;
 }
 
@@ -147,6 +231,6 @@ ath_status ath_l2norm_fast(const ath_tensor *x, float eps, ath_tensor *out, ath_
 {
     ATH_CHECK(check_rows("l2norm", x, out, false, NULL));
     const nj n = {.x = x, .out = out, .eps = eps, .D = ops_last(x)};
-    ops_par_rows(pool, ops_rows(x), 2.0 * (double)ath_tensor_numel(x), l2norm_rows, &n);
+    ops_par_rows(pool, ops_rows(x), 2.0 * (double)ath_tensor_numel(x), FAST(l2norm_rows), &n);
     return ATH_OK;
 }

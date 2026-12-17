@@ -10,9 +10,8 @@
  */
 #include "ops/check.h"
 #include "ops/ops.h"
+#include "ops/simd.h"
 
-#include <stdatomic.h>
-#include <stdlib.h>
 
 static const char op[] = "matmul";
 
@@ -280,20 +279,6 @@ static inline void tile_16x16(const float *xp, const float *wp, int64_t K, __m51
     }
 }
 
-/* 16 fp32 values to bf16 at dst, as ath_f32_to_bf16 rounds them: to
- * nearest, ties to even, every NaN to 0x7fc0. */
-__attribute__((target("avx512f"), always_inline))
-static inline void store_bf16(uint16_t *dst, __m512 v)
-{
-    const __m512i u = _mm512_castps_si512(v);
-    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
-    __m512i r = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(lsb, _mm512_set1_epi32(0x7fff))), 16);
-    const __mmask16 nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff)),
-                                                  _mm512_set1_epi32(0x7f800000));
-    r = _mm512_mask_mov_epi32(r, nan, _mm512_set1_epi32(0x7fc0));
-    _mm256_storeu_si256((__m256i *)dst, _mm512_cvtepi32_epi16(r));
-}
-
 /* Task t of n: a group of tiles of x (they stay in L2) against a range of
  * panels, each panel over every tile of the group. */
 __attribute__((target("avx512f")))
@@ -316,7 +301,7 @@ static void tiles_task(void *ctx, int32_t t, int32_t n)
             if (j->out->dtype == ATH_DTYPE_BF16) {
                 uint16_t *o = (uint16_t *)j->out->data + r0 * M + m0;
                 for (int64_t l = 0; l < rows; l++)
-                    store_bf16(o + l * M, acc[l]);
+                    ops_store_bf16(o + l * M, acc[l]);
             } else {
                 float *o = (float *)j->out->data + r0 * M + m0;
                 for (int64_t l = 0; l < rows; l++)
@@ -326,21 +311,10 @@ static void tiles_task(void *ctx, int32_t t, int32_t n)
     }
 }
 
-static bool tiles_available(void)
-{
-    static atomic_int avail = -1;   /* computed once: the same answer every time */
-    int a = atomic_load_explicit(&avail, memory_order_relaxed);
-    if (a < 0) {
-        a = __builtin_cpu_supports("avx512f") && !getenv("ATH_NO_AVX512");
-        atomic_store_explicit(&avail, a, memory_order_relaxed);
-    }
-    return a;
-}
-
 /* The tiles path, if it applies: true when it ran. */
 static bool run_tiles(job *j, ath_pool *pool, ath_arena *scratch)
 {
-    if (!scratch || j->N < TILE_MIN_ROWS || j->M < PANEL || !tiles_available())
+    if (!scratch || j->N < TILE_MIN_ROWS || j->M < PANEL || !ops_avx512())
         return false;
     j->tiles = (j->N + TILE - 1) / TILE;
     j->panels = j->M / PANEL;
