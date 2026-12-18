@@ -1225,6 +1225,21 @@ What was measured:
 - The rest at 512 rows was the pool's wake-up: spinning workers brought the six shapes to 3.62 ms. Spinning in decode costs 12 % (as step C3 found), so only long prompts spin. A first version took the mutex after spinning; 7 workers then queued on it, and a 128-token prompt's norms took 25 ms instead of 2.4. Without the mutex the spin is cheap, but at 128 tokens a busy core lost to another process stalled the run (runs from 1190 to 2260 tokens/s), hence the threshold of 256 tokens.
 - At 128 rows the blocks read every weight from memory once per call and ran 5 % slower than the tiles of 16 × 16, also with a prefetch of the next block; prompts under 256 rows keep the tiles.
 
+#### C4.11 Attention in the order of the bf16 dot product
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/attn.c` | Changed | `score` and `attend`: the pairs order when q, k (scores) and v (values) are bf16; `job.pairs`; the prompt path `pack_kv_pairs_task`, `score_tile_pairs`, `pv_pairs` / `pv_pairs_any`, `attend_tiles_pairs`; the decode path `keys_scores_pairs_task`, `keys_pairs_task`, `keys_values_pairs_task` |
+| `src/ops/simd.{h,c}`, `src/ops/matmul.c` | Changed | `ops_dp_step`, `ops_dp_pair`, `ops_dot_pairs`, moved from `matmul.c`; `ops_round_bf16`, moved from `norm.c` |
+| `tests/test_ops.c` | Changed | `attn_fast_same_bits`: d odd in a prompt, an odd number of keys in decode, a 301-key decode with 3 queries |
+
+What was implemented:
+
+- Scores: lanes are 16 queries, registers 16 keys, one VDPBF16PS per key and pair of dimensions; the keys packed as pairs `[kv head][key tile][pairs][16]` per call.
+- Weighted values: e is computed in fp32 as before; lanes that do not see a key get 0, not exp(0). Per chunk of 256 keys the pairs of e are rounded to bf16 (`ops_round_bf16`) and packed; the values are packed per call in pairs of keys `[kv head][S / 2][dv]`. A group of 4 queries runs over the pairs its last query sees: for the others the extra products are zero, and adding a zero product leaves a sum unchanged (it is never −0, and VDPBF16PS flushes below 2^-126, so it is never subnormal), so no diagonal is needed.
+- Decode: the existing three runs plus one that zeroes e past each query's last key, up to the end of its last pair, and packs the pairs of e in place.
+- A query's keys pair up by position (2m, 2m + 1) from key 0, the same whether it is computed in a prompt or in decode.
+
 #### C4.9 Report and documentation (interim)
 
 | File | Kind | What it is for |

@@ -58,98 +58,10 @@ static inline bool pairs_order(const ath_tensor *x, const ath_tensor *w)
     return x->dtype == ATH_DTYPE_BF16 && w->dtype == ATH_DTYPE_BF16;
 }
 
-/* v, or a zero of its sign below 2^-126. */
-static inline float flush(float v)
-{
-    uint32_t u;
-    memcpy(&u, &v, sizeof u);
-    if (u & 0x7f800000u)
-        return v;
-    u &= 0x80000000u;
-    memcpy(&v, &u, sizeof v);
-    return v;
-}
-
-/* One step of VDPBF16PS on one lane: acc + a·b with the product exact,
- * rounded once to 24 bits as if the exponent had no lower limit, then
- * flushed below 2^-126; inputs below 2^-126 count as zero. fma() rounds with
- * gradual underflow instead, which differs only when the result is at most
- * 2^-126: there the sum is recomputed in double, exact for such results
- * (both terms are small, or they cancel and their exponents are close), and
- * compared with the point where 24-bit rounding reaches 2^-126. */
-#define DP_STEP(FMA)                                                                         \
-    a = flush(a), b = flush(b), acc = flush(acc);                                            \
-    const float r = FMA(a, b, acc);                                                          \
-    if (!(fabsf(r) <= 0x1p-126f))                                                            \
-        return r;                                                                            \
-    const double e = (double)a * (double)b + (double)acc;                                    \
-    if (fabs(e) >= 0x1p-126 - 0x1p-151)                                                      \
-        return copysignf(0x1p-126f, (float)e);                                               \
-    return e == 0.0 ? r : copysignf(0.0f, (float)e);
-
-#if defined(__x86_64__) && defined(__GNUC__)
-__attribute__((target("fma"), always_inline))
-static inline float dp_step_fma(float acc, float a, float b)
-{
-    DP_STEP(__builtin_fmaf)
-}
-#endif
-
-static inline float dp_step_soft(float acc, float a, float b)
-{
-    DP_STEP(fmaf)
-}
-
-/* One step on bf16 inputs. The sum is never below 2^-126 (it is flushed),
- * so with both inputs normal (exponent field not zero) the step is a plain
- * fused multiply-add unless its result is at most 2^-126; the full step
- * handles zeros, subnormals and that range. */
-#define PAIR_STEP(STEP, FMA, acc, xa, wb)                                                    \
-    do {                                                                                     \
-        const float a_ = ath_bf16_to_f32(xa), b_ = ath_bf16_to_f32(wb);                      \
-        float r_;                                                                            \
-        if (((xa) & 0x7f80u) && ((wb) & 0x7f80u) &&                                          \
-            !((r_ = FMA(a_, b_, acc)) != 0.0f && fabsf(r_) <= 0x1p-126f))                    \
-            acc = r_;                                                                        \
-        else                                                                                 \
-            acc = STEP(acc, a_, b_);                                                         \
-    } while (0)
-
-/* Σ x[k] w[k] over k < K in the bf16 × bf16 order. */
-#define DOT_PAIRS(STEP, FMA)                                                                 \
-    float acc = 0.0f;                                                                        \
-    int64_t k = 0;                                                                           \
-    for (; k + 1 < K; k += 2) {                                                              \
-        PAIR_STEP(STEP, FMA, acc, x[k + 1], w[k + 1]);                                       \
-        PAIR_STEP(STEP, FMA, acc, x[k], w[k]);                                               \
-    }                                                                                        \
-    if (k < K) {                                                                             \
-        acc = STEP(acc, 0.0f, 0.0f);                                                         \
-        PAIR_STEP(STEP, FMA, acc, x[k], w[k]);                                               \
-    }                                                                                        \
-    return acc;
-
-#if defined(__x86_64__) && defined(__GNUC__)
-__attribute__((target("fma")))
-static float dot_pairs_fma(const uint16_t *x, const uint16_t *w, int64_t K)
-{
-    DOT_PAIRS(dp_step_fma, __builtin_fmaf)
-}
-#endif
-
-static float dot_pairs_soft(const uint16_t *x, const uint16_t *w, int64_t K)
-{
-    DOT_PAIRS(dp_step_soft, fmaf)
-}
-
-/* The bf16 × bf16 dot product of rows x and w (K bf16 values each). */
+/* The bf16 × bf16 order: ops_dot_pairs and ops_dp_step (simd.h). */
 static float dot_pairs(const uint16_t *x, const uint16_t *w, int64_t K)
 {
-#if defined(__x86_64__) && defined(__GNUC__)
-    if (ops_fma())
-        return dot_pairs_fma(x, w, K);
-#endif
-    return dot_pairs_soft(x, w, K);
+    return ops_dot_pairs(x, w, K);
 }
 
 ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *out)
@@ -625,7 +537,7 @@ static void blocks_task(void *ctx, int32_t t, int32_t n)
  * the checkpoint layout: per 16 pairs, the 16 rows' pairs transposed so that
  * register q holds pair q of the 16 outputs, then one VDPBF16PS per row of x
  * and pair. The pairs past the last 16 continue in dp_step, lane by lane. */
-__attribute__((target("avx512f,avx512bf16,fma")))
+__attribute__((target("avx512f,avx512bf16")))
 static void pairs_rows(const job *j, int64_t b0, int64_t b1)
 {
     const int64_t K = j->K, M = j->M, N = j->N;
@@ -666,8 +578,8 @@ static void pairs_rows(const job *j, int64_t b0, int64_t b1)
                     for (int64_t k = 2 * p0; k < K; k += 2) {
                         const float x1 = k + 1 < K ? ath_bf16_to_f32(xr[k + 1]) : 0.0f;
                         const float w1 = k + 1 < K ? ath_bf16_to_f32(wr[k + 1]) : 0.0f;
-                        a[i] = dp_step_fma(a[i], x1, w1);
-                        a[i] = dp_step_fma(a[i], ath_bf16_to_f32(xr[k]), ath_bf16_to_f32(wr[k]));
+                        a[i] = ops_dp_step(a[i], x1, w1);
+                        a[i] = ops_dp_step(a[i], ath_bf16_to_f32(xr[k]), ath_bf16_to_f32(wr[k]));
                     }
                 }
                 acc[r] = _mm512_load_ps(a);

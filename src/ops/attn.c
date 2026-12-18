@@ -8,6 +8,17 @@
  * probabilities to bf16; this function keeps both in fp32 (docs/MODELS.md:
  * softmax is an fp32 island).
  *
+ * With bf16 inputs (the bf16 forward pass) two sums take the order of the
+ * CPU's bf16 dot product, VDPBF16PS (step C4, invariant 6; the matmul has
+ * it since step C2): a score q·k when q and k are bf16 runs over pairs of
+ * dimensions (ops_dot_pairs), and the weighted values when v is bf16 run
+ * over pairs of keys (2m, 2m + 1), counted from key 0, with each e rounded
+ * to bf16 (the reference rounds its probabilities to bf16 too): per value
+ * dimension, ops_dp_pair(acc, e(2m+1), v(2m+1), e(2m), v(2m)), e(2m+1) = 0
+ * past the last key the query sees. The maximum, exp and the sum of e stay
+ * fp32 and in order of keys. The pairs are fixed by the keys' positions, so
+ * a query gives the same bits in a prompt and in decode.
+ *
  * Every (query, head) pair reads only its query and the keys and values of
  * its group, and writes only its own output row, so the pairs are
  * independent. ath_attn_fast hands them to the threads of a pool; both
@@ -34,6 +45,11 @@ typedef struct {
     int64_t           sb_n;     /* floats per thread (tiles) or per pair (keys) in sb      */
     float            *sums;     /* keys path: per pair, the sum of e                       */
     float            *qf;       /* keys path: the queries in fp32                          */
+    /* the pairs order (step C4): q, k and v bf16 */
+    bool              pairs;
+    int64_t           dp, S2;   /* pairs of dimensions ceil(d / 2), of keys ceil(S / 2)    */
+    uint32_t         *kp;       /* tiles path: keys, [nkv][ceil(S / 16)][dp][16] pairs     */
+    uint32_t         *vp;       /* tiles path: values, [nkv][S2][dv] pairs of keys         */
 } job;
 
 static ath_status check(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, float scale,
@@ -56,14 +72,28 @@ static ath_status check(const ath_tensor *q, const ath_tensor *k, const ath_tens
         return ops_fail(ATH_ERR_UNSUPPORTED, op, "value head dim %lld > %d", (long long)dv,
                         ATH_ATTN_MAX_DV);
     *j = (job){.q = q, .k = k, .v = v, .out = out, .scale = scale,
-               .T = T, .S = S, .nh = nh, .nkv = nkv, .d = d, .dv = dv};
+               .T = T, .S = S, .nh = nh, .nkv = nkv, .d = d, .dv = dv,
+               .pairs = q->dtype == ATH_DTYPE_BF16 && k->dtype == ATH_DTYPE_BF16 && v->dtype == ATH_DTYPE_BF16,
+               .dp = (d + 1) / 2, .S2 = (S + 1) / 2};
     return ATH_OK;
+}
+
+/* The score of query row qb and key row kb, before the scale: in pairs
+ * of dimensions when q and k are bf16, else in order of dimensions. */
+static float score(const job *j, int64_t qb, int64_t kb)
+{
+    if (j->q->dtype == ATH_DTYPE_BF16 && j->k->dtype == ATH_DTYPE_BF16)
+        return ops_dot_pairs((const uint16_t *)j->q->data + qb, (const uint16_t *)j->k->data + kb, j->d);
+    float s = 0.0f;
+    for (int64_t i = 0; i < j->d; i++)
+        s += ld(j->q, qb + i) * ld(j->k, kb + i);
+    return s;
 }
 
 /* Query t, head h: out[t, h, :]. */
 static void attend(const job *j, int64_t t, int64_t h)
 {
-    const ath_tensor *q = j->q, *k = j->k, *v = j->v, *out = j->out;
+    const ath_tensor *v = j->v, *out = j->out;
     const int64_t nh = j->nh, nkv = j->nkv, d = j->d, dv = j->dv;
     const int64_t last = j->S - j->T + t;               /* last key this query sees */
     const int64_t kh = h / (nh / nkv);
@@ -71,9 +101,7 @@ static void attend(const job *j, int64_t t, int64_t h)
     float acc[ATH_ATTN_MAX_DV];
     float max = -INFINITY;
     for (int64_t key = 0; key <= last; key++) {
-        float s = 0.0f;
-        for (int64_t i = 0; i < d; i++)
-            s += ld(q, qb + i) * ld(k, (key * nkv + kh) * d + i);
+        float s = score(j, qb, (key * nkv + kh) * d);
         s *= j->scale;
         if (s > max)
             max = s;
@@ -81,14 +109,29 @@ static void attend(const job *j, int64_t t, int64_t h)
     float sum = 0.0f;
     for (int64_t i = 0; i < dv; i++)
         acc[i] = 0.0f;
-    for (int64_t key = 0; key <= last; key++) {
-        float s = 0.0f;
-        for (int64_t i = 0; i < d; i++)
-            s += ld(q, qb + i) * ld(k, (key * nkv + kh) * d + i);
-        float e = ops_expf(s * j->scale - max);
-        sum += e;
-        for (int64_t i = 0; i < dv; i++)
-            acc[i] += e * ld(v, (key * nkv + kh) * dv + i);
+    if (v->dtype != ATH_DTYPE_BF16) {
+        for (int64_t key = 0; key <= last; key++) {
+            float s = score(j, qb, (key * nkv + kh) * d);
+            float e = ops_expf(s * j->scale - max);
+            sum += e;
+            for (int64_t i = 0; i < dv; i++)
+                acc[i] += e * ld(v, (key * nkv + kh) * dv + i);
+        }
+    } else {   /* pairs of keys, e in bf16 */
+        const uint16_t *vb = v->data;
+        for (int64_t k0 = 0; k0 <= last; k0 += 2) {
+            const bool two = k0 + 1 <= last;
+            const float e0 = ops_expf(score(j, qb, (k0 * nkv + kh) * d) * j->scale - max);
+            const float e1 = two ? ops_expf(score(j, qb, ((k0 + 1) * nkv + kh) * d) * j->scale - max) : 0.0f;
+            sum += e0;
+            if (two)
+                sum += e1;
+            const uint16_t b0 = ath_f32_to_bf16(e0), b1 = two ? ath_f32_to_bf16(e1) : 0;
+            for (int64_t i = 0; i < dv; i++) {
+                const uint16_t v0 = vb[(k0 * nkv + kh) * dv + i], v1 = two ? vb[((k0 + 1) * nkv + kh) * dv + i] : 0;
+                acc[i] = ops_dp_pair(acc[i], b1, v1, b0, v0);
+            }
+        }
     }
     for (int64_t i = 0; i < dv; i++)
         st(out, (t * nh + h) * dv + i, acc[i] / sum);
@@ -360,6 +403,193 @@ static void tiles_task(void *ctx, int32_t i, int32_t n)
     attend_tiles(j, j->blocks - 1 - i / j->nh, i % j->nh);
 }
 
+/* -- the tiles path in the pairs order (step C4) --
+ *
+ * The same tasks and passes as attend_tiles, with VDPBF16PS for both sums:
+ * a score tile holds 16 queries (lanes) × 16 keys (registers), one
+ * instruction per key and pair of dimensions, the queries' pairs the vector
+ * and the key's pair a broadcast; the weighted values hold 4 queries × up
+ * to 64 dimensions, one instruction per pair of keys, the values' pairs of
+ * keys the vector and the query's pair of e (bf16) a broadcast. A lane that
+ * does not see a key gets e = 0, and a zero product leaves a sum unchanged
+ * (it is never −0 and never below 2^-126), so a group of queries runs over
+ * the pairs of keys its last query sees. */
+
+/* The pair (a[i], a[i + 1]) of a bf16 row of n values as 32 bits, zero past n. */
+static inline uint32_t bf16_pair(const uint16_t *a, int64_t i, int64_t n)
+{
+    return (uint32_t)a[i] | (i + 1 < n ? (uint32_t)a[i + 1] << 16 : 0u);
+}
+
+static void pack_kv_pairs_task(void *ctx, int32_t t, int32_t n)
+{
+    const job *j = ctx;
+    const int64_t d = j->d, dv = j->dv, nkv = j->nkv, S = j->S, dp = j->dp;
+    const int64_t ktiles = (S + KTILE - 1) / KTILE, units = nkv * ktiles;
+    const uint16_t *k = j->k->data, *v = j->v->data;
+    for (int64_t u = units * t / n; u < units * (t + 1) / n; u++) {
+        const int64_t kh = u / ktiles, k0 = (u % ktiles) * KTILE;
+        uint32_t *dst = j->kp + (size_t)(u * dp * KTILE);
+        for (int64_t jj = 0; jj < KTILE; jj++) {
+            const int64_t key = k0 + jj;
+            for (int64_t p = 0; p < dp; p++)
+                dst[p * KTILE + jj] = key < S ? bf16_pair(k + (key * nkv + kh) * d, 2 * p, d) : 0u;
+        }
+        /* the values' pairs of keys (2m, 2m + 1) for the keys of this tile */
+        for (int64_t key = k0; key < k0 + KTILE && key < S; key += 2)
+            for (int64_t i = 0; i < dv; i++) {
+                const uint32_t lo = v[(key * nkv + kh) * dv + i];
+                const uint32_t hi = key + 1 < S ? v[((key + 1) * nkv + kh) * dv + i] : 0u;
+                j->vp[(size_t)((kh * j->S2 + key / 2) * dv + i)] = lo | hi << 16;
+            }
+    }
+}
+
+/* acc[jj], lane l: the score of query l and key jj, in pairs of dimensions. */
+__attribute__((target("avx512f,avx512bf16"), always_inline))
+static inline void score_tile_pairs(const uint32_t *qp, const uint32_t *kt, int64_t dp, __m512 *acc)
+{
+#pragma GCC unroll 16
+    for (int jj = 0; jj < KTILE; jj++)
+        acc[jj] = _mm512_setzero_ps();
+    for (int64_t p = 0; p < dp; p++) {
+        const __m512bh qv = (__m512bh)_mm512_load_si512(qp + p * QBLOCK);
+        const uint32_t *kk = kt + p * KTILE;
+#pragma GCC unroll 16
+        for (int jj = 0; jj < KTILE; jj++)
+            acc[jj] = _mm512_dpbf16_ps(acc[jj], qv, (__m512bh)_mm512_set1_epi32((int)kk[jj]));
+    }
+}
+
+/* The weighted values of R queries (l0 …) for dimensions vi … vi + 16 V − 1
+ * over pairs of keys m0 … m1 (inclusive): ep [pair][16] the queries' pairs
+ * of e, vp the head's values in pairs of keys. */
+__attribute__((target("avx512f,avx512bf16"), always_inline))
+static inline void pv_pairs(float *acc, int64_t dv, const uint32_t *ep, int64_t l0, const uint32_t *vp, int64_t m0,
+                            int64_t m1, int64_t mbase, int64_t vi, const int R, const int V)
+{
+    __m512 a[4][4];
+    _Pragma("GCC unroll 4") for (int qq = 0; qq < R; qq++)
+        _Pragma("GCC unroll 4") for (int c = 0; c < V; c++)
+            a[qq][c] = _mm512_load_ps(acc + qq * dv + vi + 16 * c);
+    for (int64_t m = m0; m <= m1; m++) {
+        const uint32_t *er = ep + (m - mbase) * QBLOCK + l0;
+        __m512bh vv[4];
+        _Pragma("GCC unroll 4") for (int c = 0; c < V; c++)
+            vv[c] = (__m512bh)_mm512_loadu_si512(vp + m * dv + vi + 16 * c);
+        _Pragma("GCC unroll 4") for (int qq = 0; qq < R; qq++) {
+            const __m512bh ev = (__m512bh)_mm512_set1_epi32((int)er[qq]);
+            _Pragma("GCC unroll 4") for (int c = 0; c < V; c++)
+                a[qq][c] = _mm512_dpbf16_ps(a[qq][c], vv[c], ev);
+        }
+    }
+    _Pragma("GCC unroll 4") for (int qq = 0; qq < R; qq++)
+        _Pragma("GCC unroll 4") for (int c = 0; c < V; c++)
+            _mm512_store_ps(acc + qq * dv + vi + 16 * c, a[qq][c]);
+}
+
+/* pv_pairs with R (1 to 4) and V (1 to 4) constants. */
+__attribute__((target("avx512f,avx512bf16")))
+static void pv_pairs_any(float *acc, int64_t dv, const uint32_t *ep, int64_t l0, const uint32_t *vp, int64_t m0,
+                         int64_t m1, int64_t mbase, int64_t vi, int R, int V)
+{
+#define PV_CASE(r, v) \
+    case (r) * 8 + (v): \
+        pv_pairs(acc, dv, ep, l0, vp, m0, m1, mbase, vi, r, v); \
+        break;
+#define PV_ROW(r) PV_CASE(r, 1) PV_CASE(r, 2) PV_CASE(r, 3) PV_CASE(r, 4)
+    switch (R * 8 + V) {
+        PV_ROW(1) PV_ROW(2) PV_ROW(3) PV_ROW(4)
+    default:
+        break;
+    }
+#undef PV_ROW
+#undef PV_CASE
+}
+
+__attribute__((target("avx512f,avx512bf16")))
+static void attend_tiles_pairs(const job *j, int64_t b, int64_t h)
+{
+    const int64_t dp = j->dp, dv = j->dv, nh = j->nh, kh = h / (nh / j->nkv), d = j->d;
+    const int64_t t0 = b * QBLOCK, nq = j->T - t0 < QBLOCK ? j->T - t0 : QBLOCK;
+    const int64_t first = j->S - j->T + t0, last_max = first + nq - 1;
+    const uint32_t nqmask = (1u << nq) - 1u;
+    const uint32_t *kt = j->kp + (size_t)(kh * ((j->S + KTILE - 1) / KTILE) * dp * KTILE);
+    const uint32_t *vp = j->vp + (size_t)(kh * j->S2 * dv);
+    float *sb = j->sb + (size_t)ath_pool_self() * (size_t)j->sb_n;   /* [key][16] */
+    _Alignas(64) uint32_t qp[TILES_MAX_D / 2 * QBLOCK];
+    _Alignas(64) uint32_t ep[KCHUNK / 2 * QBLOCK];
+    _Alignas(64) float acc[QBLOCK * TILES_MAX_DV];
+    _Alignas(64) float x[QBLOCK], sum[QBLOCK];
+    const uint16_t *q = j->q->data;
+    for (int64_t p = 0; p < dp; p++)
+        for (int64_t l = 0; l < QBLOCK; l++)
+            qp[p * QBLOCK + l] = l < nq ? bf16_pair(q + ((t0 + l) * nh + h) * d, 2 * p, d) : 0u;
+    const __m512 scale = _mm512_set1_ps(j->scale);
+
+    /* the scores times the scale, kept, and the largest of each query */
+    __m512 maxv = _mm512_set1_ps(-INFINITY);
+    for (int64_t k0 = 0; k0 <= last_max; k0 += KTILE) {
+        __m512 s[KTILE];
+        score_tile_pairs(qp, kt + k0 * dp, dp, s);
+#pragma GCC unroll 16
+        for (int jj = 0; jj < KTILE; jj++) {
+            const __m512 sv = _mm512_mul_ps(s[jj], scale);
+            _mm512_store_ps(sb + (k0 + jj) * QBLOCK, sv);
+            const __mmask16 gt = _mm512_mask_cmp_ps_mask(sees(k0 + jj, first, nqmask), sv, maxv, _CMP_GT_OQ);
+            maxv = _mm512_mask_mov_ps(maxv, gt, sv);
+        }
+    }
+
+    /* per chunk of keys (an even number, so pairs never straddle two):
+     * e = exp(s · scale − max) where a lane sees the key, 0 elsewhere; the
+     * sums in order of keys; then the pairs of e in bf16 and the values */
+    __m512 sumv = _mm512_setzero_ps();
+    for (int64_t i = 0; i < nq * dv; i++)
+        acc[i] = 0.0f;
+    for (int64_t key0 = 0; key0 <= last_max; key0 += KCHUNK) {
+        const int64_t kend = key0 + KCHUNK - 1 < last_max ? key0 + KCHUNK - 1 : last_max;
+        for (int64_t key = key0; key <= kend; key++) {
+            const __mmask16 m = sees(key, first, nqmask);
+            const __m512 ev = _mm512_maskz_mov_ps(m, ops_expf16(_mm512_maskz_sub_ps(m, _mm512_load_ps(sb + key * QBLOCK), maxv)));
+            sumv = _mm512_mask_add_ps(sumv, m, sumv, ev);
+            _mm512_store_ps(sb + key * QBLOCK, ev);
+        }
+        const int64_t m0 = key0 / 2, m1 = kend / 2;
+        for (int64_t m = m0; m <= m1; m++) {
+            const __m512i lo = _mm512_srli_epi32(_mm512_castps_si512(ops_round_bf16(_mm512_load_ps(sb + 2 * m * QBLOCK))), 16);
+            const __m512i hi = 2 * m + 1 <= kend
+                                   ? _mm512_castps_si512(ops_round_bf16(_mm512_load_ps(sb + (2 * m + 1) * QBLOCK)))
+                                   : _mm512_setzero_si512();
+            _mm512_store_si512(ep + (m - m0) * QBLOCK, _mm512_or_si512(lo, hi));
+        }
+        for (int64_t l = 0; l < nq; l += 4) {
+            const int R = nq - l < 4 ? (int)(nq - l) : 4;
+            const int64_t kq = first + l + R - 1 < kend ? first + l + R - 1 : kend;   /* the group's last key */
+            if (kq < key0)
+                continue;
+            for (int64_t vi = 0; vi < dv; vi += 64) {
+                const int V = dv - vi < 64 ? (int)((dv - vi) / 16) : 4;
+                pv_pairs_any(acc + l * dv, dv, ep, l, vp, m0, kq / 2, m0, vi, R, V);
+            }
+        }
+    }
+    _mm512_store_ps(sum, sumv);
+    for (int64_t l = 0; l < nq; l++)
+        for (int64_t vi = 0; vi < dv; vi += 16) {
+            _mm512_store_ps(x, _mm512_div_ps(_mm512_load_ps(acc + l * dv + vi), _mm512_set1_ps(sum[l])));
+            for (int ii = 0; ii < 16; ii++)
+                st(j->out, ((t0 + l) * nh + h) * dv + vi + ii, x[ii]);
+        }
+}
+
+static void tiles_pairs_task(void *ctx, int32_t i, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    attend_tiles_pairs(j, j->blocks - 1 - i / j->nh, i % j->nh);
+}
+
 /* ---- the keys path (AVX-512, step C2): decode and short pieces ----------
  *
  * A call with fewer than 16 queries (a decode step) computes each (query,
@@ -474,8 +704,107 @@ static void keys_values_task(void *ctx, int32_t task, int32_t n)
 }
 
 /* The keys path, if it applies: true when it ran. */
+/* -- the keys path in the pairs order (step C4) --
+ *
+ * The same three runs. Scores: 16 keys in the lanes, from 16 key rows ×
+ * 16 pairs of dimensions transposed in registers, one VDPBF16PS per pair
+ * with the query's pair broadcast. Softmax: as above, then e = 0 past the
+ * query's last key and up to the end of the last pair, and each pair of e
+ * rounded to bf16 and packed into 32 bits, in place. Values: per KV head and
+ * 16 dimensions, one VDPBF16PS per pair of keys, the two keys' values
+ * interleaved into pairs. */
+__attribute__((target("avx512f,avx512bf16")))
+static void keys_scores_pairs_task(void *ctx, int32_t task, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    const int64_t nh = j->nh, nkv = j->nkv, d = j->d, T = j->T, G = nh / nkv;
+    const int64_t chunks = (j->S + KEYS_CHUNK - 1) / KEYS_CHUNK;
+    const int64_t kh = task / chunks, c0 = (task % chunks) * KEYS_CHUNK;
+    const int64_t last_max = j->S - 1;
+    const int64_t c1 = c0 + KEYS_CHUNK - 1 < last_max ? c0 + KEYS_CHUNK - 1 : last_max;
+    const uint16_t *kb = j->k->data, *qb = j->q->data;
+    const __m512 scale = _mm512_set1_ps(j->scale);
+    for (int64_t key0 = c0; key0 <= c1; key0 += KTILE) {
+        __m512 acc[KEYS_MAX_PAIRS];
+        for (int64_t p = 0; p < T * G; p++)
+            acc[p] = _mm512_setzero_ps();
+        for (int64_t i0 = 0; i0 < d; i0 += 32) {   /* 16 pairs of dimensions */
+            __m512 r[16];
+            for (int jj = 0; jj < 16; jj++)
+                r[jj] = key0 + jj <= last_max ? _mm512_loadu_ps((const float *)(kb + ((key0 + jj) * nkv + kh) * d + i0))
+                                              : _mm512_setzero_ps();
+            ops_transpose16(r);   /* r[pp]: pair pp of the 16 keys */
+            for (int64_t t = 0; t < T; t++)
+                for (int64_t g = 0; g < G; g++) {
+                    const uint16_t *q = qb + (t * nh + kh * G + g) * d + i0;
+                    __m512 s = acc[t * G + g];
+#pragma GCC unroll 16
+                    for (int pp = 0; pp < 16; pp++) {
+                        uint32_t qq;
+                        memcpy(&qq, q + 2 * pp, sizeof qq);
+                        s = _mm512_dpbf16_ps(s, (__m512bh)r[pp], (__m512bh)_mm512_set1_epi32((int)qq));
+                    }
+                    acc[t * G + g] = s;
+                }
+        }
+        for (int64_t t = 0; t < T; t++)
+            for (int64_t g = 0; g < G; g++)
+                _mm512_store_ps(j->sb + (t * nh + kh * G + g) * j->sb_n + key0, _mm512_mul_ps(acc[t * G + g], scale));
+    }
+}
+
+/* After keys_softmax_task: e = 0 past the last key, then the pairs of e. */
+static void keys_pairs_task(void *ctx, int32_t pair, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    const int64_t t = pair / j->nh, last = j->S - j->T + t;
+    float *sc = j->sb + pair * j->sb_n;
+    for (int64_t key = last + 1; key < 2 * j->S2; key++)
+        sc[key] = 0.0f;
+    for (int64_t m = 0; m < j->S2; m++) {
+        const uint32_t w = (uint32_t)ath_f32_to_bf16(sc[2 * m]) | (uint32_t)ath_f32_to_bf16(sc[2 * m + 1]) << 16;
+        memcpy(sc + m, &w, sizeof w);   /* m <= 2m: read before written */
+    }
+}
+
+__attribute__((target("avx512f,avx512bf16")))
+static void keys_values_pairs_task(void *ctx, int32_t task, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    const int64_t nh = j->nh, nkv = j->nkv, dv = j->dv, T = j->T, G = nh / nkv, S = j->S;
+    const int64_t blocks = dv / 16, kh = task / blocks, i0 = (task % blocks) * 16;
+    const uint16_t *vb = j->v->data;
+    __m512 acc[KEYS_MAX_PAIRS];
+    for (int64_t p = 0; p < T * G; p++)
+        acc[p] = _mm512_setzero_ps();
+    for (int64_t m = 0; m < j->S2; m++) {
+        const __m512i lo = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(vb + (2 * m * nkv + kh) * dv + i0)));
+        const __m512i hi = 2 * m + 1 < S ? _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                               (const __m256i *)(vb + ((2 * m + 1) * nkv + kh) * dv + i0))), 16)
+                                         : _mm512_setzero_si512();
+        const __m512bh vv = (__m512bh)_mm512_or_si512(lo, hi);
+        for (int64_t t = 0; t < T; t++)
+            for (int64_t g = 0; g < G; g++) {
+                const int64_t pair = t * nh + kh * G + g;
+                uint32_t e2;
+                memcpy(&e2, j->sb + pair * j->sb_n + m, sizeof e2);
+                acc[t * G + g] = _mm512_dpbf16_ps(acc[t * G + g], vv, (__m512bh)_mm512_set1_epi32((int)e2));
+            }
+    }
+    for (int64_t t = 0; t < T; t++)
+        for (int64_t g = 0; g < G; g++) {
+            const int64_t pair = t * nh + kh * G + g;
+            ops_store16(j->out, pair * dv + i0, _mm512_div_ps(acc[t * G + g], _mm512_set1_ps(j->sums[pair])));
+        }
+}
+
 static bool run_keys(job *j, ath_pool *pool, ath_arena *scratch)
 {
+    if (j->pairs && (j->d % 32 || !ops_avx512_bf16()))
+        return false;
     if (!scratch || j->T >= QBLOCK || j->T * (j->nh / j->nkv) > KEYS_MAX_PAIRS || j->d % 16 || j->dv % 16 ||
         !ops_avx512())
         return false;
@@ -483,12 +812,21 @@ static bool run_keys(job *j, ath_pool *pool, ath_arena *scratch)
     j->sb_n = (j->S + KTILE - 1) / KTILE * KTILE;
     j->sb = ath_arena_alloc(scratch, (size_t)(pairs * j->sb_n) * sizeof(float), 64);
     j->sums = ath_arena_alloc(scratch, (size_t)pairs * sizeof(float), 64);
+    if (!j->sb || !j->sums)
+        return false;
+    const int64_t chunks = (j->S + KEYS_CHUNK - 1) / KEYS_CHUNK;
+    if (j->pairs) {   /* step C4 */
+        ath_pool_run(pool, (int32_t)(j->nkv * chunks), keys_scores_pairs_task, j);
+        ath_pool_run(pool, (int32_t)pairs, keys_softmax_task, j);
+        ath_pool_run(pool, (int32_t)pairs, keys_pairs_task, j);
+        ath_pool_run(pool, (int32_t)(j->nkv * (j->dv / 16)), keys_values_pairs_task, j);
+        return true;
+    }
     j->qf = ath_arena_alloc(scratch, (size_t)(pairs * j->d) * sizeof(float), 64);
-    if (!j->sb || !j->sums || !j->qf)
+    if (!j->qf)
         return false;
     for (int64_t i = 0; i < pairs * j->d; i++)
         j->qf[i] = ld(j->q, i);
-    const int64_t chunks = (j->S + KEYS_CHUNK - 1) / KEYS_CHUNK;
     ath_pool_run(pool, (int32_t)(j->nkv * chunks), keys_scores_task, j);
     ath_pool_run(pool, (int32_t)pairs, keys_softmax_task, j);
     ath_pool_run(pool, (int32_t)(j->nkv * (j->dv / 16)), keys_values_task, j);
@@ -502,6 +840,20 @@ static bool run_tiles(job *j, ath_pool *pool, ath_arena *scratch)
         !ops_avx512())
         return false;
     const int64_t ktiles = (j->S + KTILE - 1) / KTILE;
+    if (j->pairs) {   /* step C4 */
+        if (!ops_avx512_bf16())
+            return false;
+        const int64_t units = j->nkv * ktiles, threads = ath_pool_threads(pool);
+        j->kp = ath_arena_alloc(scratch, (size_t)(j->nkv * ktiles * j->dp * KTILE) * 4, 64);
+        j->vp = ath_arena_alloc(scratch, (size_t)(j->nkv * j->S2 * j->dv) * 4, 64);
+        j->sb_n = ktiles * KTILE * QBLOCK;
+        j->sb = ath_arena_alloc(scratch, (size_t)(threads * j->sb_n) * sizeof(float), 64);
+        if (!j->kp || !j->vp || !j->sb)
+            return false;
+        ath_pool_run(pool, (int32_t)(units < threads * 4 ? units : threads * 4), pack_kv_pairs_task, j);
+        ath_pool_run(pool, (int32_t)(j->blocks * j->nh), tiles_pairs_task, j);
+        return true;
+    }
     j->kt = ath_arena_alloc(scratch, (size_t)(j->nkv * ktiles * j->d * KTILE) * sizeof(float), 64);
     j->v32 = ath_arena_alloc(scratch, (size_t)(j->nkv * j->S * j->dv) * sizeof(float), 64);
     const int64_t units = j->nkv * ktiles, threads = ath_pool_threads(pool);

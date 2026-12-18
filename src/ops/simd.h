@@ -43,6 +43,17 @@ bool  ops_avx512_bf16(void);
 bool  ops_fma(void);
 float ops_expf(float x);
 
+/* The order of the CPU's bf16 dot product, VDPBF16PS (step C2; matmul.c
+ * explains it): ops_dp_step is one step of one lane, acc + a·b with the
+ * product exact, rounded once, values below 2^-126 (the inputs and the
+ * result) flushed to zero; ops_dp_pair two steps, the odd pair (a1, b1)
+ * first, given as bf16 bits; ops_dot_pairs the dot product of two bf16 rows
+ * of K values in pairs (k, k + 1), the last pair (K − 1, zero) for K odd.
+ * The same bits as the instruction on any CPU. */
+float ops_dp_step(float acc, float a, float b);
+float ops_dp_pair(float acc, uint16_t a1, uint16_t b1, uint16_t a0, uint16_t b0);
+float ops_dot_pairs(const uint16_t *x, const uint16_t *w, int64_t K);
+
 /* The constants of glibc's __exp2f_data: 2^(i/32) minus i in the exponent
  * field, 32/ln 2, the shift that rounds to an integer, the polynomial. */
 static const uint64_t ops_exp2f_tab[32] = {
@@ -152,6 +163,20 @@ static inline __m512 ops_load16(const ath_tensor *t, int64_t i)
         return _mm512_castsi512_ps(_mm512_slli_epi32(
             _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)((const uint16_t *)t->data + i))), 16));
     return _mm512_loadu_ps((const float *)t->data + i);
+}
+
+/* v rounded to bf16 and back, as ath_round_to(ATH_DTYPE_BF16, v): the
+ * bf16 value in the high 16 bits of each lane, the low ones zero. */
+__attribute__((target("avx512f"), always_inline))
+static inline __m512 ops_round_bf16(__m512 v)
+{
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    __m512i r = _mm512_add_epi32(u, _mm512_add_epi32(lsb, _mm512_set1_epi32(0x7fff)));
+    r = _mm512_and_si512(r, _mm512_set1_epi32((int)0xffff0000u));
+    const __mmask16 nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff)),
+                                                  _mm512_set1_epi32(0x7f800000));
+    return _mm512_castsi512_ps(_mm512_mask_mov_epi32(r, nan, _mm512_set1_epi32(0x7fc00000)));
 }
 
 /* 16 fp32 values to bf16 at dst, as ath_f32_to_bf16 rounds them: to

@@ -756,6 +756,8 @@ ATH_TEST(attn_fast_same_bits)
         {33, 300, 8, 2, 256, 256}, {20, 20, 4, 2, 32, 128}, {17, 17, 2, 1, 512, 48},
         {40, 1000, 2, 1, 64, 32}, {1, 300, 8, 2, 256, 256}, {3, 50, 4, 2, 32, 128},
         {1, 17, 2, 1, 16, 16}, {7, 1000, 4, 1, 64, 32}, {1, 1, 8, 2, 256, 256},
+        /* step C4, the pairs order: d odd in a prompt; an odd number of keys in decode */
+        {20, 33, 4, 2, 15, 32}, {1, 33, 4, 2, 64, 32}, {3, 301, 8, 2, 256, 256},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)

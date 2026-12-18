@@ -120,19 +120,6 @@ static void inv_rms16(const ath_tensor *x, int64_t r0, int64_t nr, int64_t D, fl
         inv[l] = all[l];
 }
 
-/* v rounded to bf16 and back, as ath_round_to(ATH_DTYPE_BF16, v). */
-__attribute__((target("avx512f"), always_inline))
-static inline __m512 round_bf16(__m512 v)
-{
-    const __m512i u = _mm512_castps_si512(v);
-    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
-    __m512i r = _mm512_add_epi32(u, _mm512_add_epi32(lsb, _mm512_set1_epi32(0x7fff)));
-    r = _mm512_and_si512(r, _mm512_set1_epi32((int)0xffff0000u));
-    const __mmask16 nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff)),
-                                                  _mm512_set1_epi32(0x7f800000));
-    return _mm512_castsi512_ps(_mm512_mask_mov_epi32(r, nan, _mm512_set1_epi32(0x7fc00000)));
-}
-
 __attribute__((target("avx512f")))
 static void rmsnorm_rows16(const void *ctx, int64_t r0, int64_t r1)
 {
@@ -176,7 +163,7 @@ static void rmsnorm_gated_rows16(const void *ctx, int64_t r0, int64_t r1)
             const int64_t e = r * D + i;
             __m512 v = _mm512_mul_ps(ops_load16(n->x, e), inv);
             if (bf16)
-                v = round_bf16(v);
+                v = ops_round_bf16(v);
             const __m512 g = ops_load16(n->z, e);
             const __m512 ng = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(g), sign));
             const __m512 silu = _mm512_div_ps(g, _mm512_add_ps(one, ops_expf16(ng)));
