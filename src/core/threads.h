@@ -39,8 +39,9 @@ typedef struct {
     pthread_mutex_t  turn;        /* held by the caller of the current run    */
     pthread_mutex_t  mu;          /* guards the fields below                  */
     pthread_cond_t   wake, done;
-    uint64_t         gen;         /* incremented by every run                 */
-    int32_t          pending;     /* workers still busy with the current run  */
+    _Atomic uint64_t gen;         /* incremented by every run (under mu)      */
+    atomic_int       pending;     /* workers still busy with the current run  */
+    atomic_int       spin_us;     /* ath_pool_spin                            */
     bool             stop;
     ath_pool_fn      fn;
     void            *ctx;
@@ -55,6 +56,16 @@ int32_t ath_pool_default_threads(void);
  * descriptors come from a, which must outlive the pool. On failure nothing
  * is left running. */
 ath_status ath_pool_init(ath_pool *p, int32_t n_threads, ath_arena *a);
+
+/* After a run, let the workers and the caller wait up to us microseconds
+ * busy for the next run before they sleep (0, the default: they sleep at
+ * once). Waking a sleeping worker takes it tens of microseconds, which a
+ * prompt's short runs of the pool notice (step C4: matmuls of half a
+ * millisecond ran 5 to 10 % slower). A decode step is memory-bound and its
+ * busy cores take power from the working ones: step C3 measured it 1.5 ms
+ * per token slower with spinning. So the forward pass turns it on for
+ * prompts only. Changes no result. */
+void ath_pool_spin(ath_pool *p, int32_t us);
 
 /* Stop and join the workers. Safe on a pool that was never initialized
  * (zeroed) or is already freed. */

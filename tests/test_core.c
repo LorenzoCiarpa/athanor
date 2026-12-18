@@ -930,14 +930,17 @@ ATH_TEST(pool_runs_every_task_once)
         ATH_REQUIRE_OK(ath_pool_init(&p, threads, &a));
         ATH_EXPECT_EQ_INT(ath_pool_threads(&p), threads);
         bool ok = true;
-        for (int32_t n = 0; n <= MAX_TASKS; n++)
-            for (int rep = 0; rep < 50; rep++) {
-                int32_t runs[MAX_TASKS] = {0};
-                ath_pool_run(&p, n, count_task, runs);
-                ok = ok && each_ran_once(runs, n);
-            }
+        for (int spin = 0; spin < 2; spin++) {   /* step C4: the same with busy waiting */
+            ath_pool_spin(&p, spin ? 50 : 0);
+            for (int32_t n = 0; n <= MAX_TASKS; n++)
+                for (int rep = 0; rep < 50; rep++) {
+                    int32_t runs[MAX_TASKS] = {0};
+                    ath_pool_run(&p, n, count_task, runs);
+                    ok = ok && each_ran_once(runs, n);
+                }
+        }
         ATH_EXPECT(ok);
-        ath_pool_free(&p);
+        ath_pool_free(&p);   /* while the workers may still be spinning */
         ATH_EXPECT_EQ_INT(ath_pool_threads(&p), 1);
     }
     ath_pool_free(&p);   /* freeing again is harmless */

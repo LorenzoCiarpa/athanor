@@ -181,9 +181,17 @@ ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *
 
     ath_profile *prof = h ? h->profile : NULL;
     const double t0 = prof ? ath_clock_s() : 0.0;
+    /* a prompt's pool runs are short and many: the workers wait busy
+     * between them (ath_pool_spin; step C4); decode keeps them sleeping */
+    enum { SPIN_MIN_TOKENS = 256, SPIN_US = 200 };
+    const bool spin = b->n_tokens >= SPIN_MIN_TOKENS;
+    if (spin)
+        ath_pool_spin(pool, SPIN_US);
     ath_arena_pos mark = ath_arena_mark(scratch);
     ath_status st = m->family->forward(m, b, s, h, scratch, pool);
     ath_arena_reset(scratch, mark);
+    if (spin)
+        ath_pool_spin(pool, 0);
     if (prof) {
         prof->total += ath_clock_s() - t0;
         prof->calls++;

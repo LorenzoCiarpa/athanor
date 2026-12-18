@@ -1,19 +1,31 @@
 /* threads.c: fixed pthread pool, fork and join. See threads.h.
  *
- * A run publishes (fn, ctx, n_tasks) under the mutex, resets the task
- * counter, bumps the generation and wakes the workers. Every thread, the
- * caller included, then takes tasks from the counter until none is left;
- * each worker decrements `pending` and goes back to sleep, and the last one
- * wakes the caller. A worker remembers the generation it last ran, so a
- * wake-up without a new run (a spurious one) puts it back to sleep. The
- * caller waits until every worker has finished before returning, so a
- * worker can never miss a run, and a late one never takes a task of the
- * next run.
+ * A run publishes (fn, ctx, n_tasks), resets the task counter and the
+ * count of pending workers, then bumps the generation `gen` with release
+ * order, under the mutex, and wakes the workers. Every thread, the caller
+ * included, then takes tasks from the counter until none is left; each
+ * worker decrements `pending`, and the last one wakes the caller. A worker
+ * remembers the generation it last ran: it reads the run's arguments after
+ * an acquire load of `gen` shows a new one, so no wake-up without a new run
+ * (a spurious one) makes it run twice. The caller waits until every worker
+ * has finished before returning, so a worker can never miss a run, and a
+ * late one never takes a task of the next run.
  *
- * The counter needs no ordering of its own: the run's arguments reach the
- * workers through the mutex, and their results reach the caller through it.
+ * Step C4: a worker that sees no new run waits busy up to the time set by
+ * ath_pool_spin before it sleeps on the condition variable, and the caller
+ * waits busy for `pending` the same way. Neither takes the mutex on that
+ * path: with 7 workers that all saw the new run at once, taking it made them
+ * queue on it one by one, and a prompt's many short runs ran slower than
+ * with sleeping workers. The mutex is only for sleeping and waking.
  */
 #include "core/threads.h"
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define CPU_PAUSE() _mm_pause()
+#else
+#define CPU_PAUSE() ((void)0)
+#endif
 
 #include <string.h>
 #include <unistd.h>
@@ -33,6 +45,25 @@ int32_t ath_pool_self(void)
     return self_index;
 }
 
+/* *v, read with acquire order, after waiting busy up to us microseconds
+ * for it to differ from old. */
+static uint64_t spin_for_change(_Atomic uint64_t *v, uint64_t old, int32_t us)
+{
+    const double end = ath_clock_s() + 1e-6 * us;
+    uint64_t g;
+    while ((g = atomic_load_explicit(v, memory_order_acquire)) == old && ath_clock_s() < end)
+        CPU_PAUSE();
+    return g;
+}
+
+/* Wait busy up to us microseconds for *v to reach 0. */
+static void spin_for_zero(atomic_int *v, int32_t us)
+{
+    const double end = ath_clock_s() + 1e-6 * us;
+    while (atomic_load_explicit(v, memory_order_acquire) > 0 && ath_clock_s() < end)
+        CPU_PAUSE();
+}
+
 /* Take tasks from the counter until none is left. */
 static void run_tasks(ath_pool *p, ath_pool_fn fn, void *ctx, int32_t n_tasks)
 {
@@ -50,23 +81,29 @@ static void *worker_main(void *arg)
     ath_pool *p = w->pool;
     uint64_t seen = 0;
     self_index = w->index;
-    pthread_mutex_lock(&p->mu);
     for (;;) {
-        while (p->gen == seen && !p->stop)
-            pthread_cond_wait(&p->wake, &p->mu);
-        if (p->stop)
-            break;
-        seen = p->gen;
-        ath_pool_fn fn = p->fn;
-        void *ctx = p->ctx;
-        int32_t n_tasks = p->n_tasks;
-        pthread_mutex_unlock(&p->mu);
-        run_tasks(p, fn, ctx, n_tasks);
-        pthread_mutex_lock(&p->mu);
-        if (--p->pending == 0)
+        uint64_t g = atomic_load_explicit(&p->gen, memory_order_acquire);
+        if (g == seen) {   /* no new run: wait busy if asked, then sleep */
+            const int32_t spin = atomic_load_explicit(&p->spin_us, memory_order_relaxed);
+            if (spin > 0)
+                g = spin_for_change(&p->gen, seen, spin);
+            if (g == seen) {
+                pthread_mutex_lock(&p->mu);
+                while ((g = atomic_load_explicit(&p->gen, memory_order_relaxed)) == seen && !p->stop)
+                    pthread_cond_wait(&p->wake, &p->mu);
+                pthread_mutex_unlock(&p->mu);
+                if (g == seen)   /* stopped */
+                    break;
+            }
+        }
+        seen = g;
+        run_tasks(p, p->fn, p->ctx, p->n_tasks);
+        if (atomic_fetch_sub_explicit(&p->pending, 1, memory_order_acq_rel) == 1) {
+            pthread_mutex_lock(&p->mu);
             pthread_cond_signal(&p->done);
+            pthread_mutex_unlock(&p->mu);
+        }
     }
-    pthread_mutex_unlock(&p->mu);
     return NULL;
 }
 
@@ -158,14 +195,25 @@ void ath_pool_run(ath_pool *p, int32_t n_tasks, ath_pool_fn fn, void *ctx)
     p->ctx = ctx;
     p->n_tasks = n_tasks;
     atomic_store_explicit(&p->next, 0, memory_order_relaxed);
-    p->pending = p->n_threads - 1;
-    p->gen++;
+    atomic_store_explicit(&p->pending, p->n_threads - 1, memory_order_relaxed);
+    atomic_store_explicit(&p->gen, atomic_load_explicit(&p->gen, memory_order_relaxed) + 1, memory_order_release);
     pthread_cond_broadcast(&p->wake);
     pthread_mutex_unlock(&p->mu);
     run_tasks(p, fn, ctx, n_tasks);
-    pthread_mutex_lock(&p->mu);
-    while (p->pending > 0)
-        pthread_cond_wait(&p->done, &p->mu);
-    pthread_mutex_unlock(&p->mu);
+    const int32_t spin = atomic_load_explicit(&p->spin_us, memory_order_relaxed);
+    if (spin > 0)
+        spin_for_zero(&p->pending, spin);
+    if (atomic_load_explicit(&p->pending, memory_order_acquire) > 0) {
+        pthread_mutex_lock(&p->mu);
+        while (atomic_load_explicit(&p->pending, memory_order_acquire) > 0)
+            pthread_cond_wait(&p->done, &p->mu);
+        pthread_mutex_unlock(&p->mu);
+    }
     pthread_mutex_unlock(&p->turn);
+}
+
+void ath_pool_spin(ath_pool *p, int32_t us)
+{
+    if (p && p->n_threads > 1)
+        atomic_store_explicit(&p->spin_us, us > 0 ? us : 0, memory_order_relaxed);
 }
