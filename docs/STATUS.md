@@ -6,11 +6,34 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C4: CPU prefill above vLLM** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c4-cpu-prefill`, from `c3-cpu-decode`.
+**Step C5: the last quarter of the prefill** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c5-cpu-fusion`, from `c4-cpu-prefill`, at the maintainer's request (all four tasks of the preview).
+
+Goal: closer to the CPU's ceiling with the references' bits. At the end of step C4 athanor prefilled at about 70 % of the theoretical ceiling (about 4200 tokens/s at 512 and 4096 tokens: the bf16 rate of about 4.9 TFLOP/s on 8 cores, the recurrence on the multiply units, the head from memory). Profile of 2026-12-18 on an idle machine (`e3c6596`, ms per call): pp512 177 = matmul 125, recurrence 17, head 9, norms 8, elementwise 8, convolution 6, attention 3; pp4096 1459 = matmul 957, recurrence 143, attention 129, norms 86, elementwise 71, convolution 49, rest 14.
+
+### Tasks
+
+- [ ] **C5.1 The matmul at oneDNN's rate in the model.** One run of the pool per group of matmuls of one input in prompts; tasks of several blocks of 64 outputs, the next one prefetched; a pool that stays fast when another process uses a core; short prompts.
+- [ ] **C5.2 The recurrence in one pass per token.** Token t's update and output and token t + 1's decay and prediction in one pass over the rows.
+- [ ] **C5.3 Fused row-wise ops.** The residual addition and the next RMSNorm; gate and up with SwiGLU in the matmul's epilogue; the convolution with SiLU and the L2 norms of q and k; attention's output gate.
+- [ ] **C5.4 Report and documentation.** The suite and the profile before and after; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+
+### Acceptance criteria
+
+1. Every new path gives its reference's bits, also with `ATH_NO_AVX512=1`.
+2. The forward pass gives the same bits as at the end of step C4: `test_golden` and `test_forward` with the same numbers (mean KL 2.129e-04), and `athanor chat -p <635-token prompt> --temp 0 --max-tokens 48` md5 `9a39e093…` after each commit, with and without `ATH_NO_AVX512=1`.
+3. Prefill measured with the suite and the profile before and after, each task in an A/B against the previous commit; decode no slower.
+4. `make test` green with zero warnings, also with `DEBUG=1`; the pool and op tests clean under ThreadSanitizer; `ldd` unchanged.
+5. Documentation listed in C5.4 updated.
+
+## Completed steps
+
+### Step C4
+
+**Step C4: CPU prefill above vLLM** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c4-cpu-prefill`, from `c3-cpu-decode`. **Done 2026-12-18** (committed locally, not pushed): above vLLM at 128 and 4096 tokens, within its spread at 512 (run3); the maintainer then chose step C5.
 
 Goal: athanor's CPU prefill faster than vLLM's, the fastest of the engines on this machine, with the references' bits (the maintainer's goal, 2026-12-18; decode comes after). At the end of step C3, in the session of the suite (`docs/results/2026-12-18-cpu-suite/`, run1), athanor prefilled 1934 and 1791 tokens/s at 512 and 4096 tokens against vLLM's 2861 and 2496 and llama.cpp's 1691 and 1366. A per-op profile of the same commit put 35 % of a 512-token prefill and 50 % of a 4096-token one outside the matmuls: the Gated DeltaNet recurrence at about 0.36 TFLOP/s, attention at about 1 TFLOP/s, the convolution, norms and copies; and the matmul packs its weights on every call.
 
-### Tasks
+#### Tasks
 
 - [x] **C4.1 The CPU suite.** `tools/dev/cpu_suite.sh` measures athanor, llama.cpp and vLLM one at a time, each for under a minute; `tools/dev/vllm_cpu_bench.py` is step C2's vLLM script with its start-up time. Baseline: `docs/results/2026-12-18-cpu-suite/` (run1).
 - [x] **C4.2 A profile per op.** `athanor bench --profile`: the time of each kind of op in the forward pass, for prompts and for decode steps, through the forward pass's hooks.
@@ -22,10 +45,10 @@ Goal: athanor's CPU prefill faster than vLLM's, the fastest of the engines on th
 - [x] **C4.8 Prompt attention.** A cycle count per pass showed the weighted values at 70 % of a prompt's attention: each of 16 queries read the chunk's values from L2 on its own. They now run 4 queries × 64 dimensions per block of registers over the keys all 4 see, then the causal diagonal per query, each query's keys still in order. At 4096 tokens attention 417 → 250 ms.
 - [x] **C4.10 The GEMM against vLLM's.** `tools/dev/gemm_bench.c` (`make gemm-bench`) and `tools/dev/gemm_bench_vllm.py` time the bf16 matmul alone on the model's shapes, athanor's against vLLM's oneDNN (`onednn_mm`). oneDNN ran at 4.6–4.8 TFLOP/s on 8 cores against athanor's 3.5–3.95, and 0.64 against 0.57 on one core. `ONEDNN_VERBOSE` showed its kernel (`brg_matmul:avx512_core_bf16`, weights in panels of 64 outputs, x read in place); athanor's prompts of 256 rows or more now run blocks of 6 rows × 64 outputs the same way (one core 0.63 TFLOP/s; same bits), and the pool's workers wait busy between a long prompt's runs (`ath_pool_spin`) on a path without the mutex. A/B: pp512 +8 %, pp4096 +8.5 %, pp128 and decode unchanged.
 - [x] **C4.11 Attention in the order of the bf16 dot product** (invariant 6, the maintainer's decision of 2026-12-18). With bf16 q, k and v the reference sums a score in pairs of dimensions (`ops_dot_pairs`) and the weighted values in pairs of keys counted from key 0, with each e rounded to bf16 (`ops_dp_pair`); the maximum, exp and the sum of e stay fp32 in order of keys. The prompt and decode paths run VDPBF16PS with the reference's bits; the pairs are fixed by the keys' positions, so prompt and decode still agree bit for bit. Reason: the prompt's attention runs at twice the rate (A/B at 4096 tokens: attention 249 → 130 ms, pp4096 +6 %; decode at 4096 tokens 1.58 → 1.40 ms per token). Mean KL against the fp32 reference over 119 positions: 1.907e-04 before, 2.129e-04 after (bf16 reference implementation 5.005e-04). Golden attention records against the reference implementation, which rounds scores and probabilities to bf16: largest error 9.82e-02 → 9.35e-02 (prompt) and 3.51e-02 → 3.24e-02 (decode), within the tolerance of 0.2. The greedy chat on the 635-token prompt changes from md5 `36b52865…` to `9a39e093…`, the same with and without `ATH_NO_AVX512=1`. The bf16 dot product's emulation moved from `matmul.c` to `simd.{h,c}`.
-- [ ] **C4.12 Chunked Gated DeltaNet** (approved by the maintainer on 2026-12-18; not done, by estimate). The chunked form does about 1.6 times the recurrence's work (about 206 against 154 GFLOP at 4096 tokens), and its products involve the fp32 state, so they run at the fp32 rate (about 2.4 TFLOP/s on 8 cores at 4.75 GHz): at least 86 ms at 4096 tokens even at full rate, 120 to 140 ms in practice, against the recurrence's 140 ms (about 1.1 TFLOP/s). It would also end the property that a prompt fed whole, in pieces or token by token gives the same bits. The recurrence's inner loop compiles cleanly (per row of 4 blocks, 8 multiplies and 8 stores of 64 bytes); its limit is likely the stores. Open question for the maintainer.
-- [ ] **C4.9 Report and documentation.** Interim report written (`docs/results/2026-12-18-cpu-suite/`, run2); the step stays open until the gate is decided. The suite at the end of the step; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+- [ ] **C4.12 Chunked Gated DeltaNet** (approved by the maintainer on 2026-12-18; not done, by estimate; dropped from the step when the maintainer chose step C5, still an open question). The chunked form does about 1.6 times the recurrence's work (about 206 against 154 GFLOP at 4096 tokens), and its products involve the fp32 state, so they run at the fp32 rate (about 2.4 TFLOP/s on 8 cores at 4.75 GHz): at least 86 ms at 4096 tokens even at full rate, 120 to 140 ms in practice, against the recurrence's 140 ms (about 1.1 TFLOP/s). It would also end the property that a prompt fed whole, in pieces or token by token gives the same bits. The recurrence's inner loop compiles cleanly (per row of 4 blocks, 8 multiplies and 8 stores of 64 bytes); its limit is likely the stores. Open question for the maintainer.
+- [x] **C4.9 Report and documentation.** `docs/results/2026-12-18-cpu-suite/` (run1 to run3, the GEMM comparison); the reports in Italian under `docs/report-cpu/` (untracked). The suite at the end of the step; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. Every new path gives its reference's bits (tests on the model's shapes and on edge cases), also with `ATH_NO_AVX512=1`.
 2. The forward pass gives the same bits as at the end of step C3 (`test_golden` and `test_forward` with the same numbers, mean KL 1.907e-04, and `athanor chat -p <635-token prompt> --temp 0 --max-tokens 48` md5 `36b52865…`, with and without `ATH_NO_AVX512=1`) until the numerics changes the maintainer approved on 2026-12-18 (C4.11, and C4.12 if done), which follow invariant 6: reason, golden tests, KL before and after, and the same bits with and without `ATH_NO_AVX512=1`.
@@ -47,8 +70,6 @@ State on 2026-12-18 (run2 of the suite, a loaded machine; report `docs/results/2
 Run3 (2026-12-18 18:39, after C4.10 and C4.11, a quieter machine): pp128 2159, pp512 3003, pp4096 2904 tokens/s against vLLM's 2113, 3078, 2617 and llama.cpp's 1574, 1772, 1568; decode 38.3 and 35.8 against llama.cpp's 37.9 and 35.9 (7 threads). Criterion 3 is met at 128 and 4096 tokens; at 512 athanor is 2.4 % below vLLM, within the ±5 % vLLM's own numbers vary between sessions.
 
 Criteria 1, 2, 4 and 5 hold after every commit. Criterion 3 is not met: athanor passes vLLM at 128 tokens and stays 4 to 11 % below it at 512 and 4096 tokens. At 512 tokens most of the gap is the matmul (about 70 % of the prefill, at about 82 % of the CPU's bf16 rate on 8 cores); at 4096, attention (251 ms) and the recurrence (140 ms) keep the references' fp32 order. The two changes left that the maintainer named for after the step, attention with VDPBF16PS and a chunked Gated DeltaNet, change the numerics (invariant 6).
-
-## Completed steps
 
 ### Step C3
 
@@ -427,7 +448,7 @@ Result (2026-11-23, Qwen3.5-0.8B revision `2fc0636`, gcc 15.2, glibc 2.43):
 
 ## Next step (preview)
 
-**Next step on the `cpu-only` line: C5, the last quarter of the prefill** (proposed on 2026-12-18 at the maintainer's request; tasks to confirm when step C4 closes). Every task keeps the references' bits. From the per-op profile of 2026-12-18 on an idle machine (`e3c6596`, ms per call): pp512 177 = matmul 125, recurrence 17, head 9, norms 8, elementwise 8, convolution 6, attention 3; pp4096 1459 = matmul 957, recurrence 143, attention 129, norms 86, elementwise 71, convolution 49, rest 14. The theoretical ceiling (bf16 rate about 4.9 TFLOP/s, the recurrence on the multiply units, the head from memory) is about 4200 tokens/s at 512 and 4096 tokens; athanor is at about 70 % of it.
+**Next step on the `cpu-only` line: not chosen yet.** Superseded preview (written in step C4; step C5 took it up as it stands): **C5, the last quarter of the prefill** (proposed on 2026-12-18 at the maintainer's request). Every task keeps the references' bits. From the per-op profile of 2026-12-18 on an idle machine (`e3c6596`, ms per call): pp512 177 = matmul 125, recurrence 17, head 9, norms 8, elementwise 8, convolution 6, attention 3; pp4096 1459 = matmul 957, recurrence 143, attention 129, norms 86, elementwise 71, convolution 49, rest 14. The theoretical ceiling (bf16 rate about 4.9 TFLOP/s, the recurrence on the multiply units, the head from memory) is about 4200 tokens/s at 512 and 4096 tokens; athanor is at about 70 % of it.
 
 - **C5.1 The matmul at oneDNN's rate in the model.** In the model the matmuls run at 4.07 TFLOP/s at 512 rows and 4.25 at 4096 (3.3 at 128); alone, oneDNN runs at 4.6–4.8, athanor's blocks at 4.1–4.4 without spinning and 4.6 with it. Target: 95 % of oneDNN, about 4.4–4.5 TFLOP/s. (a) One run of the pool per group of matmuls of one input in prompts (the six projections of a Gated DeltaNet layer, the three of attention, gate and up), as decode does: one start and one tail per group instead of per matmul. (b) Tasks of several blocks of 64 outputs, so that the next block's prefetch works: most tasks now have one block and start with cold weights (`gemm_bench --cold`: 3.94 against 4.07 TFLOP/s at 512 rows, 3.5 against 4.0 at 128). (c) A pool that stays fast under load: spinning cost 10 to 15 % at 512 tokens while a browser used about one core, and gained 1.5 % at 4096 on an idle machine; try a shorter spin, or yielding after a few microseconds, in A/B with and without a background load. (d) Short prompts (128 tokens, 3.3 TFLOP/s): weights read from memory in the tiles path; prefetch there, or blocks with all rows in one group.
 - **C5.2 The recurrence in one pass per token.** Each token now makes two passes over its block of the state (decay and prediction, then update and output), each loading and storing every row; the compiled loop is clean and the limit is likely the stores. Token t's update and output and token t + 1's decay and prediction touch the same rows in the same order, so they can share one pass: the same operations per element, half the loads and stores. Estimate: 143 → about 80 ms at 4096 tokens, 17 → about 10 ms at 512 (the multiply units' floor is about 63 ms at 4096).
