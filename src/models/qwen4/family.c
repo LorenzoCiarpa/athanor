@@ -98,9 +98,11 @@ static ath_status load(ath_model *m, ath_arena *a)
 
 /* Every bf16 matmul weight packed once (as Qwen3.5's, step C4): decode then
  * reads each panel of 16 outputs as one stream, and a prompt skips packing
- * them on every call. About 4.6 GB for Qwen4-35B-A3B (the routed experts are
- * FP8 and stay as they are); the checkpoint's pages of the packed weights
- * are released. */
+ * them on every call. About 4.6 GB for Qwen4-35B-A3B; the checkpoint's pages
+ * of the packed weights are released. The routed experts are FP8 and stay
+ * where they are, their pages mapped now (32 GB): otherwise a decoded token
+ * faults in about a quarter of a million of them the first time each is
+ * touched. */
 ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
 {
     ath_qwen4_model *q = m->family_data;
@@ -114,6 +116,9 @@ ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
         const bool matmul = p->role == ATH_ROLE_MIX_IN || p->role == ATH_ROLE_MIX_OUT || p->role == ATH_ROLE_MLP_IN ||
                             p->role == ATH_ROLE_MLP_OUT || p->role == ATH_ROLE_GATE || p->role == ATH_ROLE_ROUTER ||
                             p->role == ATH_ROLE_LM_HEAD;
+        if (!(p->flags & ATH_P_UNUSED) && (p->t.dtype == ATH_DTYPE_F8_E4M3 || (p->flags & ATH_P_SCALE)) &&
+            (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT || p->expert >= 0))
+            ath_safetensors_populate(&m->ckpt, &p->t);
         const size_t n = matmul && !(p->flags & (ATH_P_UNUSED | ATH_P_SCALE)) ? ath_matmul_pack_bytes(&p->t) : 0;
         if (!n)
             continue;

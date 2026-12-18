@@ -34,6 +34,14 @@ ath_status ath_file_open(ath_file *f, const char *path);
  * process's resident memory. Ranges outside the mapping are ignored. */
 void ath_file_release(const ath_file *f, const void *p, size_t n);
 
+/* Map the pages of f's mapping that hold any of [p, p + n) into the process
+ * now, read from the file if they are not cached (step C9): for data read
+ * where it lies, so that the first touch of each page during a forward pass
+ * does not fault (Qwen4's FP8 experts: about 1 GB of them per decoded token,
+ * a quarter of a million pages). madvise(MADV_POPULATE_READ), Linux 5.14 and
+ * later; elsewhere, or for a range outside the mapping, nothing happens. */
+void ath_file_populate(const ath_file *f, const void *p, size_t n);
+
 /* Read exactly n bytes at offset off into dst. ATH_ERR_RANGE if the range
  * extends past the end of the file. Retries short reads and EINTR. */
 ath_status ath_file_pread(const ath_file *f, void *dst, size_t n, uint64_t off);

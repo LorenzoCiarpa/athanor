@@ -75,6 +75,10 @@ const ath_safetensors_entry *ath_safetensors_find(const ath_safetensors *st, con
  * happens for a tensor elsewhere. */
 void ath_safetensors_release(const ath_safetensors *st, const ath_tensor *t);
 
+/* Map t's pages into the process now if t views a shard of st
+ * (ath_file_populate; step C9): for a tensor read where it lies. */
+void ath_safetensors_populate(const ath_safetensors *st, const ath_tensor *t);
+
 /* Unmap every shard. Tensor views become invalid. */
 void ath_safetensors_close(ath_safetensors *st);
 
