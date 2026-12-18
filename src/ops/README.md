@@ -21,12 +21,14 @@ tests/test_ops.c  ref vs golden data; GPU vs ref; fast vs ref
 | `simd.h`, `simd.c` (step C2) | private: the CPU checks (`ops_avx512`, `ops_avx512_bf16`, `ops_fma`), `ops_expf` and `ops_expf16`, 16-lane loads and stores of f32 and bf16 |
 | `embed.c` | `ath_embed_ref` |
 | `matmul.c` | `ath_matmul_ref`: `x · wᵀ` against a weight in checkpoint layout `[M, K]`, in the order of the bf16 dot product for bf16 × bf16 (step C2, below); `ath_matmul_fast` (step 4, below); `ath_mm_weight`, `ath_matmul_pack_bytes`, `ath_matmul_pack`, `ath_matmul_fast_w` (a weight packed once, step C4); `ath_matmul_swiglu_fast` (gate, up and SwiGLU in one pass in long bf16 prompts, step C5); `ath_matmul_rows_fast` (one row of x against chosen rows of a weight, each the contract's dot product in pairs: the draft head's guess over part of the vocabulary, step C6) |
-| `norm.c` | `ath_rmsnorm_ref` (plain or zero-centered: `w_offset` 0 or 1), `ath_rmsnorm_gated_ref` (SiLU gate), `ath_l2norm_ref` |
+| `norm.c` | `ath_rmsnorm_ref` (plain or zero-centered: `w_offset` 0 or 1), `ath_rmsnorm_gated_ref` (SiLU gate), `ath_l2norm_ref`; `ath_rmsnorm_groups_*` (a norm per group of the last dimension) and `ath_rmsnorm_gated_act_*` (SiLU or sigmoid gate), step C9 |
 | `rope.c` | `ath_rope_ref`: rotate-half on the first `rope_dim` dimensions of each head |
 | `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` |
 | `attn.c` | `ath_attn_ref`: causal softmax attention with grouped-query heads, the queries being the last T of S positions; `ath_attn_fast` (step C1, below) |
-| `conv.c` | `ath_conv_ref`: causal depthwise conv1d over time with a `[K − 1, C]` running state, optional SiLU; `ath_conv_l2norm_fast` (step C5: the convolution and the L2 norms of its heads in one pass per token) |
+| `conv.c` | `ath_conv_ref`: causal depthwise conv1d over time with a `[K − 1, C]` running state, optional SiLU; `ath_conv_dilated_*` (taps `dilation` inputs apart, step C9); `ath_conv_l2norm_fast` (step C5: the convolution and the L2 norms of its heads in one pass per token) |
 | `gdn.c` | `ath_gdn_gates_ref` (decay and write strength) and `ath_gdn_gates_fast` (step C5, on the pool), `ath_gdn_steps_fast` (the state after each token of a pass as well, step C7), `ath_gdn_ref` (gated delta rule, recurrent form, state `[nv, dk, dv]` in f32); `ath_gdn_fast` (step C1, below) |
+| `hc.c` (step C9) | Qwen4's residual of several branches: `ath_act_*` (act(scale · x) · mult), `ath_hc_mix_*` (the mean over the branches of the rounded products), `ath_hc_inject_*` (a block's output into every branch), `ath_ple_gate_*` (the n-gram embeddings' gate) |
+| `moe.c` (step C9) | `ath_moe_route_*` (softmax router, top-k, renormalized); FP8 weights: `ath_fp8_dequant_*` (as the reference's loader: f32 product, then bf16), `ath_matmul_fp8_*` (the matmul of the dequantized weight; decode shapes without a dequantized copy, in registers with VDPBF16PS), `ath_matmul_fp8_many` (a layer's experts in one run); `ath_index_topk_ref` (sparse attention's indexer: scores and the best groups, in linear time) |
 | `sample.c` (step 5) | `ath_sample_ref`: the next token from the logits, below |
 
 Conventions, stated once in `ops.h`:

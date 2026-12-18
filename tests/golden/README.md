@@ -8,6 +8,7 @@ Golden data: what the pinned reference implementation computes, op by op and for
 | `text.py` | the text golden data: tokenizer corpus, chat template renderings, a greedy chat generation (`tests/README.md`, Text) |
 | `requirements.in` | the two pinned packages (transformers 5.24.0, torch 2.15.0 CPU build) |
 | `requirements.txt` | the full lock, compiled from `requirements.in` with uv |
+| `dump_qwen4.py`, `requirements-qwen4.in`, `requirements-qwen4.txt` | Qwen4-35B-A3B (step C9): the reference is transformers at commit `71c2a8c1ddbf` (no release has `qwen4_moe`), in its own environment (`.venv-qwen4`); the model in bf16 does not fit in memory, so each decoder layer is built only when the pass reaches it, its FP8 weights dequantized as transformers' loader does, and freed after; runs in bf16 and f32 over a chat prompt and a few greedy tokens; writes `data/qwen4-35b-a3b/` |
 | `data/<model>/` | `manifest.json` and `golden.safetensors` (`dump.py`), `text.json` and `text.safetensors` (`text.py`); ignored by git, regenerated locally |
 
 ## Making the data

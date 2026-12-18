@@ -68,6 +68,7 @@ typedef struct { const char *prefix, *reason; uint32_t n_tensors; uint64_t bytes
  * (the state's activation dtype), RECURRENT is always fp32 */
 typedef enum { ATH_STATE_KV, ATH_STATE_CONV, ATH_STATE_RECURRENT,
                ATH_STATE_HIDDEN,   /* the draft head's input waiting for the next token (step C6) */
+               ATH_STATE_IDS,      /* the last token ids a layer reads, int32 (Qwen4's n-grams, C9) */
                ATH_STATE_KIND_COUNT } ath_state_kind;
 typedef struct {
     ath_state_kind kind;
@@ -207,6 +208,10 @@ A model lists the state one sequence needs as specs: for Qwen3.5, a KV cache per
 ### The draft head (step C6 on the `cpu-only` line)
 
 As step 13 did on `main`, the contract carries a draft head for speculative decoding: a family whose checkpoint has one (Qwen3.5's multi-token prediction head) binds its params flagged `ATH_P_DRAFT`, with layer indices after the main ones (`n_draft_layers`), declares its state (its layers' KV caches and `ATH_STATE_HIDDEN`, its input waiting for the next token) and implements `draft`. A batch can ask for every token's output after the final norm (`ath_batch.hidden`), the draft head's input. `ath_model_draft` runs the head's rows: position p's output and the token after it give a guess at the token after that. The guess decides how many tokens a pass of the main model keeps, never which (`src/infer/spec.h`), so its arithmetic is the family's choice; on the CPU line it can score part of the vocabulary (`head_rows` and `extra`). The speculative decoder is a pipeline over the contract (`src/infer/spec.c`): it knows no family. Since step C7 a pass can leave its fixed-size states after each of its tokens (`ath_batch.steps`), so the decoder keeps the first tokens of a pass without running them again, and the head's rows can lie past `n_past`, fed with its own output (`ath_draft.hidden_out`): chains of guesses verified in one pass.
+
+### Quantized checkpoints (step C9 on the `cpu-only` line)
+
+A family may bind a checkpoint's quantized weights as they are, each followed by its scales as a param flagged `ATH_P_SCALE` (role other): Qwen4's official FP8 checkpoint stores its routed experts in F8_E4M3 with one f32 scale per block of 128 × 128. The ops take the weight and its scales (`ath_matmul_fp8_*`) and dequantize as the reference's loader does. A state buffer of token ids (`ATH_STATE_IDS`, int32) serves layers that read the last tokens of the sequence (Qwen4's n-gram embeddings).
 
 ### Loading and the coverage rule
 
