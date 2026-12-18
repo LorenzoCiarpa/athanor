@@ -81,7 +81,8 @@ The rule stays the one of step 4: a fast path gives its reference's bits, with a
 
 | Path | Used when | What a register holds |
 | --- | --- | --- |
-| matmul, bf16 tiles | x and w bf16, AVX512_BF16, at least 8 rows, a scratch arena | 16 outputs of one row; one VDPBF16PS per row and pair of k, on x and the weights packed as 32-bit pairs `[pairs][16]` in scratch |
+| matmul, bf16 blocks (step C4) | x and w bf16, AVX512_BF16, at least 256 rows, a scratch arena | a block of 6 rows × 64 outputs in 24 registers, oneDNN's shape: per pair of k, 4 loads of the weights' pairs (panels `[pairs][16]`) and 6 broadcasts of the rows' pairs read straight from x |
+| matmul, bf16 tiles | x and w bf16, AVX512_BF16, 8 to 255 rows, a scratch arena | 16 outputs of one row; one VDPBF16PS per row and pair of k, on x and the weights packed as 32-bit pairs `[pairs][16]` in scratch |
 | matmul, bf16 rows | x and w bf16, AVX512_BF16, fewer than 8 rows (decode) | 16 outputs of one row, from 16 weight rows × 16 pairs transposed in registers; the next 32 KB block prefetched into L2. On a packed weight (step C4) one load per pair, the panel read as one stream |
 | matmul, fp32 tiles | x or w f32, AVX-512, at least 8 rows, a scratch arena | 16 outputs of one row; multiply by a broadcast of x, then add |
 | attention, prefill | AVX-512, at least 16 queries, a scratch arena | 16 queries; score tiles of 16 keys, keys and values converted to fp32 once per call; the scaled scores kept per thread (`ath_pool_self`); exp on 16 lanes; the weighted values 4 queries × 64 dimensions per register block (step C4), each value read once for the 4 |

@@ -1207,6 +1207,24 @@ What was implemented:
 - One query at a time read the chunk's 256 values of 1 KiB from L2 once per query; with 4 queries per block each value read serves 4 accumulators. The loops over queries and registers are unrolled by pragma: without it GCC kept the 16 accumulators in memory and the block ran slower than before (481 ms).
 - Query l of a group sees the fewest keys; the keys up to its last run as a block for the 4, then queries l + 1 … l + 3 add their next keys alone. Every accumulator adds its keys in order, so the bits are the reference's (`attn_fast_same_bits`: partial query blocks, dv of 16, 48, 64, 128, 256, several chunks of keys).
 
+#### C4.10 The GEMM against vLLM's
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `tools/dev/gemm_bench.c`, `Makefile` (`gemm-bench`) | New, changed | athanor's bf16 matmul alone on the model's six matmul shapes at 512 and 4096 rows (or `-n`), packed weights, median time and TFLOP/s |
+| `tools/dev/gemm_bench_vllm.py` | New | the same shapes through vLLM's `create_onednn_mm` / `onednn_mm` and `torch.nn.functional.linear` |
+| `src/ops/matmul.c` | Changed | `block_rv`, `block_any`, `plan_blocks`, `blocks_task`: bf16 prompts of 256 rows or more in blocks of 6 rows × 64 outputs, x read in place, the next weight block prefetched; shorter prompts keep the tiles of 16 × 16 |
+| `src/core/threads.{h,c}` | Changed | `ath_pool_spin`; `gen` and `pending` atomic; the workers read a run's arguments after an acquire load of `gen`, without the mutex; busy waiting for the next run and for the end of a run |
+| `src/model/state.c` | Changed | `ath_model_forward` turns spinning on for calls of 256 tokens or more |
+| `tests/test_ops.c`, `tests/test_core.c` | Changed | matmul shapes of 256 to 512 rows (partial blocks of rows and panels, K odd, a tail of outputs), packed and not; the pool's runs with spinning on |
+
+What was measured:
+
+- Same shapes, 8 threads, an idle machine: oneDNN 4.6–4.8 TFLOP/s, athanor's 16 × 16 tiles 3.5–3.95; one thread 0.64 against 0.57. `ONEDNN_VERBOSE=1`: `brg_matmul:avx512_core_bf16`, weights `BA16a64b2a` (panels of 64 outputs, pairs of k), source `ab` (x as it is).
+- The block kernel: one thread 0.63 TFLOP/s. Over the six shapes at 512 rows 4.38 → 4.05 ms, at 4096 rows 34.1 → 30.3 ms (oneDNN 3.54 and 30.1). Sizes of the row groups (128 KB to 1 MB) and tasks per thread (4 to 32) changed little.
+- The rest at 512 rows was the pool's wake-up: spinning workers brought the six shapes to 3.62 ms. Spinning in decode costs 12 % (as step C3 found), so only long prompts spin. A first version took the mutex after spinning; 7 workers then queued on it, and a 128-token prompt's norms took 25 ms instead of 2.4. Without the mutex the spin is cheap, but at 128 tokens a busy core lost to another process stalled the run (runs from 1190 to 2260 tokens/s), hence the threshold of 256 tokens.
+- At 128 rows the blocks read every weight from memory once per call and ran 5 % slower than the tiles of 16 × 16, also with a prefetch of the next block; prompts under 256 rows keep the tiles.
+
 #### C4.9 Report and documentation (interim)
 
 | File | Kind | What it is for |

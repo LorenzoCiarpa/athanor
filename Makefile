@@ -3,6 +3,7 @@
 #   make            CPU build (default), output in build/
 #   make test       build and run the test suites
 #   make check-alloc  verify that inspect allocates only through arenas
+#   make gemm-bench  build/gemm_bench: the bf16 matmul alone on the model's shapes
 #   make golden     regenerate tests/golden/data from the reference implementation
 #   make DEBUG=1    -O0 -g, ATH_ASSERT enabled, address and UB sanitizers
 #   make clean
@@ -51,7 +52,7 @@ TOOL_OBJ := $(TOOL_SRC:%.c=$(BUILD)/obj/%.o)
 TESTS    := $(BUILD)/test_core $(BUILD)/test_model $(BUILD)/test_ops $(BUILD)/test_golden \
             $(BUILD)/test_forward $(BUILD)/test_text
 
-.PHONY: all cpu test check-alloc golden clean FORCE
+.PHONY: all cpu test check-alloc golden gemm-bench clean FORCE
 .SECONDARY:
 .DEFAULT_GOAL := cpu
 
@@ -59,6 +60,11 @@ all: cpu
 cpu: $(BUILD)/athanor
 
 $(BUILD)/athanor: $(TOOL_OBJ) $(LIB_OBJ)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+# athanor's bf16 matmul alone on the model's shapes (tools/dev/gemm_bench.c)
+gemm-bench: $(BUILD)/gemm_bench
+$(BUILD)/gemm_bench: $(BUILD)/obj/tools/dev/gemm_bench.o $(LIB_OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/test_%: $(BUILD)/obj/tests/test_%.o $(LIB_OBJ)

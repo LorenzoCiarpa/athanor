@@ -196,6 +196,9 @@ ATH_TEST(matmul_fast_same_bits)
         {1, 1, 1},   {1, 7, 5},     {1, 8, 33},     {2, 9, 16},   {5, 64, 64},     {1, 1029, 512},
         {3, 300, 1000}, {8, 16, 7}, {17, 33, 100}, {40, 64, 513}, {16, 48, 1024}, {33, 1029, 64},
         {100, 300, 1000},
+        /* step C4: the blocks of 6 rows × 64 outputs from 256 rows, with a
+         * partial last block of rows and of panels, K odd, a tail of outputs */
+        {256, 64, 32}, {263, 48, 101}, {300, 1029, 64},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
@@ -234,7 +237,7 @@ ATH_TEST(matmul_packed_same_bits)
 {
     static const int64_t shapes[][3] = {   /* N, M, K */
         {1, 16, 1}, {1, 48, 33}, {3, 32, 100}, {7, 64, 1024}, {8, 16, 7}, {17, 48, 513}, {40, 320, 64},
-        {100, 96, 1000},
+        {100, 96, 1000}, {256, 16, 9}, {301, 80, 257}, {512, 320, 128},
     };
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
         for (int c = 0; c < 2; c++) {   /* dtype of out */

@@ -187,11 +187,14 @@ ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *
  *
  * For bf16 × bf16 (the forward pass in bf16):
  *
- *   pairs tiles  (AVX512_BF16, N >= 8, a scratch arena) a tile of 16 rows of
- *                x × 16 outputs in 16 registers, one VDPBF16PS per row and
- *                pair of k: the weights' pairs (16 outputs) are the vector,
- *                the row's pair a broadcast. x and the weights are packed
- *                once per call into [pairs][16] (32-bit pairs), in scratch.
+ *   pairs blocks (AVX512_BF16, N >= 8, a scratch arena; step C4) a block of
+ *                6 rows of x × 64 outputs in 24 registers, one VDPBF16PS
+ *                per row, panel of 16 outputs and pair of k: the weights'
+ *                pairs are the vectors, the row's pair a broadcast read
+ *                straight from x. The weights are in panels [pairs][16]
+ *                (32-bit pairs): packed once (ath_matmul_pack) or per call
+ *                in scratch. Until step C4: tiles of 16 rows × 16 outputs,
+ *                x packed too, about 10 % slower on one core and 25 % on 8.
  *   pairs rows   (AVX512_BF16, decode and short prompts) blocks of 16
  *                weight rows read in the checkpoint layout, 16 pairs × 16
  *                rows transposed in registers so that a register holds one
@@ -211,9 +214,9 @@ ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *
  *          fused multiply-add, which would round once where the reference
  *          rounds twice.
  *
- * Both tiles paths run, per task, a group of tiles of x that fits in L2
- * against a range of panels of weights. The packing lives in scratch and is
- * gone when the call returns: the weights keep the checkpoint layout.
+ * The tiles and blocks paths run, per task, a group of rows of x that fits
+ * in L2 against a range of panels of weights. A packing in scratch is gone
+ * when the call returns; a packed weight (step C4) is the caller's.
  */
 enum { CHAINS = 8 };
 
@@ -240,7 +243,7 @@ typedef struct {
     void             *xp;          /* tiles paths: x packed                            */
     void             *wp;          /* tiles paths: weights packed                      */
     const uint32_t   *wpk;         /* the weight's packed copy (step C4), or NULL      */
-    bool              xp_ready;    /* tiles paths: xp already holds x packed (C4)      */
+    int64_t           rtiles, oblocks, g_rt, g_n, pg_n;   /* blocks path (C4)             */
 } job;
 
 /* Tasks for `units` units of work on pool: several per thread, at most one
@@ -505,6 +508,119 @@ static void pairs_tiles_task(void *ctx, int32_t t, int32_t n)
         }
 }
 
+/* -- bf16 prompts in blocks of 6 rows × 64 outputs, x read in place (step C4) --
+ *
+ * The register block of oneDNN's bf16 GEMM (brg_matmul:avx512_core_bf16,
+ * weights in panels of 64 outputs): BR rows of x × BV panels of 16 outputs
+ * in BR·BV = 24 registers. Per pair of k: BV loads of the weights' pairs
+ * and BR broadcasts of the rows' pairs, read straight from x (row-major,
+ * so a row's pair is 4 consecutive bytes): 10 loads per 24 VDPBF16PS,
+ * where the tiles above need 17 per 16 and x packed first. Each output is
+ * still one chain over the pairs in order of k, the same bits. */
+enum { BR = 6, BV = 4, BLOCKS_MIN_ROWS = 256 };
+
+__attribute__((target("avx512f,avx512bf16"), always_inline))
+static inline void block_rv(const job *j, int64_t r0, int64_t p0, const int R, const int V)
+{
+    const int64_t K = j->K, kp = j->kp, M = j->M, full = K / 2;
+    const uint16_t *x = (const uint16_t *)j->x->data + r0 * K;
+    const uint32_t *w = (const uint32_t *)j->wp + p0 * kp * PANEL;
+    __m512 acc[BR][BV];
+#pragma GCC unroll 6
+    for (int r = 0; r < R; r++)
+#pragma GCC unroll 4
+        for (int v = 0; v < V; v++)
+            acc[r][v] = _mm512_setzero_ps();
+    for (int64_t p = 0; p < kp; p++) {
+        __m512bh wv[BV];
+#pragma GCC unroll 4
+        for (int v = 0; v < V; v++)
+            wv[v] = (__m512bh)_mm512_load_si512(w + (v * kp + p) * PANEL);
+#pragma GCC unroll 6
+        for (int r = 0; r < R; r++) {
+            uint32_t xq;
+            if (p < full)
+                memcpy(&xq, x + r * K + 2 * p, sizeof xq);
+            else   /* K odd: the last pair is (K − 1, a zero), as dot_pairs */
+                xq = x[r * K + 2 * p];
+            const __m512bh xv = (__m512bh)_mm512_set1_epi32((int)xq);
+#pragma GCC unroll 4
+            for (int v = 0; v < V; v++)
+                acc[r][v] = _mm512_dpbf16_ps(acc[r][v], wv[v], xv);
+        }
+    }
+#pragma GCC unroll 6
+    for (int r = 0; r < R; r++)
+#pragma GCC unroll 4
+        for (int v = 0; v < V; v++)
+            ops_store16(j->out, (r0 + r) * M + (p0 + v) * PANEL, acc[r][v]);
+}
+
+/* block_rv with R and V constants, so that its accumulators stay in registers. */
+__attribute__((target("avx512f,avx512bf16")))
+static void block_any(const job *j, int64_t r0, int64_t p0, int R, int V)
+{
+#define BLOCK_CASE(r, v) \
+    case (r) * 8 + (v): \
+        block_rv(j, r0, p0, r, v); \
+        break;
+#define BLOCK_ROW(r) BLOCK_CASE(r, 1) BLOCK_CASE(r, 2) BLOCK_CASE(r, 3) BLOCK_CASE(r, 4)
+    switch (R * 8 + V) {
+        BLOCK_ROW(1) BLOCK_ROW(2) BLOCK_ROW(3) BLOCK_ROW(4) BLOCK_ROW(5) BLOCK_ROW(6)
+    default:
+        break;
+    }
+#undef BLOCK_ROW
+#undef BLOCK_CASE
+}
+
+/* Groups of row blocks whose rows of x fit GROUP_BYTES, and ranges of
+ * output blocks, for TASKS_PER_THREAD tasks per thread. */
+static void plan_blocks(job *j, ath_pool *pool)
+{
+    const int64_t threads = ath_pool_threads(pool);
+    j->rtiles = (j->N + BR - 1) / BR;
+    j->oblocks = (j->panels + BV - 1) / BV;
+    const int64_t want = threads > 1 ? threads * TASKS_PER_THREAD : 1;
+    j->g_rt = (int64_t)(GROUP_BYTES / (double)(BR * j->K * 2));
+    j->g_rt = j->g_rt < 1 ? 1 : j->g_rt;
+    j->g_n = (j->rtiles + j->g_rt - 1) / j->g_rt;
+    /* few blocks of outputs (a narrow weight): more groups of rows, so
+     * that every thread has a task; more than that would read the weights
+     * once more per group */
+    const int64_t g_min = (threads + j->oblocks - 1) / j->oblocks;
+    j->g_n = j->g_n < g_min ? g_min : j->g_n;
+    j->g_n = j->g_n > j->rtiles ? j->rtiles : j->g_n;
+    j->g_rt = (j->rtiles + j->g_n - 1) / j->g_n;   /* even groups */
+    j->g_n = (j->rtiles + j->g_rt - 1) / j->g_rt;
+    j->pg_n = (want + j->g_n - 1) / j->g_n;
+    j->pg_n = j->pg_n > j->oblocks ? j->oblocks : j->pg_n;
+}
+
+__attribute__((target("avx512f,avx512bf16")))
+static void blocks_task(void *ctx, int32_t t, int32_t n)
+{
+    (void)n;
+    const job *j = ctx;
+    const int64_t g = t % j->g_n, pg = t / j->g_n;
+    const int64_t rt0 = g * j->g_rt, rt1 = rt0 + j->g_rt < j->rtiles ? rt0 + j->g_rt : j->rtiles;
+    const int64_t ob0 = j->oblocks * pg / j->pg_n, ob1 = j->oblocks * (pg + 1) / j->pg_n;
+    for (int64_t ob = ob0; ob < ob1; ob++) {
+        const int64_t p0 = ob * BV, V = j->panels - p0 < BV ? j->panels - p0 : BV;
+        /* the next block's panels into L2, a share per block of rows: a
+         * short prompt reads every weight from memory once per call */
+        const int64_t pn = (ob + 1) * BV, vn = ob + 1 < ob1 ? (j->panels - pn < BV ? j->panels - pn : BV) : 0;
+        const char *next = (const char *)((const uint32_t *)j->wp + pn * j->kp * PANEL);
+        const int64_t lines = vn * j->kp, per = (lines + (rt1 - rt0) - 1) / (rt1 - rt0);
+        for (int64_t rt = rt0; rt < rt1; rt++) {
+            const int64_t r0 = rt * BR, R = j->N - r0 < BR ? j->N - r0 : BR;
+            for (int64_t l = (rt - rt0) * per; l < (rt - rt0 + 1) * per && l < lines; l++)
+                _mm_prefetch(next + l * 64, _MM_HINT_T1);
+            block_any(j, r0, p0, (int)R, (int)V);
+        }
+    }
+}
+
 /* Rows of x (fewer than TILE_MIN_ROWS) against blocks of 16 weight rows in
  * the checkpoint layout: per 16 pairs, the 16 rows' pairs transposed so that
  * register q holds pair q of the 16 outputs, then one VDPBF16PS per row of x
@@ -645,20 +761,37 @@ static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
     } else {
         if (!scratch || j->N < TILE_MIN_ROWS)
             return false;
-        j->tiles = (j->N + TILE - 1) / TILE;
         j->panels = j->M / PANEL;
-        const int64_t steps = pairs ? j->kp : j->K;   /* 4-byte values per row of a packed tile */
-        if (!j->xp_ready)
-            j->xp = ath_arena_alloc(scratch, (size_t)(j->tiles * steps * TILE) * 4, 64);
-        j->wp = j->wpk ? (void *)j->wpk : ath_arena_alloc(scratch, (size_t)(j->panels * steps * PANEL) * 4, 64);
-        if (!j->xp || !j->wp)
-            return false;
-        plan_groups(j, pool, steps * TILE * 4);
-        if (!j->xp_ready)
-            ath_pool_run(pool, tasks_for(j, pool, j->tiles), pairs ? pack_x_pairs_task : pack_x_task, j);
-        if (!j->wpk)
-            ath_pool_run(pool, tasks_for(j, pool, j->panels), pairs ? pack_w_pairs_task : pack_w_task, j);
-        ath_pool_run(pool, (int32_t)(j->groups * j->pgroups), pairs ? pairs_tiles_task : tiles_task, j);
+        if (pairs) {   /* bf16 prompts (C4): blocks of 6 rows × 64 outputs, x in place;
+                        * short prompts in tiles of 16 × 16, x packed */
+            j->wp = j->wpk ? (void *)j->wpk : ath_arena_alloc(scratch, (size_t)(j->panels * j->kp * PANEL) * 4, 64);
+            if (!j->wp)
+                return false;
+            if (!j->wpk)
+                ath_pool_run(pool, tasks_for(j, pool, j->panels), pack_w_pairs_task, j);
+            if (j->N >= BLOCKS_MIN_ROWS) {
+                plan_blocks(j, pool);
+                ath_pool_run(pool, (int32_t)(j->g_n * j->pg_n), blocks_task, j);
+            } else {
+                j->tiles = (j->N + TILE - 1) / TILE;
+                j->xp = ath_arena_alloc(scratch, (size_t)(j->tiles * j->kp * TILE) * 4, 64);
+                if (!j->xp)
+                    return false;
+                plan_groups(j, pool, j->kp * TILE * 4);
+                ath_pool_run(pool, tasks_for(j, pool, j->tiles), pack_x_pairs_task, j);
+                ath_pool_run(pool, (int32_t)(j->groups * j->pgroups), pairs_tiles_task, j);
+            }
+        } else {
+            j->tiles = (j->N + TILE - 1) / TILE;
+            j->xp = ath_arena_alloc(scratch, (size_t)(j->tiles * j->K * TILE) * 4, 64);
+            j->wp = ath_arena_alloc(scratch, (size_t)(j->panels * j->K * PANEL) * 4, 64);
+            if (!j->xp || !j->wp)
+                return false;
+            plan_groups(j, pool, j->K * TILE * 4);
+            ath_pool_run(pool, tasks_for(j, pool, j->tiles), pack_x_task, j);
+            ath_pool_run(pool, tasks_for(j, pool, j->panels), pack_w_task, j);
+            ath_pool_run(pool, (int32_t)(j->groups * j->pgroups), tiles_task, j);
+        }
     }
     if (j->M % 16)   /* the outputs past the last whole block of 16 */
         one_at_a_time(j, j->M - j->M % 16, j->M);
@@ -738,33 +871,6 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_te
             if (jobs[i].M % 16)
                 one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
         return ATH_OK;
-    }
-    /* a prompt in bf16 (step C4): x packed once for all n matmuls, which
-     * read the same x, instead of once per matmul */
-    bool tiles = scratch && n > 1 && ops_avx512_bf16();
-    for (int32_t i = 0; i < n && tiles; i++)
-        tiles = pairs_order(x, w[i].w) && jobs[i].N >= TILE_MIN_ROWS && jobs[i].M >= PANEL;
-    if (tiles) {
-        const ath_arena_pos mark0 = ath_arena_mark(scratch);
-        job *t0 = &jobs[0];
-        t0->tiles = (t0->N + TILE - 1) / TILE;
-        void *xp = ath_arena_alloc(scratch, (size_t)(t0->tiles * t0->kp * TILE) * 4, 64);
-        if (xp) {
-            t0->xp = xp;
-            ath_pool_run(pool, tasks_for(t0, pool, t0->tiles), pack_x_pairs_task, t0);
-            for (int32_t i = 0; i < n; i++) {
-                jobs[i].xp = xp;
-                jobs[i].xp_ready = true;
-                const ath_arena_pos mark = ath_arena_mark(scratch);
-                const bool ran = run_vector(&jobs[i], pool, scratch);
-                ath_arena_reset(scratch, mark);
-                if (!ran)   /* not expected: the checks above are run_vector's */
-                    ATH_CHECK(ath_matmul_fast_w(x, &w[i], out[i], pool, scratch));
-            }
-            ath_arena_reset(scratch, mark0);
-            return ATH_OK;
-        }
-        ath_arena_reset(scratch, mark0);
     }
 #endif
     for (int32_t i = 0; i < n; i++)
