@@ -280,12 +280,15 @@ static void ngram_constants(const ath_qwen4_config *c, int32_t index, ath_qwen4_
  * computes from the config). */
 static ath_status check_i64(const ath_param *p, const int64_t *want, int32_t n)
 {
-    const int64_t *got = p->t.data;
-    for (int32_t i = 0; i < n; i++)
-        if (p->t.dtype != ATH_DTYPE_I64 || got[i] != want[i]) {
+    for (int32_t i = 0; i < n; i++) {
+        int64_t got = 0;
+        if (p->t.dtype == ATH_DTYPE_I64)
+            memcpy(&got, (const char *)p->t.data + 8 * (size_t)i, sizeof got);   /* may be unaligned */
+        if (p->t.dtype != ATH_DTYPE_I64 || got != want[i]) {
             ath_log(ATH_LOG_ERROR, "qwen4: %s[%d] differs from the value config.json implies", p->name, i);
             return ATH_ERR_FORMAT;
         }
+    }
     return ATH_OK;
 }
 

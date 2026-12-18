@@ -59,8 +59,13 @@ class Checkpoint:
     """The FP8 checkpoint's tensors by name, from its shards."""
 
     def __init__(self, model_dir):
-        with open(os.path.join(model_dir, "model.safetensors.index.json")) as f:
-            self.where = json.load(f)["weight_map"]
+        index = os.path.join(model_dir, "model.safetensors.index.json")
+        if os.path.exists(index):
+            with open(index) as f:
+                self.where = json.load(f)["weight_map"]
+        else:   # one file (the tests' tiny checkpoints)
+            with safe_open(os.path.join(model_dir, "model.safetensors"), framework="pt") as f:
+                self.where = {k: "model.safetensors" for k in f.keys()}
         self.dir = model_dir
         self.files = {}
 
@@ -105,6 +110,7 @@ class Fp8Rows(torch.nn.Module):
         stem = f"{PREFIX}layers.{layer}.ple.ple_embedding.ngram_embedding."
         self.ck, self.stem, self.parts, self.shard_rows = ck, stem, parts, shard_rows
         self.scale = ck.get(stem + "weight_scale").to(dtype)
+        self.weight = torch.empty(0)   # the reference reads weight.device
 
     def forward(self, ids):
         flat = ids.reshape(-1).tolist()
@@ -186,7 +192,7 @@ def build_model(cfg, ck, dtype):
         "input_mix_weight_down.weight": ck.get(PREFIX + "hyper_connection_mixer.input_mix_weight_down.weight").to(dtype),
         "input_mix_weight_up.weight": ck.get(PREFIX + "hyper_connection_mixer.input_mix_weight_up.weight").to(dtype),
     })
-    model.hyper_connection_mixer = mixer
+    model.hyper_connection_mixer = mixer.to(dtype)
     model.rotary_emb = ref.Qwen4MoeTextRotaryEmbedding(config=cfg)
     model.layers = torch.nn.ModuleList([LazyLayer(cfg, i, ck, dtype, keep_f32=True)
                                         for i in range(cfg.num_hidden_layers)])
@@ -234,6 +240,7 @@ def main():
     ap.add_argument("--decode", type=int, default=DECODE_STEPS)
     ap.add_argument("--tokenizer", default="models/Qwen3.5-0.8B/tokenizer.json",
                     help="a tokenizer.json of the Qwen3.5 vocabulary")
+    ap.add_argument("--ids", help="the prompt as comma-separated token ids, instead of the chat prompt")
     args = ap.parse_args()
     with open(os.path.join(args.model_dir, "config.json")) as f:
         config = json.load(f)
@@ -244,9 +251,11 @@ def main():
     ck = Checkpoint(args.model_dir)
     torch.set_num_threads(os.cpu_count())
 
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(args.tokenizer)
-    prompt = tok.encode(PROMPT, add_special_tokens=False).ids
+    if args.ids:
+        prompt = [int(t) for t in args.ids.split(",")]
+    else:
+        from tokenizers import Tokenizer
+        prompt = Tokenizer.from_file(args.tokenizer).encode(PROMPT, add_special_tokens=False).ids
     print("bf16 run (greedy decode tokens)", flush=True)
     l16, r16, f16, decode = run(cfg, ck, torch.bfloat16, prompt, None, args.decode)
     print("f32 run (the same tokens)", flush=True)

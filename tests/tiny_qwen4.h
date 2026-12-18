@@ -11,8 +11,8 @@
  * The dimensions: hidden 16, 2 branches of the residual, 4 layers (3 Gated
  * DeltaNet, 1 attention), attention 2 heads of 8 over 1 KV head (RoPE on 4
  * dimensions), an indexer of 2 heads of 8 with groups of 2 and a budget of
- * 64 tokens (dense for every test), 4 experts of width 6 with 2 chosen, a
- * shared expert of 6, n-gram embeddings at layer 1 (bigrams and trigrams, 2
+ * 64 tokens (dense for every test), 4 experts of width 8 with 2 chosen, a
+ * shared expert of 8, n-gram embeddings at layer 1 (bigrams and trigrams, 2
  * tables each, rows of 4), vocabulary 32 with eos 31.
  */
 #ifndef ATH_TEST_TINY_QWEN4_H
@@ -32,7 +32,7 @@ enum {
     Q4_H = 16, Q4_HC = 2, Q4_RANK = 8, Q4_LAYERS = 4, Q4_V = 32, Q4_EOS = 31,
     Q4_NH = 2, Q4_NKV = 1, Q4_HD = 8, Q4_IXH = 2, Q4_IXD = 8, Q4_IXR = 2, Q4_IXB = 64,
     Q4_LK = 2, Q4_LV = 4, Q4_DK = 4, Q4_DV = 4, Q4_K = 4,
-    Q4_E = 4, Q4_TOPK = 2, Q4_IE = 6, Q4_IS = 6, Q4_BLOCK = 4,
+    Q4_E = 4, Q4_TOPK = 2, Q4_IE = 8, Q4_IS = 8, Q4_BLOCK = 4,
     Q4_PLE_LAYER = 1, Q4_PLE_DIM = 16, Q4_PLE_CONV = 4, Q4_NGRAM = 3, Q4_HPN = 2, Q4_NG_BASE = 50,
     Q4_NG_DIV = 8, Q4_NG_PARTS = 2, Q4_SEED = 1234
 };
@@ -155,6 +155,16 @@ static inline void q4_tensors(q4_ckpt *k, const q4_ngram *g)
 {
     const int64_t HCH = (int64_t)Q4_HC * Q4_H, key = Q4_LK * Q4_DK, val = Q4_LV * Q4_DV, conv = 2 * key + val;
     const int heads = (Q4_NGRAM - 1) * Q4_HPN;
+    {   /* the I64 buffers first: the data section stays aligned for them */
+        const int l = Q4_PLE_LAYER;
+        char name[192];
+        snprintf(name, sizeof name, "model.language_model.layers.%d.ple.ple_embedding.layer_multipliers", l);
+        q4_tensor(k, Q4_I64, g->mult, name, 1, Q4_NGRAM, 0, 0);
+        snprintf(name, sizeof name, "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_vocab_sizes", l);
+        q4_tensor(k, Q4_I64, g->size, name, 1, heads, 0, 0);
+        snprintf(name, sizeof name, "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_offsets", l);
+        q4_tensor(k, Q4_I64, g->offset, name, 1, heads, 0, 0);
+    }
     q4_tensor(k, Q4_BF16, NULL, "model.language_model.embed_tokens.weight", 2, Q4_V, Q4_H, 0);
     q4_tensor(k, Q4_BF16, NULL, "lm_head.weight", 2, Q4_V, Q4_H, 0);
     q4_hc(k, "model.language_model.hyper_connection_mixer", false);
@@ -206,13 +216,6 @@ static inline void q4_tensors(q4_ckpt *k, const q4_ngram *g)
                 q4_layer(k, l, name, Q4_F8, 2, g->rows / Q4_NG_PARTS, Q4_PLE_DIM / heads, 0);
             }
             q4_layer(k, l, "ple.ple_embedding.ngram_embedding.weight_scale", Q4_F32, 1, 1, 0, 0);
-            char name[192];
-            snprintf(name, sizeof name, "model.language_model.layers.%d.ple.ple_embedding.layer_multipliers", l);
-            q4_tensor(k, Q4_I64, g->mult, name, 1, Q4_NGRAM, 0, 0);
-            snprintf(name, sizeof name, "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_vocab_sizes", l);
-            q4_tensor(k, Q4_I64, g->size, name, 1, heads, 0, 0);
-            snprintf(name, sizeof name, "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_offsets", l);
-            q4_tensor(k, Q4_I64, g->offset, name, 1, heads, 0, 0);
             q4_layer(k, l, "ple.key_proj.weight", Q4_BF16, 2, HCH, Q4_PLE_DIM, 0);
             q4_layer(k, l, "ple.value_proj.weight", Q4_BF16, 2, Q4_H, Q4_PLE_DIM, 0);
             q4_layer(k, l, "ple.norm_key.weight", Q4_BF16, 1, HCH, 0, 0);

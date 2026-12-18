@@ -260,7 +260,7 @@ static const char *golden4_dir(void)
 ATH_TEST(qwen4_real_golden)
 {
     char p[1024], gp[1024];
-    if (ath_path_join(p, sizeof p, qwen4_dir(), "model.safetensors.index.json") != ATH_OK || !ath_file_exists(p) ||
+    if (ath_path_join(p, sizeof p, qwen4_dir(), "config.json") != ATH_OK || !ath_file_exists(p) ||
         ath_path_join(gp, sizeof gp, golden4_dir(), "golden.safetensors") != ATH_OK || !ath_file_exists(gp))
         ATH_SKIP("no Qwen4 checkpoint or golden data (ATH_QWEN4_DIR, ATH_QWEN4_GOLDEN_DIR)");
     ath_arena a, scratch;
