@@ -90,9 +90,36 @@ static void l2norm_rows(const void *ctx, int64_t r0, int64_t r1)
 }
 
 /* The _fast versions run these on AVX-512 (simd.h): the statistic as in
- * the reference (one chain per row, inv_rms), then 16 elements per register
- * with the scalar loop's operations in its order; the same bits. */
+ * the reference (one chain per row), then 16 elements per register with the
+ * scalar loop's operations in its order; the same bits. Since step C4 the
+ * statistic of 16 rows runs at once, one row per lane (inv_rms16): a row's
+ * chain alone waited on every addition, about 5 cycles per element. */
 #ifdef OPS_HAVE_AVX512
+/* inv[l] = inv_rms of row r0 + l for l < nr (at most 16), D a multiple of
+ * 16: per 16 elements, the 16 rows' elements transposed in registers so
+ * that lane l adds row l's squares in order of i. sqrt and the division are
+ * correctly rounded in both, so the lanes give inv_rms's bits. */
+__attribute__((target("avx512f")))
+static void inv_rms16(const ath_tensor *x, int64_t r0, int64_t nr, int64_t D, float div, float eps, float *inv)
+{
+    __m512 ss = _mm512_setzero_ps();
+    for (int64_t i = 0; i < D; i += 16) {
+        __m512 v[16];
+        for (int64_t l = 0; l < 16; l++)
+            v[l] = l < nr ? ops_load16(x, (r0 + l) * D + i) : _mm512_setzero_ps();
+        ops_transpose16(v);
+        for (int k = 0; k < 16; k++)
+            ss = _mm512_add_ps(ss, _mm512_mul_ps(v[k], v[k]));
+    }
+    const __m512 r = _mm512_div_ps(_mm512_set1_ps(1.0f),
+                                   _mm512_sqrt_ps(_mm512_add_ps(_mm512_div_ps(ss, _mm512_set1_ps(div)),
+                                                                _mm512_set1_ps(eps))));
+    _Alignas(64) float all[16];
+    _mm512_store_ps(all, r);
+    for (int64_t l = 0; l < nr; l++)
+        inv[l] = all[l];
+}
+
 /* v rounded to bf16 and back, as ath_round_to(ATH_DTYPE_BF16, v). */
 __attribute__((target("avx512f"), always_inline))
 static inline __m512 round_bf16(__m512 v)
@@ -116,8 +143,11 @@ static void rmsnorm_rows16(const void *ctx, int64_t r0, int64_t r1)
         return;
     }
     const __m512 off = _mm512_set1_ps(n->w_offset);
+    float invs[16];
     for (int64_t r = r0; r < r1; r++) {
-        const __m512 inv = _mm512_set1_ps(inv_rms(n->x, r * D, D, (float)D, n->eps));
+        if ((r - r0) % 16 == 0)
+            inv_rms16(n->x, r, r1 - r < 16 ? r1 - r : 16, D, (float)D, n->eps, invs);
+        const __m512 inv = _mm512_set1_ps(invs[(r - r0) % 16]);
         for (int64_t i = 0; i < D; i += 16)
             ops_store16(n->out, r * D + i,
                         _mm512_mul_ps(_mm512_mul_ps(ops_load16(n->x, r * D + i), inv),
@@ -137,8 +167,11 @@ static void rmsnorm_gated_rows16(const void *ctx, int64_t r0, int64_t r1)
     const bool bf16 = n->x->dtype == ATH_DTYPE_BF16;
     const __m512 one = _mm512_set1_ps(1.0f);
     const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    float invs[16];
     for (int64_t r = r0; r < r1; r++) {
-        const __m512 inv = _mm512_set1_ps(inv_rms(n->x, r * D, D, (float)D, n->eps));
+        if ((r - r0) % 16 == 0)
+            inv_rms16(n->x, r, r1 - r < 16 ? r1 - r : 16, D, (float)D, n->eps, invs);
+        const __m512 inv = _mm512_set1_ps(invs[(r - r0) % 16]);
         for (int64_t i = 0; i < D; i += 16) {
             const int64_t e = r * D + i;
             __m512 v = _mm512_mul_ps(ops_load16(n->x, e), inv);
@@ -161,8 +194,11 @@ static void l2norm_rows16(const void *ctx, int64_t r0, int64_t r1)
         l2norm_rows(ctx, r0, r1);
         return;
     }
+    float invs[16];
     for (int64_t r = r0; r < r1; r++) {
-        const __m512 inv = _mm512_set1_ps(inv_rms(n->x, r * D, D, 1.0f, n->eps));
+        if ((r - r0) % 16 == 0)
+            inv_rms16(n->x, r, r1 - r < 16 ? r1 - r : 16, D, 1.0f, n->eps, invs);
+        const __m512 inv = _mm512_set1_ps(invs[(r - r0) % 16]);
         for (int64_t i = 0; i < D; i += 16)
             ops_store16(n->out, r * D + i, _mm512_mul_ps(ops_load16(n->x, r * D + i), inv));
     }

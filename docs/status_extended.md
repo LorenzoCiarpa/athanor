@@ -1175,6 +1175,16 @@ What was implemented:
 - One query at a time read the chunk's 256 values of 1 KiB from L2 once per query; with 4 queries per block each value read serves 4 accumulators. The loops over queries and registers are unrolled by pragma: without it GCC kept the 16 accumulators in memory and the block ran slower than before (481 ms).
 - Query l of a group sees the fewest keys; the keys up to its last run as a block for the 4, then queries l + 1 … l + 3 add their next keys alone. Every accumulator adds its keys in order, so the bits are the reference's (`attn_fast_same_bits`: partial query blocks, dv of 16, 48, 64, 128, 256, several chunks of keys).
 
+#### C4.7 Faster row-wise ops
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/norm.c` | Changed | `inv_rms16`: the statistic of 16 rows, one row per lane; the three vector norms take it per group of 16 rows of their range |
+
+What was implemented:
+
+- The statistic is a sum of squares in order of the row's elements, one chain of additions per row, as in the reference. One row at a time it waited on every addition. With 16 rows in the 16 lanes (the rows' blocks of 16 elements transposed in registers), the 16 chains advance together, each in its row's order; sqrt and the division are correctly rounded in scalar and vector code, so the bits are the same.
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).
