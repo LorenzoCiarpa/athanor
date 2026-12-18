@@ -98,3 +98,32 @@ Every commit keeps the references' bits: the op tests, `test_golden`, `test_forw
 
 - **The matmul is now most of a short prompt**: about 70 % at 512 tokens. Its tiles run at about 1.65 VDPBF16PS per cycle on each of 8 cores at about 4.75 GHz (about 4 TFLOP/s), against the 2 per cycle the CPU issues; on one core the same kernel reaches about 1.8. vLLM's whole 512-token prefill (about 170 ms in run2) is barely more than athanor's matmuls alone, so its GEMM (oneDNN, weights packed at load) is faster than athanor's.
 - **Measured and dropped**: other tile shapes (2 panels × 8 rows, the broadcast as the instruction's memory operand), a prefetch of the next weight panel, the panel and tile loops swapped, a prompt fed in pieces of 512 to 2048 tokens. None changed the time. A first microbenchmark of the tile kernel seemed to run at twice athanor's rate; GCC had removed one of its two kernel calls per iteration (they wrote the same outputs), and with distinct outputs the rates matched.
+
+## run3 (2026-12-18 18:39, athanor `a82b05f`)
+
+After task C4.10 (the matmul in blocks of 6 rows × 64 outputs, the pool spinning in long prompts) and C4.11 (attention in the order of the bf16 dot product, a numerics change under invariant 6: mean KL 1.907e-04 → 2.129e-04). A quieter machine than run2 (load average about 1.5 at the start).
+
+| Test | athanor | llama.cpp | vLLM |
+| --- | --- | --- | --- |
+| pp128 | **2159** | 1574 | 2113 |
+| pp512 | 3003 | 1772 | **3078** |
+| pp4096 | **2904** | 1568 | 2617 |
+| tg64@d0 | **38.3** | 37.9 | 31.8 |
+| tg64@d4096 | 35.8 | **35.9** | 31.6 |
+
+vLLM's own numbers vary by about ±5 % between sessions (pp512 2861, 2947 and 3078 in run1 to run3), so at 512 tokens the two are within that spread; at 4096 tokens athanor is 11 % ahead, at 128 2 %. Decode is level with llama.cpp at its best setting (7 threads).
+
+### The GEMM against vLLM's (`tools/dev/gemm_bench.c`, `gemm_bench_vllm.py`)
+
+The model's six matmul shapes, 8 threads, an idle machine, TFLOP/s:
+
+| Shape (M × K) | athanor 16 × 16 tiles, 512 rows | oneDNN, 512 rows | athanor 16 × 16, 4096 | oneDNN, 4096 |
+| --- | --- | --- | --- | --- |
+| 2048 × 1024 | 3.51 | 4.79 | 3.86 | 4.68 |
+| 3584 × 1024 | 3.77 | 4.77 | 3.78 | 4.60 |
+| 1024 × 3584 | 3.72 | 4.62 | 3.79 | 4.57 |
+| 1024 × 2048 | 3.69 | 4.65 | 3.90 | 4.57 |
+| 4096 × 1024 | 3.70 | 4.70 | 3.92 | 3.95 |
+| 512 × 1024 | 3.77 | 4.63 | 3.95 | 4.70 |
+
+One thread: oneDNN 0.64 TFLOP/s, athanor's tiles 0.57, the blocks of C4.10 0.63. Summed over the six shapes, in one session: tiles 4.38 and 34.1 ms at 512 and 4096 rows, blocks 4.05 and 30.3, oneDNN 3.54 and 30.1; with the pool spinning the blocks reached 3.62 ms at 512 rows.

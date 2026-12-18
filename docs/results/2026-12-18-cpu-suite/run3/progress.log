@@ -1,0 +1,7 @@
+18:39:06 start
+18:39:38 athanor exit 0, 22 s
+18:40:00 llama.cpp pp exit 0, 12 s
+18:40:24 llama.cpp tg exit 0, 14 s
+18:41:11 vLLM pp exit 0, 37 s
+18:42:16 vLLM tg exit 0, 55 s
+18:42:16 done
