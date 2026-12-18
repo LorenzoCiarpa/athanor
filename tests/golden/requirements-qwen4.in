@@ -1,0 +1,8 @@
+# Golden-data environment for Qwen4-35B-A3B (step C9 of the cpu-only line;
+# development only). The reference is transformers at a pinned commit of its
+# main branch: no release has models/qwen4_moe yet (5.26.0.dev0).
+# Compile the lock with:
+#   uv pip compile requirements-qwen4.in -o requirements-qwen4.txt --index-strategy unsafe-best-match
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+transformers @ https://github.com/huggingface/transformers/archive/71c2a8c1ddbffc2890ce51e6bc019d86a9d6f405.tar.gz

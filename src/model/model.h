@@ -65,6 +65,9 @@ const char *ath_role_name(ath_role r);
                                    * pipelines on the text path skip it, an export copies it
                                    * unchanged. Role other, layer -1, expert -1; it belongs
                                    * to exactly one ignored group                          */
+#define ATH_P_SCALE          32u  /* the scales of the quantized param bound just before it
+                                   * (an FP8 checkpoint's blocks, step C9): read with that
+                                   * param, never a weight on its own; role other            */
 #define ATH_P_DRAFT          16u  /* part of the draft head (multi-token prediction, step C6,
                                    * from step 13 on main): read by ath_model_draft, never by
                                    * the forward pass; its layer index counts on from the
@@ -115,6 +118,8 @@ typedef enum {
     ATH_STATE_HIDDEN,      /* the draft head's input waiting for the next token: the
                             * main model's output at n_past − 1 (step C6); fixed
                             * size (hidden_size); activation dtype                   */
+    ATH_STATE_IDS,         /* the last token ids a layer reads (Qwen4's n-grams, step
+                            * C9); fixed size; int32                                 */
     ATH_STATE_KIND_COUNT
 } ath_state_kind;
 

@@ -15,7 +15,7 @@
 /* Buffers start on a cache line, which also satisfies every element type. */
 #define STATE_ALIGN 64
 
-static const char *const kind_names[] = {"kv", "conv", "recurrent", "hidden"};
+static const char *const kind_names[] = {"kv", "conv", "recurrent", "hidden", "ids"};
 _Static_assert(ATH_ARRAY_LEN(kind_names) == ATH_STATE_KIND_COUNT, "one name per state kind");
 
 const char *ath_state_kind_name(ath_state_kind k)
@@ -29,10 +29,12 @@ static bool act_ok(ath_dtype act)
 }
 
 /* Bytes of one buffer: the recurrent state is fp32 (it accumulates every
- * token of the sequence), the others hold activations. */
+ * token of the sequence), token ids int32, the others hold activations. */
 static ath_status spec_bytes(const ath_state_spec *sp, ath_dtype act, int32_t capacity, size_t *out)
 {
-    const ath_dtype dt = sp->kind == ATH_STATE_RECURRENT ? ATH_DTYPE_F32 : act;
+    const ath_dtype dt = sp->kind == ATH_STATE_RECURRENT ? ATH_DTYPE_F32
+                       : sp->kind == ATH_STATE_IDS     ? ATH_DTYPE_I32
+                                                       : act;
     if (sp->fixed < 0 || sp->per_token < 0 || capacity < 0)
         return ATH_ERR_RANGE;
     const uint64_t es = ath_dtype_size(dt), cap = (uint64_t)capacity;

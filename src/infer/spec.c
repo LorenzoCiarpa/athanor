@@ -7,7 +7,9 @@
 static size_t buf_bytes(const ath_model *m, const ath_state *s, uint32_t i)
 {
     const ath_state_spec *sp = &m->states[i];
-    const size_t es = ath_dtype_size(sp->kind == ATH_STATE_RECURRENT ? ATH_DTYPE_F32 : s->act);
+    const size_t es = ath_dtype_size(sp->kind == ATH_STATE_RECURRENT ? ATH_DTYPE_F32
+                                     : sp->kind == ATH_STATE_IDS     ? ATH_DTYPE_I32
+                                                                     : s->act);
     return (size_t)(sp->fixed + sp->per_token * s->capacity) * es;
 }
 

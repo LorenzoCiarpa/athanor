@@ -8,7 +8,7 @@
 #   make DEBUG=1    -O0 -g, ATH_ASSERT enabled, address and UB sanitizers
 #   make clean
 
-FAMILIES ?= qwen35
+FAMILIES ?= qwen35 qwen4
 # Checkpoint and golden data used by the tests that need them (skipped if absent).
 ATH_MODEL_DIR  ?= models/Qwen3.5-0.8B
 ATH_GOLDEN_DIR ?= tests/golden/data/qwen35-0.8b

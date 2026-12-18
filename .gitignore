@@ -8,3 +8,4 @@ tests/golden/data/
 docs/results/raw/
 __pycache__/
 .venv/
+.venv-qwen4/
