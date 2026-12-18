@@ -42,3 +42,59 @@ What the numbers mean:
 
 - **Decode.** A token reads 1505 MB of weights (layers 996 MB, lm_head 509 MB). The lm_head runs at 59 GB/s, the layers' matmuls at 51 GB/s; the machine streams 62.7 GB/s. Everything else takes 1.7 ms per token at d0. At d4096 attention reads 50 MB of keys and values in 2.1 ms (24 GB/s), and the layers' matmuls take 1.5 ms more than at d0.
 - **Prefill.** The tiles of the matmul run at 3.9 TFLOP/s on 8 cores (about 1.0 GFLOP per token). Gated DeltaNet's recurrence runs at about 0.36 TFLOP/s (about 38 MFLOP per token), and attention at about 1.0 TFLOP/s at 4096 tokens. Everything but the matmul is 35 % of a 512-token prefill and 50 % of a 4096-token one.
+
+## run2 (2026-12-18 17:43, athanor `99a09c3`, step C4's code)
+
+The same suite after tasks C4.2 to C4.8. The machine was not idle: a browser used about one core, and the load average was about 4 during the run, so every engine's numbers vary more than in run1 (athanor's pp512 ranged from 2608 to 2723, vLLM's pp4096 from 2270 to 2545). Compare within the session.
+
+| Test | athanor | llama.cpp | vLLM |
+| --- | --- | --- | --- |
+| pp128 | **2210** | 1499 | 2085 |
+| pp512 | 2632 | 1818 | **2947** |
+| pp4096 | 2272 | 1505 | **2388** |
+| tg64@d0 | 34.8 (min 30.8, max 37.6) | **37.5** | 32.0 |
+| tg64@d4096 | 34.8 | **35.7** | 31.3 |
+
+Wall time: athanor 25 s; llama.cpp 12 + 14 s; vLLM 37 + 54 s, of which 24 + 24 s start-up.
+
+A profile right after (`run2/athanor_profile.txt`, same load) put athanor at 2654 and 2403 tokens/s at 512 and 4096 tokens and decoding at 38.2 and 34.9 tokens/s. On a quieter machine during the step's A/B checks athanor prefilled about 2750 tokens/s at 512 tokens and 2390 at 4096.
+
+### Against run1
+
+| Test | athanor run1 | athanor run2 | vLLM run1 | vLLM run2 |
+| --- | --- | --- | --- | --- |
+| pp128 | 1396 | 2210 | 2084 | 2085 |
+| pp512 | 1934 | 2632 | 2861 | 2947 |
+| pp4096 | 1791 | 2272 | 2496 | 2388 |
+| tg64@d0 | 34.3 | 34.8 (38.2 in the profile run) | 28.2 | 32.0 |
+| tg64@d4096 | 31.3 | 34.8 | 27.1 | 31.3 |
+
+### How the prefill got there (A/B against the previous commit, alternating the binaries)
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `b4ed658` | Gated DeltaNet: 4 column blocks per task on a private copy of the state | recurrence 54 → 17 ms at 512 tokens, 429 → 142 ms at 4096; pp512 +14 %, pp4096 +14 % |
+| `1b8119b` | matmul weights packed once (`ath_model_prepare`) | pp128 +30 %, pp512 +7 %, pp4096 +5 %; decode 34.2 → 38.0 tokens/s at d0, 33.2 → 35.2 at d4096 |
+| `f0e677f` | convolution by tokens; column copies on the pool | at 4096 tokens convolution 90 → 54 ms, rest 62 → 56 ms |
+| `8ef8908` | attention's weighted values 4 queries at a time | attention 417 → 250 ms at 4096 tokens (pp4096 about +9 %) |
+| `d7a96c7` | the norms' statistic 16 rows at a time | norms 100 → 76 ms at 4096 tokens, 9.8 → 5.9 ms at 512 |
+| `5d0cc57` | x packed once per input of `ath_matmul_fast_n`; q, k, v without copies | pp512 about +1 %; rest 56 → 14 ms at 4096 tokens |
+
+Every commit keeps the references' bits: the op tests, `test_golden`, `test_forward` (mean KL 1.907e-04) and the md5 of a greedy `athanor chat` on a 635-token prompt (`36b52865…`) with and without `ATH_NO_AVX512=1`.
+
+### Where the time goes now (profile run, milliseconds per call)
+
+| Part | pp512 | pp4096 | decode d0 | decode d4096 |
+| --- | --- | --- | --- | --- |
+| matmul | 148.3 | 1106.8 | 17.02 | 17.41 |
+| head | 8.8 | 9.1 | 8.19 | 8.25 |
+| attention | 7.0 | 251.2 | 0.10 | 1.66 |
+| recurrence | 17.9 | 140.2 | 0.51 | 0.53 |
+| conv | 6.3 | 52.3 | 0.33 | 0.34 |
+| norm | 8.6 | 83.0 | 0.15 | 0.17 |
+| elementwise | 11.4 | 63.7 | 0.09 | 0.10 |
+| rest | 2.2 | 13.9 | 0.03 | 0.06 |
+| total | 210.4 | 1720.4 | 26.41 | 28.51 |
+
+- **The matmul is now most of a short prompt**: about 70 % at 512 tokens. Its tiles run at about 1.65 VDPBF16PS per cycle on each of 8 cores at about 4.75 GHz (about 4 TFLOP/s), against the 2 per cycle the CPU issues; on one core the same kernel reaches about 1.8. vLLM's whole 512-token prefill (about 170 ms in run2) is barely more than athanor's matmuls alone, so its GEMM (oneDNN, weights packed at load) is faster than athanor's.
+- **Measured and dropped**: other tile shapes (2 panels × 8 rows, the broadcast as the instruction's memory operand), a prefetch of the next weight panel, the panel and tile loops swapped, a prompt fed in pieces of 512 to 2048 tokens. None changed the time. A first microbenchmark of the tile kernel seemed to run at twice athanor's rate; GCC had removed one of its two kernel calls per iteration (they wrote the same outputs), and with distinct outputs the rates matched.

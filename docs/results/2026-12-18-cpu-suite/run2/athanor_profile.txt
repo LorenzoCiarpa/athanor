@@ -1,0 +1,10 @@
+athanor bench: qwen35 on the CPU, 8 threads, bf16 activations, context 4161, 3 runs after 1 warm-up
+pp512              2654.0 tok/s  (min 1957.3, max 2745.6)  TTFT 193.0 ms
+  ms per call (4 calls): matmul 148.253, head 8.848, attention 6.990, recurrence 17.869, conv 6.315, norm 8.604, elementwise 11.358, rest 2.186, total 210.424
+pp4096             2403.0 tok/s  (min 2401.8, max 2410.3)  TTFT 1704.7 ms
+  ms per call (4 calls): matmul 1106.847, head 9.105, attention 251.249, recurrence 140.249, conv 52.316, norm 83.048, elementwise 63.693, rest 13.852, total 1720.360
+tg64@d0              38.2 tok/s  (min 38.1, max 38.2)  26.193 ms/token
+  ms per call (256 calls): matmul 17.024, head 8.187, attention 0.097, recurrence 0.508, conv 0.327, norm 0.151, elementwise 0.085, rest 0.034, total 26.414
+tg64@d4096           34.9 tok/s  (min 34.4, max 35.3)  28.644 ms/token
+  ms per call (256 calls): matmul 17.409, head 8.251, attention 1.655, recurrence 0.528, conv 0.335, norm 0.169, elementwise 0.104, rest 0.056, total 28.507
+report: docs/results/2026-12-18-cpu-suite/run2/athanor_profile.json

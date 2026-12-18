@@ -20,7 +20,7 @@ Goal: athanor's CPU prefill faster than vLLM's, the fastest of the engines on th
 - [x] **C4.6 The convolution by tokens.** A prompt's convolution in tasks of tokens over whole rows instead of tasks of 16 channels over every token; the copies of q, k, v (and of the query and gate of attention) on the pool. A/B at 4096 tokens: convolution 90 → 54 ms, the rest 62 → 56 ms; at 512, 12 → 8 ms together.
 - [x] **C4.7 Faster row-wise ops and fewer copies.** Planned: norms, SwiGLU and adds fused into their neighbours where that saves a pass over memory. Done: the statistic of the three norms 16 rows at a time, one row per lane (a row's chain of additions alone took about 5 cycles per element); norms at 4096 tokens 100 → 76 ms, at 512 9.8 → 5.9 ms. Gated DeltaNet's q, k and v computed apart (three row ranges of `qkv_proj`, three convolutions on their parts of the conv state), so the 2.2 GB of copies of a 4096-token prompt are gone: the profile's rest 56 → 14 ms. Not done: the fusions of adds into norms and of SwiGLU into the down projection's packing (each a pass over memory, estimated at 1 to 2 %), and the copy of attention's query and gate (about 10 ms at 4096 tokens). Feeding a 4096-token prompt in pieces of 512 to 2048 tokens, which keeps a layer's tensors in L3, gave the same total.
 - [x] **C4.8 Prompt attention.** A cycle count per pass showed the weighted values at 70 % of a prompt's attention: each of 16 queries read the chunk's values from L2 on its own. They now run 4 queries × 64 dimensions per block of registers over the keys all 4 see, then the causal diagonal per query, each query's keys still in order. At 4096 tokens attention 417 → 250 ms.
-- [ ] **C4.9 Report and documentation.** The suite at the end of the step; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+- [ ] **C4.9 Report and documentation.** Interim report written (`docs/results/2026-12-18-cpu-suite/`, run2); the step stays open until the gate is decided. The suite at the end of the step; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
 ### Acceptance criteria
 
@@ -30,6 +30,18 @@ Goal: athanor's CPU prefill faster than vLLM's, the fastest of the engines on th
 4. Decode no slower than at the end of step C3, measured in the same session.
 5. `make test` green with zero warnings, also with `DEBUG=1`; the pool and op tests clean under ThreadSanitizer; `ldd` unchanged.
 6. Documentation listed in C4.9 updated.
+
+State on 2026-12-18 (run2 of the suite, a loaded machine; report `docs/results/2026-12-18-cpu-suite/`), tokens/s:
+
+| Test | end of C3 (run1) | now (run2) | llama.cpp (run2) | vLLM (run2) |
+| --- | --- | --- | --- | --- |
+| pp128 | 1396 | 2210 | 1499 | 2085 |
+| pp512 | 1934 | 2632 | 1818 | 2947 |
+| pp4096 | 1791 | 2272 | 1505 | 2388 |
+| tg64@d0 | 34.3 | 34.8 (38.2 in a profile run right after) | 37.5 | 32.0 |
+| tg64@d4096 | 31.3 | 34.8 | 35.7 | 31.3 |
+
+Criteria 1, 2, 4 and 5 hold after every commit. Criterion 3 is not met: athanor passes vLLM at 128 tokens and stays 4 to 11 % below it at 512 and 4096 tokens. At 512 tokens most of the gap is the matmul (about 70 % of the prefill, at about 82 % of the CPU's bf16 rate on 8 cores); at 4096, attention (251 ms) and the recurrence (140 ms) keep the references' fp32 order. The two changes left that the maintainer named for after the step, attention with VDPBF16PS and a chunked Gated DeltaNet, change the numerics (invariant 6).
 
 ## Completed steps
 
@@ -520,3 +532,4 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - The branch `c2-cpu-bench` was moved back to the end of step C2 (`aaa31ee`) after the decode commits had been made on it; they are on `c3-cpu-decode`. Nothing was pushed.
 - 2026-12-18: the CPU suite (`tools/dev/cpu_suite.sh`) at the end of step C3, the three engines one at a time on Qwen3.5-0.8B: prefill 1934 and 1791 tokens/s at 512 and 4096 tokens against vLLM's 2861 and 2496 and llama.cpp's 1691 and 1366; decode 34.3 and 31.3 at 0 and 4096 tokens of context against llama.cpp's 36.5 and 35.3 and vLLM's 28.2 and 27.1. None of the three quantizes (bf16 weights, 16-bit KV) or decodes speculatively: llama-bench has no MTP, and vLLM's CPU runner for hybrid models rejects speculative decoding. A per-op profile with temporary timers is in the report (`docs/results/2026-12-18-cpu-suite/`).
 - 2026-12-18: step C4 started on branch `c4-cpu-prefill`, from `c3-cpu-decode`: the maintainer chose the prefill first, to pass vLLM, with the references' bits; attention with VDPBF16PS and a chunked Gated DeltaNet, which change the numerics, to be discussed after the step.
+- 2026-12-18: step C4's tasks C4.2 to C4.8 done (`b8e9ac8` to `99a09c3`), each with the references' bits (chat md5 `36b52865…` after every commit). Prefill +37 % at 512 tokens and +27 % at 4096 against the end of C3 in the suite's sessions (run1 → run2), +58 % at 128; decode +11 % from the packed weights. vLLM still ahead at 512 and 4096 tokens (run2). Measured and dropped: other matmul tile shapes, a prefetch of the next weight panel, the tile loops swapped, a prompt fed in pieces. A microbenchmark error (GCC removed one of two kernel calls) first suggested the matmul kernel ran at half the CPU's rate; corrected the same day.

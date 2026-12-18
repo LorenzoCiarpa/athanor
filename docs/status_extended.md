@@ -1149,20 +1149,6 @@ What was implemented:
 - Packing happens in `ath_model_prepare`, not in `load`: `inspect` and the tests that only open the model do not pay 1.5 GB and a second or so; `chat` and `bench` call it. After each weight is packed, its pages in the checkpoint's mapping are released; the embedding (the tied head) and the scalar paths read them again from the file if needed.
 - The forward tests without `prepare` run the per-call path, so both paths stay covered.
 
-#### C4.6 The convolution by tokens
-
-| File | Kind | What it is for |
-| --- | --- | --- |
-| `src/ops/conv.c` | Changed | `conv_rows16`: tokens t0 … t1 − 1 of every channel; `ath_conv_fast` runs a prompt by tokens, with the weights as fp32 `[K][C]` on its stack, then writes the state |
-| `src/models/qwen35/forward.c` | Changed | `copy_cols` copies several column ranges in one run of the pool, by ranges of rows |
-| `tests/test_ops.c` | Changed | `rows_fast_same_bits`: the convolution by tokens with channels past the last block of 16, 1, 3 and 6 taps, no activation, and weights too large for the stack buffer |
-
-What was implemented:
-
-- Tasks of 16 channels read 32 bytes of every row of C channels (12 KiB apart at C = 6144) over the whole prompt; tasks of tokens read and write whole rows. Each output is the same sum in the same order, and the state (the last K − 1 rows of [state; x]) is written after the run, when no output needs the old one.
-- The weights are converted to fp32 `[K][C]` once per call on the caller's stack (at most 32768 values: 128 KiB); a larger weight, or fewer than 16 tokens, keeps the tasks of channels.
-- The copies out of the convolution's output (q, k, v) and out of `q_proj` (query and gate) run on the pool above 256 KiB.
-
 #### C4.5 The matmul kernel
 
 | File | Kind | What it is for |
@@ -1176,17 +1162,19 @@ What was measured (scratch programs, not committed):
 - A first version of the microbenchmark gave twice that rate: GCC had removed one of the two kernel calls per iteration, which wrote the same outputs. The disassembly showed one call per iteration; with distinct outputs the rate matched athanor's.
 - Hot weights and activations (the same panel and tile reused), a prefetch of the next panel, and the panel and tile loops swapped changed nothing: memory does not limit the prompt's tiles.
 
-#### C4.8 Prompt attention
+#### C4.6 The convolution by tokens
 
 | File | Kind | What it is for |
 | --- | --- | --- |
-| `src/ops/attn.c` | Changed | `pv_block4`: the weighted values of 4 queries × 16 nvec dimensions over keys all 4 see; `pv_query`; `attend_tiles` runs the groups of 4, then the diagonal and the queries past the last group one by one |
+| `src/ops/conv.c` | Changed | `conv_rows16`: tokens t0 … t1 − 1 of every channel; `ath_conv_fast` runs a prompt by tokens, with the weights as fp32 `[K][C]` on its stack, then writes the state |
+| `src/models/qwen35/forward.c` | Changed | `copy_cols` copies several column ranges in one run of the pool, by ranges of rows |
+| `tests/test_ops.c` | Changed | `rows_fast_same_bits`: the convolution by tokens with channels past the last block of 16, 1, 3 and 6 taps, no activation, and weights too large for the stack buffer |
 
 What was implemented:
 
-- Measured with a temporary cycle count per pass (removed): of a 4096-token prompt's attention tiles, the weighted values took 70 % of the cycles, the scores 25 %, exp 4 %; packing keys and values to fp32 7 ms in all.
-- One query at a time read the chunk's 256 values of 1 KiB from L2 once per query; with 4 queries per block each value read serves 4 accumulators. The loops over queries and registers are unrolled by pragma: without it GCC kept the 16 accumulators in memory and the block ran slower than before (481 ms).
-- Query l of a group sees the fewest keys; the keys up to its last run as a block for the 4, then queries l + 1 … l + 3 add their next keys alone. Every accumulator adds its keys in order, so the bits are the reference's (`attn_fast_same_bits`: partial query blocks, dv of 16, 48, 64, 128, 256, several chunks of keys).
+- Tasks of 16 channels read 32 bytes of every row of C channels (12 KiB apart at C = 6144) over the whole prompt; tasks of tokens read and write whole rows. Each output is the same sum in the same order, and the state (the last K − 1 rows of [state; x]) is written after the run, when no output needs the old one.
+- The weights are converted to fp32 `[K][C]` once per call on the caller's stack (at most 32768 values: 128 KiB); a larger weight, or fewer than 16 tokens, keeps the tasks of channels.
+- The copies out of the convolution's output (q, k, v) and out of `q_proj` (query and gate) run on the pool above 256 KiB.
 
 #### C4.7 Faster row-wise ops
 
@@ -1206,6 +1194,25 @@ Gated DeltaNet without copies:
 | `src/models/qwen35/forward.c` | Changed | six matmuls of xn in one `ath_matmul_fast_n` call; three convolutions, each on its part of the conv state; the conv state's layout per part |
 
 - At 4096 tokens the copies of q, k and v out of the convolution's output moved about 2.2 GB per prompt at about 45 GB/s, 49 ms (temporary timer). Each output is the same sum as before (the same weight rows and channels), so the bits are the same; the conv state has the same size, its three parts one after the other.
+
+#### C4.8 Prompt attention
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/attn.c` | Changed | `pv_block4`: the weighted values of 4 queries × 16 nvec dimensions over keys all 4 see; `pv_query`; `attend_tiles` runs the groups of 4, then the diagonal and the queries past the last group one by one |
+
+What was implemented:
+
+- Measured with a temporary cycle count per pass (removed): of a 4096-token prompt's attention tiles, the weighted values took 70 % of the cycles, the scores 25 %, exp 4 %; packing keys and values to fp32 7 ms in all.
+- One query at a time read the chunk's 256 values of 1 KiB from L2 once per query; with 4 queries per block each value read serves 4 accumulators. The loops over queries and registers are unrolled by pragma: without it GCC kept the 16 accumulators in memory and the block ran slower than before (481 ms).
+- Query l of a group sees the fewest keys; the keys up to its last run as a block for the 4, then queries l + 1 … l + 3 add their next keys alone. Every accumulator adds its keys in order, so the bits are the reference's (`attn_fast_same_bits`: partial query blocks, dv of 16, 48, 64, 128, 256, several chunks of keys).
+
+#### C4.9 Report and documentation (interim)
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `docs/results/2026-12-18-cpu-suite/README.md`, `run2/` | Changed, new | run2 of the suite, the step's A/B history, the profile at the end of the step, what was measured and dropped |
+| `docs/STATUS.md`, `docs/PLAN.md`, `README.md`, `docs/GUIDA-CPU.md`, module READMEs | Changed | the state of step C4 |
 
 ## Files by step
 

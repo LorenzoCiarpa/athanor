@@ -1,4 +1,4 @@
-# Guida al codice di athanor, versione solo CPU (step 1–5, C1, C2 e C3)
+# Guida al codice di athanor, versione solo CPU (step 1–5, C1, C2, C3 e C4)
 
 Questa guida accompagna il branch `cpu-only` e serve a capire **in quale file è implementata ogni cosa** e **come i pezzi si parlano**. Il codice è quello della fine dello step 5, più gli step C1 (il prefill su tutti i core) C2 (il prefill alla velocità di llama.cpp: AVX-512, il prodotto scalare bf16, `athanor bench`) e C3 (il decode alla velocità di llama.cpp): niente GPU, tutto in C11 su CPU.
 
@@ -295,6 +295,8 @@ Ogni `_ref` calcola una coppia, o una testa, con la stessa funzione della sua `_
 
 Su una CPU senza AVX-512 tutto questo resta scalare, con gli stessi bit; `ATH_NO_AVX512=1` lo simula.
 
+**Lo step C4** (in corso) riprende il prefill per avvicinarsi a vLLM: da 1934 a circa 2630 token/s a 512 token e da 1791 a circa 2270 a 4096, sempre con i bit dei riferimenti, e il decode sale a circa 38 token/s grazie ai pesi impacchettati una volta sola (report in `docs/results/2026-12-18-cpu-suite/`). Il dettaglio è nella sezione dello step C4 più sotto.
+
 **Lo step C3** fa lo stesso per il decode, cioè un token alla volta: da 32,4 a 35,7 token/s dopo un prompt corto e da 17,1 a 32,0 dopo 8192 token, contro i 35,4 e 31,4 di llama.cpp sugli stessi 8 thread (report in `docs/results/2026-12-17-c3-cpu-decode/`).
 
 - **L'attention del decode.** Con una query sola i registri non possono contenere 16 query: contengono 16 chiavi, e ogni lane accumula il punteggio di una chiave in ordine di i, come `attend()`. Il lavoro gira in tre passate sul pool (`run_keys`, attn.c:415): i punteggi per testa KV e gruppi di 256 chiavi, per tutte e 4 le teste di query del gruppo; la softmax per coppia (query, testa); la somma pesata dei valori per testa KV e 16 dimensioni. Così chiavi e valori di una testa KV si leggono una volta sola per il gruppo invece di quattro.
@@ -480,6 +482,23 @@ Obiettivo: lo stesso dello step C2, per il decode.
 for t in 6 7 8; do ./build/athanor bench models/Qwen3.5-0.8B -p 0 -n 128 -d 0 --threads $t -r 3; done
 ```
 
+### Step C4: il prefill sopra vLLM
+
+Obiettivo: il prefill più veloce di vLLM, il più rapido dei tre motori su questa macchina, con gli stessi bit dei riferimenti. Ogni intervento nasce da un profilo per operazione (`athanor bench --profile`) e si misura con un A/B contro il commit precedente.
+
+1. `tools/dev/cpu_suite.sh`: la suite che confronta athanor, llama.cpp e vLLM, un minuto ciascuno.
+2. `src/model/model.h`: `ath_profile` e `ath_hooks.profile`; in `src/models/qwen35/forward.c` la macro `OP()`.
+3. `src/ops/gdn.c`: `run_cols` con 4 blocchi di colonne e la copia privata dello stato. Il commento spiega perché 4 blocchi sul posto andavano più piano di 1.
+4. `src/ops/matmul.c`: `ath_mm_weight`, `ath_matmul_pack`, `pairs_rows_packed`; in `src/models/qwen35/family.c` la `prepare` che impacchetta i pesi una volta sola.
+5. `src/ops/conv.c` (`conv_rows16`, per token), `src/ops/attn.c` (`pv_block4`, 4 query alla volta), `src/ops/norm.c` (`inv_rms16`, 16 righe alla volta).
+6. `src/models/qwen35/forward.c`: q, k e v del Gated DeltaNet calcolati separati, senza copie.
+7. `docs/results/2026-12-18-cpu-suite/README.md`: i numeri, il profilo prima e dopo, cosa non ha funzionato.
+
+```
+./build/athanor bench models/Qwen3.5-0.8B -p 512,4096 -n 0 --profile   # dove va il tempo, per tipo di op
+tools/dev/cpu_suite.sh /tmp/suite                                       # il confronto con llama.cpp e vLLM
+```
+
 ---
 
 ## 9. Esperimenti utili
@@ -491,6 +510,7 @@ for t in 6 7 8; do ./build/athanor bench models/Qwen3.5-0.8B -p 0 -n 128 -d 0 --
 | l'effetto dei thread (stessi token, tempi diversi) | `--threads 1 --temp 0 --stats` contro `--temp 0 --stats` |
 | il forward esatto in fp32 (più lento) | `--f32` |
 | prefill e decode misurati come fa llama-bench | `./build/athanor bench models/Qwen3.5-0.8B -p 512,2048 -n 128 -d 0,2048` |
+| dove va il tempo, per tipo di op | lo stesso comando con `--profile` |
 | quanto contano i percorsi AVX-512 | lo stesso comando con `ATH_NO_AVX512=1` davanti |
 | il ragionamento del modello | `--think` (appare in grigio) |
 | cosa succede dentro | `ATH_LOG=debug ./build/athanor chat ...` |
@@ -511,9 +531,9 @@ Un file `tools.json` minimo (formato OpenAI):
 | --- | --- | --- |
 | `tests/test_core.c` | arene, file, JSON, tensori, safetensors, pool di thread | 24 |
 | `tests/test_model.c` | config, binding dei tensori (anche su checkpoint finti, `tests/tiny.h`), errori, il modello vero | 11 |
-| `tests/test_ops.c` | ogni op su valori calcolati a mano; ogni `_fast` uguale a `_ref` bit per bit, con e senza pool e scratch; `ops_expf` | 22 |
+| `tests/test_ops.c` | ogni op su valori calcolati a mano; ogni `_fast` uguale a `_ref` bit per bit, con e senza pool e scratch; `ops_expf`; i pesi impacchettati | 23 |
 | `tests/test_golden.c` | ogni op di ogni layer contro i tensori del riferimento (906 record) | 1 |
-| `tests/test_forward.c` | stato, forward a pezzi uguale al forward intero, hook, KL del modello intero | 7 |
+| `tests/test_forward.c` | stato, forward a pezzi uguale al forward intero, hook, modello preparato uguale a quello non preparato, KL del modello intero | 8 |
 | `tests/test_text.c` | UTF-8, NFC, tokenizer su 28 milioni di token, chat template byte per byte, parser, sampling | 12 |
 
 I dati golden (`tests/golden/data/`, ignorati da git) li genera `make golden` con l'ambiente Python di `tests/golden/README.md`. Python serve solo per questo, mai a runtime.
@@ -526,7 +546,7 @@ I dati golden (`tests/golden/data/`, ignorati da git) li genera `make golden` co
 | --- | --- |
 | `docs/contract/qwen35-0.8b.md` | la matematica esatta di ogni op, i tensori, il tokenizer e il chat template di Qwen3.5 |
 | `docs/ARCHITECTURE.md` | i livelli e il contratto, con le motivazioni |
-| `docs/status_extended.md` | per ogni task degli step 1–5 e C1–C3: i file creati o modificati e cosa contengono |
+| `docs/status_extended.md` | per ogni task degli step 1–5 e C1–C4: i file creati o modificati e cosa contengono |
 | `docs/STATUS.md` | i task e i criteri di accettazione di ogni step |
 | il `README.md` di ogni cartella | la tabella dei file del modulo |
 

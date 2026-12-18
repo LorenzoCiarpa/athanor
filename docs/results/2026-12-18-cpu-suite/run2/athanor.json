@@ -1,0 +1,17 @@
+{
+  "athanor_bench": 1,
+  "date": "2026-12-18T16:43:48Z",
+  "hardware": {"cpu": "AMD Ryzen 7 9800X3D 8-Core Processor", "cpu_threads": 8, "ram": "62267264 kB", "ram_speed": "not recorded (reading it needs root)"},
+  "software": {"athanor_commit": "v0.1-cpu-chat-30-g99a09c33efca", "compiler": "gcc 15.2.0", "threads": 8},
+  "model": {"dir": "/home/ciarpa/Desktop/github/projects/athanor/models/Qwen3.5-0.8B", "family": "qwen35", "files": [{"name": "model.safetensors-00001-of-00001.safetensors", "bytes": 1746942600, "hf_revision": "2fc06364715b967f1860aea9cf38778875588b17"}]},
+  "workload": {"tokens": "pseudo-random ids (ath_rng, seed 1)", "batch": 1, "prompt_chunk": 0, "context": 4161, "activations": "bf16", "sampling": "greedy", "decode": "one forward call per token, ath_sample_ref", "device": "cpu"},
+  "method": {"warmup_runs": 1, "measured_runs": 3, "statistic": "median, with min and max", "timer": "CLOCK_MONOTONIC around whole calls", "tg_start": "each run from a copy of the state after the depth prompt"},
+  "results": [
+    {"test": "pp128", "prompt": 128, "depth": 0, "tokens_per_s": {"median": 2210.3178569904353, "min": 2042.697614570036, "max": 2219.201719177308, "runs": [2042.697614570036, 2219.201719177308, 2210.3178569904353]}, "ttft_ms": {"median": 58.009964999655494, "min": 57.82830099997227, "max": 62.76716800130089, "runs": [62.76716800130089, 57.82830099997227, 58.009964999655494]}},
+    {"test": "pp512", "prompt": 512, "depth": 0, "tokens_per_s": {"median": 2631.820432074343, "min": 2608.425125510831, "max": 2723.0168047624925, "runs": [2723.0168047624925, 2608.425125510831, 2631.820432074343]}, "ttft_ms": {"median": 194.6545699975104, "min": 188.1433320013457, "max": 196.44195499859052, "runs": [188.1433320013457, 196.44195499859052, 194.6545699975104]}},
+    {"test": "pp4096", "prompt": 4096, "depth": 0, "tokens_per_s": {"median": 2271.6030999324344, "min": 2243.8174053213156, "max": 2282.021544429168, "runs": [2243.8174053213156, 2271.6030999324344, 2282.021544429168]}, "ttft_ms": {"median": 1803.2462260016473, "min": 1795.0147859992285, "max": 1825.5747729999712, "runs": [1825.5747729999712, 1803.2462260016473, 1795.0147859992285]}},
+    {"test": "tg64@d0", "generated": 64, "depth": 0, "tokens_per_s": {"median": 34.84942411395051, "min": 30.762388844222148, "max": 37.614047960668856, "runs": [30.762388844222148, 34.84942411395051, 37.614047960668856]}, "ms_per_token": {"median": 28.694878765577414, "min": 26.585811796849157, "max": 32.50722839061382, "runs": [32.50722839061382, 28.694878765577414, 26.585811796849157]}},
+    {"test": "tg64@d4096", "generated": 64, "depth": 4096, "tokens_per_s": {"median": 34.78889081305877, "min": 34.61220517229092, "max": 34.89545570642354, "runs": [34.78889081305877, 34.89545570642354, 34.61220517229092]}, "ms_per_token": {"median": 28.744808374995046, "min": 28.657026531277552, "max": 28.891542593783015, "runs": [28.744808374995046, 28.657026531277552, 28.891542593783015]}}
+  ],
+  "memory": {"process_peak_rss_bytes": 3050975232}
+}
