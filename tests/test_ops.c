@@ -1305,12 +1305,19 @@ ATH_TEST(qwen4_moe_ops)
         ATH_EXPECT_OK(ath_fp8_dequant_ref(&q8, &s8, blk, &dr));
         ATH_EXPECT_OK(ath_fp8_dequant_fast(&q8, &s8, blk, &df, &pool));
         ATH_EXPECT(same_bits(&dr, &df));
-        ath_tensor xa = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){3, K});
-        ath_tensor want = F(SHAPE(3, M), NULL), got = F(SHAPE(3, M), NULL), gotf = F(SHAPE(3, M), NULL);
-        ATH_EXPECT_OK(ath_matmul_ref(&xa, &dr, &want));
-        ATH_EXPECT_OK(ath_matmul_fp8_ref(&xa, &q8, &s8, blk, &got, &arena));
-        ATH_EXPECT_OK(ath_matmul_fp8_fast(&xa, &q8, &s8, blk, &gotf, &pool, &arena));
-        ATH_EXPECT(same_bits(&want, &got) && same_bits(&want, &gotf));
+        static const int64_t ns[] = {1, 3, 8, 9};   /* 9 rows: the dequantizing path */
+        for (size_t t = 0; t < ATH_ARRAY_LEN(ns); t++)
+            for (int od = 0; od < 2; od++) {
+                const int64_t N = ns[t];
+                const ath_dtype odt = od ? ATH_DTYPE_BF16 : ATH_DTYPE_F32;
+                ath_tensor xa = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){N, K});
+                ath_tensor want = mk(odt, 2, (const int64_t[]){N, M}, NULL), got = mk(odt, 2, (const int64_t[]){N, M}, NULL);
+                ath_tensor gotf = mk(odt, 2, (const int64_t[]){N, M}, NULL);
+                ATH_EXPECT_OK(ath_matmul_ref(&xa, &dr, &want));
+                ATH_EXPECT_OK(ath_matmul_fp8_ref(&xa, &q8, &s8, blk, &got, &arena));
+                ATH_EXPECT_OK(ath_matmul_fp8_fast(&xa, &q8, &s8, blk, &gotf, &pool, &arena));
+                ATH_EXPECT(same_bits(&want, &got) && same_bits(&want, &gotf));
+            }
     }
     ath_tensor bad = F(SHAPE(2, 2), NULL);
     ATH_EXPECT_STATUS(ath_fp8_dequant_ref(&w8, &bad, 128, &dq), ATH_ERR_INVALID_ARG);
