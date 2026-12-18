@@ -11,7 +11,7 @@ Step C9 of the `cpu-only` line (`docs/STATUS.md`). Qwen4-35B-A3B keeps the MoE o
 | Layout | 33 shards, 64,361 tensors, `metadata.total_size` 60,156,564,986 bytes |
 | BF16 sibling | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B): 33 shards, 1,466 tensors, 113,646,523,896 bytes (does not fit in this machine's memory) |
 | Reference implementation | transformers at commit `71c2a8c1ddbf` of its main branch (5.26.0.dev0; no release has `models/qwen4_moe` yet): `modeling_qwen4_moe.py` sha256 `9ff17dd92320b081b148e2352faa71d75ced1ae7f091bd5929bbba84869bc947`, `configuration_qwen4_moe.py` sha256 `5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a`; environment `tests/golden/requirements-qwen4.txt` |
-| MTP reference | none in transformers (it drops `mtp.*`); to pin in step C10 |
+| MTP reference | the same commit: `transformers/modeling_layers.py` (sha256 `e97a83d20b0c524f…`), `MtpLayerHC` (line 335) as `MtpModel` (line 434) builds it for a model with a `hyper_connection_mixer`; `generation/candidate_generator.py` (sha256 `d31f907d454cf198…`) feeds it `hidden_states[-1]` with `tie_last_hidden_states` False (line 1447); `conversion_mapping.py` (sha256 `c229a370d940c7d8…`) renames the checkpoint's tensors (`mapping["MtpModel"]`, line 2764) |
 
 | File | sha256 |
 | --- | --- |
@@ -72,7 +72,7 @@ Under `model.language_model.`, except `lm_head.weight`. bf16 unless noted; shape
 | `layers.1.ple.{key,value}_proj.weight` | [8192, 2048], [2048, 2048] | |
 | `layers.1.ple.norm_{key,query,conv}.weight` | [8192] | zero-centered, groups of 2048 |
 | `layers.1.ple.conv1d.weight` | [8192, 1, 4] | depthwise, dilation 3 |
-| `mtp.*` | | the MTP head: an ignored group until step C10 |
+| `mtp.*` | | the MTP head (step C10, below): the draft head, its params flagged `ATH_P_DRAFT`, layer 40 for `mtp.layers.0.*`, −1 for the others; an ignored group when config.json has no `mtp_num_hidden_layers` |
 | `model.visual.*` | | the vision encoder: an ignored group |
 
 FP8: e4m3fn (no infinities, NaN at 0x7F/0xFF, largest 448). On the CPU the reference loads the checkpoint with `FineGrainedFP8Config(dequantize=True)`: each FP8 matmul weight becomes `(fp8 → f32) × (scale → f32)`, the product rounded to f32, then to bf16 (`Fp8Dequantize._dequantize_one`, `integrations/finegrained_fp8.py`); athanor computes each weight the same way, in the matmul. The n-gram tables stay FP8 (`FP8Embedding`): a looked-up row is `row → dtype of weight_scale` times `weight_scale` (one value for the whole table). A weight is fp8 × `weight_scale_inv[i / 128][j / 128]` (`quantization_config`: `weight_block_size` [128, 128], `activation_scheme` dynamic: the serving engines also quantize activations; the reference on the CPU does not, and neither does athanor). Every e4m3 value is exactly a bf16 value. `modules_to_not_convert` lists every bf16 module.
@@ -158,6 +158,24 @@ The convolution reads the normalized gated values of tokens t, t − 3, t − 6,
 
 Per Gated DeltaNet layer (30): the convolution's last 3 inputs [3, 8192] and the recurrent state [32, 128, 128] f32. Per attention layer (10): keys and values [2, 256] each per token; the compressed keys [128] per group of 4 tokens; the unfinished group (up to 3 raw keys of 128, the cos and sin of its first position). Layer 1's n-grams: the last 2 token ids, and the convolution's last 9 rows of 8192.
 
+### The MTP head (step C10; `MtpLayerHC`, `modeling_layers.py` line 335)
+
+The checkpoint's names, as `mapping["MtpModel"]` renames them: `mtp.pre_fc_norm_embedding` → `enorm` [2048], `mtp.fc_embedding` → `e_proj` [2048, 2048], `mtp.pre_fc_norm_hidden` → `hnorm` [8192] (groups of 2048), `mtp.fc_hidden` → `h_proj` [2048, 2048], `mtp.hyper_connection_mixer` → its mixer (no injection), `mtp.layers.0.*` → `mtp_block`, a decoder layer of the MTP config (`get_mtp_config`: layer type `indexed_attention`, no n-gram layer, the MoE): gated residuals, sparse attention with its indexer, MoE with FP8 experts.
+
+Row p of the head reads the main model's branches at p before its final mix (`hidden_states[-1]`, [8192]) and the token at p + 1:
+
+    e = e_proj(enorm(embed(token)))                      (zero-centered norm, eps 1e-6)
+    n = hnorm(hidden)                                    (per branch of 2048)
+    X_b = h_proj(n_b) + e                                (each branch b, the sum rounded to the dtype)
+    X = mtp_block(X)                                     (as a main attention layer)
+    logits = lm_head(mixer(X))
+
+The row's RoPE positions (queries, keys, the indexer's queries) are p + 1 (the reference's `position_ids` are shifted by one); its caches are indexed by p, so the indexer's groups are rows 4g … 4g + 3 and the compressed key of group g takes the RoPE of its first row, position 4g + 1. athanor computes exactly this (`ath_qwen4_draft`, `rope_off`).
+
+A guess one token further (step C7's chains) takes as its hidden row the head's own X before its mix: the reference has one MTP layer and no chain for this head, so this choice is athanor's; it decides how many guesses a pass keeps, never which tokens (`src/infer/spec.h`). The reference's MtpModel with several HC layers would pass the mixed output [2048] to the next layer, whose hnorm expects 8192, so it defines no such chain.
+
+The state of the head: its layer's keys and values, indexer keys and compressed keys per position (positions past `n_past` are guesses ahead, overwritten when the position is run), and its input waiting for the next token (`ATH_STATE_HIDDEN`, 8192 values).
+
 ## Not in scope
 
-The vision encoder (`model.visual.`), as for Qwen3.5. The MTP head until step C10.
+The vision encoder (`model.visual.`), as for Qwen3.5.

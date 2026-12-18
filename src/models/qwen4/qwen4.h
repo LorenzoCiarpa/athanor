@@ -105,6 +105,15 @@ typedef struct {
     ath_qwen4_ple     ple[ATH_QWEN4_MAX_PLE];
     const ath_param  *embed, *head;
     ath_qwen4_hc      mixer;    /* the final mix    */
+    /* the draft head (multi-token prediction, step C10; contract, The MTP
+     * head): the next token's embedding (d_enorm, d_fc_e) and the main
+     * model's branches before its final mix (d_hnorm, d_fc_h on each) into
+     * its layers, then its own final mix; n_draft 0 when not bound */
+    ath_qwen4_layer  *draft;    /* [n_draft]        */
+    int32_t           n_draft;
+    const ath_param  *d_enorm, *d_hnorm, *d_fc_e, *d_fc_h;
+    ath_qwen4_hc      d_mixer;
+    int32_t           hid_state;   /* the state's ATH_STATE_HIDDEN, or -1 */
     /* [n_params], after prepare: the packed copy (ath_matmul_pack) of each
      * bf16 matmul weight, NULL for the others; NULL before */
     const uint32_t  **packed;
@@ -123,5 +132,6 @@ ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
 /* forward.c */
 ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                              ath_arena *scratch, ath_pool *pool);
+ath_status ath_qwen4_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, ath_pool *pool);
 
 #endif /* ATH_MODELS_QWEN4_H */

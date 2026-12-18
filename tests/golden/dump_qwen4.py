@@ -25,6 +25,13 @@ one call, then a few tokens one call each (teacher forcing with the bf16
 run's greedy tokens), and records the residual stream entering every layer
 and the final mixer, and the logits of every position.
 
+With the MTP head (step C10; --no-mtp to skip it), each run then runs the
+reference's MtpLayerHC (transformers.modeling_layers, as MtpModel builds it
+for an HC model, its weights renamed as conversion_mapping's "MtpModel"
+renames them) over every position p but the last: the main model's branches
+at p before its final mix (tie_last_hidden_states False) and the token at p +
+1, at position p + 1, in one call; it records the head's logits per row.
+
     tests/golden/.venv-qwen4/bin/python tests/golden/dump_qwen4.py models/Qwen4-35B-A3B-FP8
 
 writes tests/golden/data/qwen4-35b-a3b/{golden.safetensors,manifest.json}.
@@ -131,44 +138,7 @@ class LazyLayer(torch.nn.Module):
         self.inputs = []   # the residual entering the layer, per call
 
     def build(self):
-        cfg, i, ck, dt = self.cfg, self.index, self.ck, self.dtype
-        with torch.device("meta"):
-            layer = ref.Qwen4MoeTextDecoderLayer(cfg, i)
-        stem = f"{PREFIX}layers.{i}."
-        sd = {}
-        for name, _ in list(layer.named_parameters()) + list(layer.named_buffers()):
-            if "ngram_embedding" in name and "multipliers" not in name and "heads" not in name:
-                continue
-            if name == "mlp.experts.gate_up_proj":
-                sd[name] = torch.stack([torch.cat([weight(ck, f"{stem}mlp.experts.{e}.gate_proj.weight", dt),
-                                                   weight(ck, f"{stem}mlp.experts.{e}.up_proj.weight", dt)], 0)
-                                        for e in range(cfg.num_experts)])
-                continue
-            if name == "mlp.experts.down_proj":
-                sd[name] = torch.stack([weight(ck, f"{stem}mlp.experts.{e}.down_proj.weight", dt)
-                                        for e in range(cfg.num_experts)])
-                continue
-            full = stem + name
-            if not ck.has(full) and ck.has(full + ".weight"):
-                full += ".weight"
-            t = ck.get(full)
-            if t.dtype == torch.float8_e4m3fn:
-                sd[name] = weight(ck, full, dt)
-            elif t.dtype == torch.float32 and self.keep_f32:
-                sd[name] = t
-            elif t.is_floating_point():
-                sd[name] = t.to(dt)
-            else:
-                sd[name] = t
-        missing, unexpected = layer.load_state_dict(sd, strict=False, assign=True)
-        missing = [m for m in missing if "ngram_embedding.weight" not in m]
-        assert not missing and not unexpected, (missing, unexpected)
-        if layer.ple is not None:
-            e = layer.ple.ple_embedding
-            rows = (e.total_vocab_size + cfg.make_ngram_vocab_size_divisible_by - 1) \
-                // cfg.make_ngram_vocab_size_divisible_by * cfg.make_ngram_vocab_size_divisible_by
-            e.ngram_embedding = Fp8Rows(ck, i, cfg.split_ngram_parts, rows // cfg.split_ngram_parts, dt)
-        return layer.eval()
+        return build_layer(self.cfg, self.index, f"{PREFIX}layers.{self.index}.", self.ck, self.dtype, self.keep_f32)
 
     def forward(self, hidden_states, *args, **kwargs):
         self.inputs.append(hidden_states.detach().to(torch.float32).clone())
@@ -178,6 +148,46 @@ class LazyLayer(torch.nn.Module):
         del layer
         gc.collect()
         return out
+
+
+def build_layer(cfg, i, stem, ck, dt, keep_f32):
+    """Qwen4MoeTextDecoderLayer(cfg, i) with its weights from <stem>*."""
+    with torch.device("meta"):
+        layer = ref.Qwen4MoeTextDecoderLayer(cfg, i)
+    sd = {}
+    for name, _ in list(layer.named_parameters()) + list(layer.named_buffers()):
+        if "ngram_embedding" in name and "multipliers" not in name and "heads" not in name:
+            continue
+        if name == "mlp.experts.gate_up_proj":
+            sd[name] = torch.stack([torch.cat([weight(ck, f"{stem}mlp.experts.{e}.gate_proj.weight", dt),
+                                               weight(ck, f"{stem}mlp.experts.{e}.up_proj.weight", dt)], 0)
+                                    for e in range(cfg.num_experts)])
+            continue
+        if name == "mlp.experts.down_proj":
+            sd[name] = torch.stack([weight(ck, f"{stem}mlp.experts.{e}.down_proj.weight", dt)
+                                    for e in range(cfg.num_experts)])
+            continue
+        full = stem + name
+        if not ck.has(full) and ck.has(full + ".weight"):
+            full += ".weight"
+        t = ck.get(full)
+        if t.dtype == torch.float8_e4m3fn:
+            sd[name] = weight(ck, full, dt)
+        elif t.dtype == torch.float32 and keep_f32:
+            sd[name] = t
+        elif t.is_floating_point():
+            sd[name] = t.to(dt)
+        else:
+            sd[name] = t
+    missing, unexpected = layer.load_state_dict(sd, strict=False, assign=True)
+    missing = [m for m in missing if "ngram_embedding.weight" not in m]
+    assert not missing and not unexpected, (missing, unexpected)
+    if layer.ple is not None:
+        e = layer.ple.ple_embedding
+        rows = (e.total_vocab_size + cfg.make_ngram_vocab_size_divisible_by - 1) \
+            // cfg.make_ngram_vocab_size_divisible_by * cfg.make_ngram_vocab_size_divisible_by
+        e.ngram_embedding = Fp8Rows(ck, i, cfg.split_ngram_parts, rows // cfg.split_ngram_parts, dt)
+    return layer.eval()
 
 
 def build_model(cfg, ck, dtype):
@@ -227,6 +237,44 @@ def run(cfg, ck, dtype, prompt, decode_ids, steps):
     return torch.cat(logits, dim=0), residual, final, chosen
 
 
+def run_mtp(cfg, ck, dtype, tokens, final):
+    """The reference's MTP head over positions 0 … N − 2: final [N, hc · H] (the
+    main model's branches before its final mix), the tokens 1 … N − 1 at
+    positions 1 … N − 1, one call. Returns the head's logits [N − 1, V] f32."""
+    from transformers.modeling_layers import MtpLayerHC
+    mcfg = cfg.get_mtp_config()
+    mcfg._attn_implementation = "eager"
+    with torch.device("meta"):
+        mtp = MtpLayerHC(mcfg, ref.Qwen4MoeTextDecoderLayer, ref.Qwen4MoeTextRMSNorm,
+                         mixer_cls=ref.Qwen4MoeTextGatedResidual, layer_idx=0)
+    names = {"e_proj.": "mtp.fc_embedding.", "h_proj.": "mtp.fc_hidden.", "enorm.": "mtp.pre_fc_norm_embedding.",
+             "hnorm.": "mtp.pre_fc_norm_hidden.", "hyper_connection_mixer.": "mtp.hyper_connection_mixer."}
+    sd = {}
+    for name, _ in mtp.named_parameters():
+        if name.startswith("mtp_block."):
+            continue
+        k = next(k for k in names if name.startswith(k))
+        sd[name] = ck.get(names[k] + name[len(k):]).to(dtype)
+    mtp.load_state_dict(sd, strict=False, assign=True)
+    mtp.mtp_block = build_layer(mcfg, 0, "mtp.layers.0.", ck, dtype, keep_f32=True)
+    mtp = mtp.eval()
+    embed = ck.get(PREFIX + "embed_tokens.weight").to(dtype)
+    head = ck.get("lm_head.weight").to(dtype)
+    n = len(tokens) - 1
+    x = embed[torch.tensor(tokens[1:])][None]
+    pos = torch.arange(1, n + 1)[None]
+    rotary = ref.Qwen4MoeTextRotaryEmbedding(config=mcfg)
+    cache = transformers.DynamicCache(config=mcfg)
+    with torch.no_grad():
+        mask = ref.create_compression_mask(config=mcfg, inputs_embeds=x, attention_mask=None, cache=cache)
+        out = mtp(x, final[:n].to(dtype)[None], position_embeddings=rotary(x, pos), attention_mask=mask,
+                  position_ids=pos, cache=cache)
+        logits = (out[0] @ head.T).to(torch.float32)
+    del mtp
+    gc.collect()
+    return logits
+
+
 def kl(p_logits, q_logits):
     p = torch.log_softmax(p_logits.double(), -1)
     q = torch.log_softmax(q_logits.double(), -1)
@@ -241,6 +289,7 @@ def main():
     ap.add_argument("--tokenizer", default="models/Qwen3.5-0.8B/tokenizer.json",
                     help="a tokenizer.json of the Qwen3.5 vocabulary")
     ap.add_argument("--ids", help="the prompt as comma-separated token ids, instead of the chat prompt")
+    ap.add_argument("--no-mtp", action="store_true", help="skip the MTP head")
     args = ap.parse_args()
     with open(os.path.join(args.model_dir, "config.json")) as f:
         config = json.load(f)
@@ -260,6 +309,11 @@ def main():
     l16, r16, f16, decode = run(cfg, ck, torch.bfloat16, prompt, None, args.decode)
     print("f32 run (the same tokens)", flush=True)
     l32, r32, f32, _ = run(cfg, ck, torch.float32, prompt, decode, args.decode)
+    mtp = not args.no_mtp and getattr(cfg, "num_mtp_layers", None) and ck.has("mtp.fc_embedding.weight")
+    if mtp:
+        print("MTP head, bf16 and f32", flush=True)
+        m16 = run_mtp(cfg, ck, torch.bfloat16, prompt + decode, f16)
+        m32 = run_mtp(cfg, ck, torch.float32, prompt + decode, f32)
 
     os.makedirs(args.out, exist_ok=True)
     rec = {"tokens": torch.tensor(prompt + decode, dtype=torch.int32),
@@ -269,6 +323,8 @@ def main():
     for i in range(cfg.num_hidden_layers):
         rec[f"residual.{i}"] = r16[i].to(torch.bfloat16).contiguous()
         rec[f"residual32.{i}"] = r32[i].contiguous()
+    if mtp:
+        rec["mtp_logits"], rec["mtp_logits32"] = m16.contiguous(), m32.contiguous()
     save_file(rec, os.path.join(args.out, "golden.safetensors"))
     k = kl(l32, l16)
     manifest = {
@@ -278,6 +334,10 @@ def main():
         "kl_bf16_vs_f32": {"mean": float(k.mean()), "max": float(k.max())},
         "greedy_bf16": [int(t) for t in torch.argmax(l16, -1)], "greedy_f32": [int(t) for t in torch.argmax(l32, -1)],
     }
+    if mtp:
+        km = kl(m32, m16)
+        manifest["mtp_kl_bf16_vs_f32"] = {"mean": float(km.mean()), "max": float(km.max())}
+        manifest["mtp_greedy_f32"] = [int(t) for t in torch.argmax(m32, -1)]
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
     print(json.dumps(manifest["kl_bf16_vs_f32"]))

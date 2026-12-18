@@ -15,6 +15,10 @@
  * (ath_index_topk_ref, then one query of attention over the gathered keys).
  * The indexer's state is each token's key and each complete group's
  * compressed key.
+ *
+ * The draft head (step C10, contract The MTP head) is one more such layer
+ * over the next token's embedding and the main model's branches before its
+ * final mix, then its own final mix and the output head.
  */
 #include "qwen4.h"
 
@@ -38,6 +42,11 @@ typedef struct {
     const int32_t           *ids;   /* [T]                    */
     ath_profile             *prof;
     void *const             *steps;
+    /* RoPE positions are P + i + rope_off: 0, or 1 in the draft head (its
+     * row at position p reads the token at p + 1 and the reference gives it
+     * position p + 1; the groups of the indexer still start at multiples of
+     * ix_ratio of the cache) */
+    int32_t                  rope_off;
 } fwd;
 
 #define OP(f, kind, call)                                          \
@@ -267,8 +276,8 @@ static ath_status indexer_state(fwd *f, const ath_qwen4_layer *L, const ath_tens
     ATH_CHECK(tmp(f, &normed, f->act, 2, n, D, 0));
     OP(f, ATH_PROF_NORM, ath_rmsnorm_fast(&mean, &L->ix_k_norm->t, 1.0f, f->eps, &normed, f->pool));
     ATH_CHECK(tmp(f, &pos, ATH_DTYPE_I32, 1, n, 0, 0));
-    for (int64_t g = 0; g < n; g++)
-        ((int32_t *)pos.data)[g] = (int32_t)((g0 + g) * R);
+    for (int64_t g = 0; g < n; g++)   /* the position of the group's first token */
+        ((int32_t *)pos.data)[g] = (int32_t)((g0 + g) * R + f->rope_off);
     ATH_CHECK(view(&normed, &normed3, 3, n, 1, D));
     ATH_CHECK(wrap(&comp, f->act, f->s->buf[L->ix_tail], 2, f->s->capacity / R, D, 0));
     ATH_CHECK(ath_tensor_slice(&comp, 0, g0, n, &dst));
@@ -589,6 +598,10 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
     memcpy(hist + N - 1, f->ids, (size_t)T * sizeof *hist);
     for (int32_t i = 0; i < N - 1; i++)
         state[i] = hist[T + i];
+    /* the ids after each token but the last (ath_batch.steps): the N − 1 up to it */
+    if (f->steps && f->steps[p->ids_state] && T > 1)
+        for (int64_t t = 0; t + 1 < T; t++)
+            memcpy((int32_t *)f->steps[p->ids_state] + t * (N - 1), hist + t + 1, (size_t)(N - 1) * sizeof *hist);
 
     /* the rows of the 16 heads, each dh values of its table */
     ath_tensor e;
@@ -634,7 +647,20 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
     ATH_CHECK(tmp(f, &gvn, act, 2, T, HC, 0));
     OP(f, ATH_PROF_NORM, ath_rmsnorm_groups_fast(&gv, &p->norm_conv->t, G, 1.0f, f->eps, &gvn, f->pool));
     ATH_CHECK(tmp(f, &cv, act, 2, T, HC, 0));
-    ATH_CHECK(wrap(&conv_state, act, f->s->buf[p->conv_state], 2, (int64_t)(c->ple_conv - 1) * N, HC, 0));
+    const int64_t S = (int64_t)(c->ple_conv - 1) * N;   /* the convolution's last inputs */
+    /* the conv state after each token but the last: [state; gvn] rows t + 1 … t + S */
+    if (f->steps && f->steps[p->conv_state] && T > 1) {
+        const size_t rb = (size_t)HC * ath_dtype_size(act), sb = (size_t)S * rb;
+        const char *pre = f->s->buf[p->conv_state];
+        char *dst = f->steps[p->conv_state];
+        for (int64_t t = 0; t + 1 < T; t++)
+            for (int64_t r = 0; r < S; r++) {
+                const int64_t src = t + 1 + r;
+                memcpy(dst + (size_t)t * sb + (size_t)r * rb,
+                       src < S ? pre + (size_t)src * rb : (const char *)gvn.data + (size_t)(src - S) * rb, rb);
+            }
+    }
+    ATH_CHECK(wrap(&conv_state, act, f->s->buf[p->conv_state], 2, S, HC, 0));
     OP(f, ATH_PROF_CONV, ath_conv_dilated_fast(&gvn, &p->conv->t, &conv_state, N, ATH_ACT_SILU, &cv, f->pool));
     OP(f, ATH_PROF_ELEMENTWISE, ath_add_fast(&gv, &cv, &gv, f->pool));
     OP(f, ATH_PROF_ELEMENTWISE, ath_add_fast(X, &gv, X, f->pool));
@@ -643,16 +669,15 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
 
 /* ---- a layer and the whole pass ----------------------------------------------------- */
 
-static ath_status layer(fwd *f, int32_t l, ath_tensor *X)
+static ath_status layer_with(fwd *f, const ath_qwen4_layer *L, bool attn, ath_tensor *X)
 {
-    const ath_qwen4_layer *L = &f->q->layer[l];
     const int64_t G = f->c->hc;
     if (L->ple >= 0)
         ATH_CHECK(ple(f, &f->q->ple[L->ple], X));
     ath_tensor h, w, y;
     ATH_CHECK(hc_pre(f, &L->hc_attn, X, &h, &w));
     ATH_CHECK(tmp(f, &y, f->act, 2, f->T, f->c->hidden, 0));
-    ATH_CHECK(f->c->mixer[l] == ATH_QWEN4_ATTENTION ? attention(f, L, &h, &y) : gated_deltanet(f, L, &h, &y));
+    ATH_CHECK(attn ? attention(f, L, &h, &y) : gated_deltanet(f, L, &h, &y));
     OP(f, ATH_PROF_ELEMENTWISE, ath_hc_inject_fast(X, &y, &w, G, X, f->pool));
     ATH_CHECK(hc_pre(f, &L->hc_mlp, X, &h, &w));
     ATH_CHECK(moe(f, L, &h, &y));
@@ -670,10 +695,6 @@ ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *
         .P = s->n_past, .eps = (float)c->rms_eps, .ids = b->tokens, .prof = h ? h->profile : NULL, .steps = b->steps,
     };
     const int64_t T = f.T, H = c->hidden, G = c->hc;
-    if (b->steps) {
-        ath_log(ATH_LOG_ERROR, "qwen4: the states after each token (speculative decoding) arrive in step C10");
-        return ATH_ERR_UNSUPPORTED;
-    }
     ath_tensor ids, e, X;
     ATH_CHECK(wrap(&ids, ATH_DTYPE_I32, (void *)b->tokens, 1, T, 0, 0));
     ATH_CHECK(tmp(&f, &f.pos, ATH_DTYPE_I32, 1, T, 0, 0));
@@ -691,24 +712,103 @@ ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *
         if (h && h->on_residual)
             h->on_residual(h->u, l, &X);
         const ath_arena_pos mark = ath_arena_mark(scratch);
-        const ath_status st = layer(&f, l, &X);
+        const ath_status st = layer_with(&f, &q->layer[l], c->mixer[l] == ATH_QWEN4_ATTENTION, &X);
         ath_arena_reset(scratch, mark);
         ATH_CHECK(st);
     }
     if (h && h->on_residual)
         h->on_residual(h->u, c->n_layers, &X);
 
+    /* the draft head reads the branches before the final mix (step C10) */
+    if (b->hidden)
+        memcpy(b->hidden->data, X.data, ath_tensor_nbytes(&X));
+    if (!b->logits)
+        return ATH_OK;
     /* the final mix gives the output head's input (it replaces the final norm) */
     ath_tensor out;
     ATH_CHECK(hc_pre(&f, &q->mixer, &X, &out, NULL));
-    if (b->hidden)
-        memcpy(b->hidden->data, out.data, ath_tensor_nbytes(&out));
-    if (!b->logits)
-        return ATH_OK;
     ath_tensor rows = out;
     if (b->logits->shape[0] == 1)
         ATH_CHECK(ath_tensor_slice(&out, 0, T - 1, 1, &rows));
     const ath_mm_weight hw = mmw(&f, q->head);
     OP(&f, ATH_PROF_HEAD, ath_matmul_fast_w(&rows, &hw, b->logits, f.pool, f.a));
     return ATH_OK;
+}
+
+/* ---- the draft head (multi-token prediction, step C10) ---------------------------- */
+
+/* As the reference's MtpLayerHC: e = fc_embedding(norm(embedding of the
+ * token after each row)); each branch b of the row's hidden (the main
+ * model's branches before its final mix) becomes fc_hidden(norm_b(hidden_b))
+ * + e; the head's layers; its final mix; the output head. The rows' RoPE
+ * positions are one past theirs (rope_off), as the reference's. */
+ath_status ath_qwen4_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, ath_pool *pool)
+{
+    const ath_qwen4_model *q = m->family_data;
+    const ath_qwen4_config *c = &q->c;
+    if (!q->n_draft)
+        return ATH_ERR_UNSUPPORTED;
+    fwd f = {
+        .m = m, .q = q, .c = c, .s = s, .a = scratch, .pool = pool, .act = s->act, .T = d->n_tokens,
+        .P = d->pos0, .eps = (float)c->rms_eps, .ids = d->tokens, .rope_off = 1,
+    };
+    const int64_t T = f.T, H = c->hidden, G = c->hc, HC = G * H;
+    ath_tensor ids, e, en, ep, hn, hn_rows, hp, X, X_rows, ep_rep;
+    ATH_CHECK(wrap(&ids, ATH_DTYPE_I32, (void *)d->tokens, 1, T, 0, 0));
+    ATH_CHECK(tmp(&f, &f.pos, ATH_DTYPE_I32, 1, T, 0, 0));
+    for (int64_t i = 0; i < T; i++)
+        ((int32_t *)f.pos.data)[i] = (int32_t)(f.P + i + f.rope_off);
+
+    /* the token's embedding, normalized, projected */
+    ATH_CHECK(tmp(&f, &e, f.act, 2, T, H, 0));
+    ATH_CHECK(ath_embed_ref(&q->embed->t, &ids, &e));
+    ATH_CHECK(tmp(&f, &en, f.act, 2, T, H, 0));
+    OP(&f, ATH_PROF_NORM, ath_rmsnorm_fast(&e, &q->d_enorm->t, 1.0f, f.eps, &en, f.pool));
+    ATH_CHECK(tmp(&f, &ep, f.act, 2, T, H, 0));
+    ATH_CHECK(mm(&f, &en, q->d_fc_e, &ep));
+    /* each branch of the hidden row, normalized, projected, plus e */
+    ATH_CHECK(tmp(&f, &hn, f.act, 2, T, HC, 0));
+    OP(&f, ATH_PROF_NORM, ath_rmsnorm_groups_fast(d->hidden, &q->d_hnorm->t, G, 1.0f, f.eps, &hn, f.pool));
+    ATH_CHECK(view(&hn, &hn_rows, 2, T * G, H, 0));
+    ATH_CHECK(tmp(&f, &hp, f.act, 2, T * G, H, 0));
+    ATH_CHECK(mm(&f, &hn_rows, q->d_fc_h, &hp));
+    ATH_CHECK(tmp(&f, &ep_rep, f.act, 2, T * G, H, 0));
+    const size_t rb = (size_t)H * ath_dtype_size(f.act);
+    for (int64_t t = 0; t < T; t++)
+        for (int64_t g = 0; g < G; g++)
+            memcpy((char *)ep_rep.data + (size_t)(t * G + g) * rb, (const char *)ep.data + (size_t)t * rb, rb);
+    ATH_CHECK(tmp(&f, &X, f.act, 2, T, HC, 0));
+    ATH_CHECK(view(&X, &X_rows, 2, T * G, H, 0));
+    OP(&f, ATH_PROF_ELEMENTWISE, ath_add_fast(&hp, &ep_rep, &X_rows, f.pool));
+
+    for (int32_t i = 0; i < q->n_draft; i++) {
+        const ath_arena_pos mark = ath_arena_mark(scratch);
+        const ath_status st = layer_with(&f, &q->draft[i], true, &X);
+        ath_arena_reset(scratch, mark);
+        ATH_CHECK(st);
+    }
+    if (!d->logits && !d->hidden_out)
+        return ATH_OK;
+    /* the last row: its branches feed a guess one token further (step C7) */
+    ath_tensor last, xn;
+    ATH_CHECK(ath_tensor_slice(&X, 0, T - 1, 1, &last));
+    if (d->hidden_out)
+        memcpy(d->hidden_out->data, last.data, ath_tensor_nbytes(&last));
+    if (!d->logits)
+        return ATH_OK;
+    f.T = 1;
+    ATH_CHECK(hc_pre(&f, &q->d_mixer, &last, &xn, NULL));
+    if (!d->head_rows) {
+        const ath_mm_weight hw = mmw(&f, q->head);
+        return ath_matmul_fast_w(&xn, &hw, d->logits, f.pool, f.a);
+    }
+    /* part of the vocabulary (step C6.5): the head's first head_rows rows
+     * (its first panels when packed), then one dot product per extra id */
+    ath_tensor wpart, lpart;
+    ATH_CHECK(ath_tensor_slice(&q->head->t, 0, 0, d->head_rows, &wpart));
+    ATH_CHECK(wrap(&lpart, ATH_DTYPE_F32, d->logits->data, 2, 1, d->head_rows, 0));
+    const ath_mm_weight part = mmw_rows(&f, q->head, 0, &wpart);
+    ATH_CHECK(ath_matmul_fast_w(&xn, &part, &lpart, f.pool, f.a));
+    return ath_matmul_rows_fast(&xn, &q->head->t, d->extra, d->n_extra, (float *)d->logits->data + d->head_rows,
+                                f.pool);
 }

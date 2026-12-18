@@ -13,7 +13,9 @@
  * dimensions), an indexer of 2 heads of 8 with groups of 2 and a budget of
  * 64 tokens (dense for every test), 4 experts of width 8 with 2 chosen, a
  * shared expert of 8, n-gram embeddings at layer 1 (bigrams and trigrams, 2
- * tables each, rows of 4), vocabulary 32 with eos 31.
+ * tables each, rows of 4), vocabulary 32 with eos 31. With mtp, an MTP head
+ * of one attention layer (the draft head, step C10); without, only one of
+ * its tensors (an ignored group).
  */
 #ifndef ATH_TEST_TINY_QWEN4_H
 #define ATH_TEST_TINY_QWEN4_H
@@ -44,8 +46,9 @@ typedef struct {
     size_t   hlen;
     uint64_t data;
     int      n;
-    struct { uint64_t offset, n; q4_dtype dt; const int64_t *vals; } region[512];
+    struct { uint64_t offset, n; q4_dtype dt; const int64_t *vals; } region[640];
     int      n_region;
+    const char *pre;   /* the names of layers: <pre>layers.<l>. */
 } q4_ckpt;
 
 static inline void q4_put(q4_ckpt *k, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -122,7 +125,7 @@ static inline void q4_layer(q4_ckpt *k, int l, const char *suffix, q4_dtype dt, 
                             int64_t c)
 {
     char name[192];
-    snprintf(name, sizeof name, "model.language_model.layers.%d.%s", l, suffix);
+    snprintf(name, sizeof name, "%slayers.%d.%s", k->pre, l, suffix);
     q4_tensor(k, dt, NULL, name, ndim, a, b, c);
 }
 
@@ -151,10 +154,73 @@ static inline void q4_fp8(q4_ckpt *k, int l, const char *stem, int64_t rows, int
     q4_layer(k, l, s, Q4_F32, 2, (rows + Q4_BLOCK - 1) / Q4_BLOCK, (cols + Q4_BLOCK - 1) / Q4_BLOCK, 0);
 }
 
-static inline void q4_tensors(q4_ckpt *k, const q4_ngram *g)
+/* Layer l's tensors under k->pre: its gated residuals, attention or Gated
+ * DeltaNet, the MoE, and with ple its n-gram embeddings. */
+static inline void q4_block(q4_ckpt *k, const q4_ngram *g, int l, bool attn, bool ple)
 {
     const int64_t HCH = (int64_t)Q4_HC * Q4_H, key = Q4_LK * Q4_DK, val = Q4_LV * Q4_DV, conv = 2 * key + val;
     const int heads = (Q4_NGRAM - 1) * Q4_HPN;
+    char stem[128];
+    snprintf(stem, sizeof stem, "%slayers.%d.attn_hyper_connection", k->pre, l);
+    q4_hc(k, stem, true);
+    snprintf(stem, sizeof stem, "%slayers.%d.mlp_hyper_connection", k->pre, l);
+    q4_hc(k, stem, true);
+    if (attn) {
+        q4_layer(k, l, "self_attn.q_proj.weight", Q4_BF16, 2, 2 * Q4_NH * Q4_HD, Q4_H, 0);
+        q4_layer(k, l, "self_attn.k_proj.weight", Q4_BF16, 2, Q4_NKV * Q4_HD, Q4_H, 0);
+        q4_layer(k, l, "self_attn.v_proj.weight", Q4_BF16, 2, Q4_NKV * Q4_HD, Q4_H, 0);
+        q4_layer(k, l, "self_attn.o_proj.weight", Q4_BF16, 2, Q4_H, Q4_NH * Q4_HD, 0);
+        q4_layer(k, l, "self_attn.q_norm.weight", Q4_BF16, 1, Q4_HD, 0, 0);
+        q4_layer(k, l, "self_attn.k_norm.weight", Q4_BF16, 1, Q4_HD, 0, 0);
+        q4_layer(k, l, "self_attn.indexer.index_qk_proj.weight", Q4_BF16, 2, (Q4_IXH + 1) * Q4_IXD, Q4_H, 0);
+        q4_layer(k, l, "self_attn.indexer.q_layernorm.weight", Q4_BF16, 1, Q4_IXD, 0, 0);
+        q4_layer(k, l, "self_attn.indexer.k_layernorm.weight", Q4_BF16, 1, Q4_IXD, 0, 0);
+    } else {
+        q4_layer(k, l, "linear_attn.in_proj_qkv.weight", Q4_BF16, 2, conv, Q4_H, 0);
+        q4_layer(k, l, "linear_attn.in_proj_z.weight", Q4_BF16, 2, val, Q4_H, 0);
+        q4_layer(k, l, "linear_attn.in_proj_a.weight", Q4_BF16, 2, Q4_LV, Q4_H, 0);
+        q4_layer(k, l, "linear_attn.in_proj_b.weight", Q4_BF16, 2, Q4_LV, Q4_H, 0);
+        q4_layer(k, l, "linear_attn.conv1d.weight", Q4_BF16, 3, conv, 1, Q4_K);
+        q4_layer(k, l, "linear_attn.A_log", Q4_F32, 1, Q4_LV, 0, 0);
+        q4_layer(k, l, "linear_attn.dt_bias", Q4_BF16, 1, Q4_LV, 0, 0);
+        q4_layer(k, l, "linear_attn.norm.weight", Q4_F32, 1, Q4_DV, 0, 0);
+        q4_layer(k, l, "linear_attn.out_proj.weight", Q4_BF16, 2, Q4_H, val, 0);
+    }
+    q4_layer(k, l, "mlp.gate.weight", Q4_BF16, 2, Q4_E, Q4_H, 0);
+    for (int e = 0; e < Q4_E; e++) {
+        char s[96];
+        snprintf(s, sizeof s, "mlp.experts.%d.gate_proj", e);
+        q4_fp8(k, l, s, Q4_IE, Q4_H);
+        snprintf(s, sizeof s, "mlp.experts.%d.up_proj", e);
+        q4_fp8(k, l, s, Q4_IE, Q4_H);
+        snprintf(s, sizeof s, "mlp.experts.%d.down_proj", e);
+        q4_fp8(k, l, s, Q4_H, Q4_IE);
+    }
+    q4_layer(k, l, "mlp.shared_expert.gate_proj.weight", Q4_BF16, 2, Q4_IS, Q4_H, 0);
+    q4_layer(k, l, "mlp.shared_expert.up_proj.weight", Q4_BF16, 2, Q4_IS, Q4_H, 0);
+    q4_layer(k, l, "mlp.shared_expert.down_proj.weight", Q4_BF16, 2, Q4_H, Q4_IS, 0);
+    q4_layer(k, l, "mlp.shared_expert_gate.weight", Q4_BF16, 2, 1, Q4_H, 0);
+    if (ple) {
+        for (int s = 0; s < Q4_NG_PARTS; s++) {
+            char name[128];
+            snprintf(name, sizeof name, "ple.ple_embedding.ngram_embedding.shard_%d.weight", s);
+            q4_layer(k, l, name, Q4_F8, 2, g->rows / Q4_NG_PARTS, Q4_PLE_DIM / heads, 0);
+        }
+        q4_layer(k, l, "ple.ple_embedding.ngram_embedding.weight_scale", Q4_F32, 1, 1, 0, 0);
+        q4_layer(k, l, "ple.key_proj.weight", Q4_BF16, 2, HCH, Q4_PLE_DIM, 0);
+        q4_layer(k, l, "ple.value_proj.weight", Q4_BF16, 2, Q4_H, Q4_PLE_DIM, 0);
+        q4_layer(k, l, "ple.norm_key.weight", Q4_BF16, 1, HCH, 0, 0);
+        q4_layer(k, l, "ple.norm_query.weight", Q4_BF16, 1, HCH, 0, 0);
+        q4_layer(k, l, "ple.norm_conv.weight", Q4_BF16, 1, HCH, 0, 0);
+        q4_layer(k, l, "ple.conv1d.weight", Q4_BF16, 3, HCH, 1, Q4_PLE_CONV);
+    }
+}
+
+static inline void q4_tensors(q4_ckpt *k, const q4_ngram *g, bool mtp)
+{
+    const int64_t HCH = (int64_t)Q4_HC * Q4_H;
+    const int heads = (Q4_NGRAM - 1) * Q4_HPN;
+    k->pre = "model.language_model.";
     {   /* the I64 buffers first: the data section stays aligned for them */
         const int l = Q4_PLE_LAYER;
         char name[192];
@@ -168,63 +234,19 @@ static inline void q4_tensors(q4_ckpt *k, const q4_ngram *g)
     q4_tensor(k, Q4_BF16, NULL, "model.language_model.embed_tokens.weight", 2, Q4_V, Q4_H, 0);
     q4_tensor(k, Q4_BF16, NULL, "lm_head.weight", 2, Q4_V, Q4_H, 0);
     q4_hc(k, "model.language_model.hyper_connection_mixer", false);
-    for (int l = 0; l < Q4_LAYERS; l++) {
-        char stem[128];
-        snprintf(stem, sizeof stem, "model.language_model.layers.%d.attn_hyper_connection", l);
-        q4_hc(k, stem, true);
-        snprintf(stem, sizeof stem, "model.language_model.layers.%d.mlp_hyper_connection", l);
-        q4_hc(k, stem, true);
-        if (l == 3) {
-            q4_layer(k, l, "self_attn.q_proj.weight", Q4_BF16, 2, 2 * Q4_NH * Q4_HD, Q4_H, 0);
-            q4_layer(k, l, "self_attn.k_proj.weight", Q4_BF16, 2, Q4_NKV * Q4_HD, Q4_H, 0);
-            q4_layer(k, l, "self_attn.v_proj.weight", Q4_BF16, 2, Q4_NKV * Q4_HD, Q4_H, 0);
-            q4_layer(k, l, "self_attn.o_proj.weight", Q4_BF16, 2, Q4_H, Q4_NH * Q4_HD, 0);
-            q4_layer(k, l, "self_attn.q_norm.weight", Q4_BF16, 1, Q4_HD, 0, 0);
-            q4_layer(k, l, "self_attn.k_norm.weight", Q4_BF16, 1, Q4_HD, 0, 0);
-            q4_layer(k, l, "self_attn.indexer.index_qk_proj.weight", Q4_BF16, 2, (Q4_IXH + 1) * Q4_IXD, Q4_H, 0);
-            q4_layer(k, l, "self_attn.indexer.q_layernorm.weight", Q4_BF16, 1, Q4_IXD, 0, 0);
-            q4_layer(k, l, "self_attn.indexer.k_layernorm.weight", Q4_BF16, 1, Q4_IXD, 0, 0);
-        } else {
-            q4_layer(k, l, "linear_attn.in_proj_qkv.weight", Q4_BF16, 2, conv, Q4_H, 0);
-            q4_layer(k, l, "linear_attn.in_proj_z.weight", Q4_BF16, 2, val, Q4_H, 0);
-            q4_layer(k, l, "linear_attn.in_proj_a.weight", Q4_BF16, 2, Q4_LV, Q4_H, 0);
-            q4_layer(k, l, "linear_attn.in_proj_b.weight", Q4_BF16, 2, Q4_LV, Q4_H, 0);
-            q4_layer(k, l, "linear_attn.conv1d.weight", Q4_BF16, 3, conv, 1, Q4_K);
-            q4_layer(k, l, "linear_attn.A_log", Q4_F32, 1, Q4_LV, 0, 0);
-            q4_layer(k, l, "linear_attn.dt_bias", Q4_BF16, 1, Q4_LV, 0, 0);
-            q4_layer(k, l, "linear_attn.norm.weight", Q4_F32, 1, Q4_DV, 0, 0);
-            q4_layer(k, l, "linear_attn.out_proj.weight", Q4_BF16, 2, Q4_H, val, 0);
-        }
-        q4_layer(k, l, "mlp.gate.weight", Q4_BF16, 2, Q4_E, Q4_H, 0);
-        for (int e = 0; e < Q4_E; e++) {
-            char s[96];
-            snprintf(s, sizeof s, "mlp.experts.%d.gate_proj", e);
-            q4_fp8(k, l, s, Q4_IE, Q4_H);
-            snprintf(s, sizeof s, "mlp.experts.%d.up_proj", e);
-            q4_fp8(k, l, s, Q4_IE, Q4_H);
-            snprintf(s, sizeof s, "mlp.experts.%d.down_proj", e);
-            q4_fp8(k, l, s, Q4_H, Q4_IE);
-        }
-        q4_layer(k, l, "mlp.shared_expert.gate_proj.weight", Q4_BF16, 2, Q4_IS, Q4_H, 0);
-        q4_layer(k, l, "mlp.shared_expert.up_proj.weight", Q4_BF16, 2, Q4_IS, Q4_H, 0);
-        q4_layer(k, l, "mlp.shared_expert.down_proj.weight", Q4_BF16, 2, Q4_H, Q4_IS, 0);
-        q4_layer(k, l, "mlp.shared_expert_gate.weight", Q4_BF16, 2, 1, Q4_H, 0);
-        if (l == Q4_PLE_LAYER) {
-            for (int s = 0; s < Q4_NG_PARTS; s++) {
-                char name[128];
-                snprintf(name, sizeof name, "ple.ple_embedding.ngram_embedding.shard_%d.weight", s);
-                q4_layer(k, l, name, Q4_F8, 2, g->rows / Q4_NG_PARTS, Q4_PLE_DIM / heads, 0);
-            }
-            q4_layer(k, l, "ple.ple_embedding.ngram_embedding.weight_scale", Q4_F32, 1, 1, 0, 0);
-            q4_layer(k, l, "ple.key_proj.weight", Q4_BF16, 2, HCH, Q4_PLE_DIM, 0);
-            q4_layer(k, l, "ple.value_proj.weight", Q4_BF16, 2, Q4_H, Q4_PLE_DIM, 0);
-            q4_layer(k, l, "ple.norm_key.weight", Q4_BF16, 1, HCH, 0, 0);
-            q4_layer(k, l, "ple.norm_query.weight", Q4_BF16, 1, HCH, 0, 0);
-            q4_layer(k, l, "ple.norm_conv.weight", Q4_BF16, 1, HCH, 0, 0);
-            q4_layer(k, l, "ple.conv1d.weight", Q4_BF16, 3, HCH, 1, Q4_PLE_CONV);
-        }
+    for (int l = 0; l < Q4_LAYERS; l++)
+        q4_block(k, g, l, l == 3, l == Q4_PLE_LAYER);
+    if (!mtp) {
+        q4_tensor(k, Q4_BF16, NULL, "mtp.fc_hidden.weight", 2, Q4_H, Q4_H, 0);   /* an ignored group */
+        return;
     }
-    q4_tensor(k, Q4_BF16, NULL, "mtp.fc_hidden.weight", 2, Q4_H, Q4_H, 0);   /* an ignored group */
+    q4_tensor(k, Q4_BF16, NULL, "mtp.pre_fc_norm_embedding.weight", 1, Q4_H, 0, 0);
+    q4_tensor(k, Q4_BF16, NULL, "mtp.fc_embedding.weight", 2, Q4_H, Q4_H, 0);
+    q4_tensor(k, Q4_BF16, NULL, "mtp.pre_fc_norm_hidden.weight", 1, HCH, 0, 0);
+    q4_tensor(k, Q4_BF16, NULL, "mtp.fc_hidden.weight", 2, Q4_H, Q4_H, 0);
+    q4_hc(k, "mtp.hyper_connection_mixer", false);
+    k->pre = "mtp.";
+    q4_block(k, g, 0, true, false);
 }
 
 static inline void q4_fill(const q4_ckpt *k, unsigned char *data, uint64_t seed)
@@ -290,9 +312,9 @@ static inline void q4_config(char *out, size_t cap, int budget)
 
 /* Write the tiny Qwen4 into d and open it; with bad_constants, one of the
  * hash's multipliers off by one (the constants check); budget: the
- * indexer's (Q4_IXB: dense for every test). */
-static inline ath_status open_tiny_qwen4_budget(ath_arena *a, ath_model *m, tmpdir *d, uint64_t seed,
-                                                bool bad_constants, int budget)
+ * indexer's (Q4_IXB: dense for every test); mtp: with the draft head. */
+static inline ath_status open_tiny_qwen4_opts(ath_arena *a, ath_model *m, tmpdir *d, uint64_t seed,
+                                              bool bad_constants, int budget, bool mtp)
 {
     static q4_ckpt k;   /* 64 KiB of header: not on the stack */
     memset(&k, 0, sizeof k);
@@ -300,7 +322,7 @@ static inline ath_status open_tiny_qwen4_budget(ath_arena *a, ath_model *m, tmpd
     if (bad_constants)
         g.mult[1]++;
     q4_put(&k, "{");
-    q4_tensors(&k, &g);
+    q4_tensors(&k, &g, mtp);
     q4_put(&k, "}");
     const size_t padded = (k.hlen + 7) & ~(size_t)7, total = 8 + padded + (size_t)k.data;
     unsigned char *file = calloc(1, total);
@@ -320,9 +342,15 @@ static inline ath_status open_tiny_qwen4_budget(ath_arena *a, ath_model *m, tmpd
     return ok ? ath_model_open(m, a, d->path) : ATH_ERR_IO;
 }
 
+static inline ath_status open_tiny_qwen4_budget(ath_arena *a, ath_model *m, tmpdir *d, uint64_t seed,
+                                                bool bad_constants, int budget)
+{
+    return open_tiny_qwen4_opts(a, m, d, seed, bad_constants, budget, false);
+}
+
 static inline ath_status open_tiny_qwen4(ath_arena *a, ath_model *m, tmpdir *d, uint64_t seed, bool bad_constants)
 {
-    return open_tiny_qwen4_budget(a, m, d, seed, bad_constants, Q4_IXB);
+    return open_tiny_qwen4_opts(a, m, d, seed, bad_constants, Q4_IXB, false);
 }
 
 #endif /* ATH_TEST_TINY_QWEN4_H */

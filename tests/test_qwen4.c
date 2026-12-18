@@ -173,6 +173,59 @@ ATH_TEST(qwen4_tiny_sparse)
     ath_arena_free(&a);
 }
 
+/* The draft head (step C10): over the rows 0 … NTOK − 2 (the branches the
+ * main pass leaves, the next tokens), all in one call, in two calls and one
+ * per call give the same bits (the last row's guess and its branches), with
+ * and without threads, dense and sparse. */
+ATH_TEST(qwen4_tiny_draft_pieces)
+{
+    for (int sparse = 0; sparse < 2; sparse++) {
+        ath_arena a, scratch;
+        ath_arena_init(&a, 0);
+        ath_arena_init(&scratch, 0);
+        ath_model m;
+        tmpdir d;
+        ATH_REQUIRE_OK(open_tiny_qwen4_opts(&a, &m, &d, 7, false, sparse ? 4 : Q4_IXB, true));
+        ath_pool pool;
+        ATH_REQUIRE_OK(ath_pool_init(&pool, 3, &a));
+        const int64_t W = m.draft_width;
+        ath_state s;
+        ATH_REQUIRE_OK(ath_state_init(&s, &m, ATH_DTYPE_BF16, NTOK, &a));
+        uint16_t hid[NTOK * Q4_HC * Q4_H];
+        ath_tensor hv;
+        ATH_REQUIRE_OK(ath_tensor_init(&hv, ATH_DTYPE_BF16, 2, (int64_t[]){NTOK, W}, hid, ATH_TIER_RAM));
+        ATH_REQUIRE_OK(ath_model_forward(&m, &(ath_batch){.tokens = TOKENS, .n_tokens = NTOK, .hidden = &hv}, &s, NULL,
+                                         &scratch, &pool));
+        enum { R = NTOK - 1 };
+        static const int whole[] = {R}, split[] = {6, R - 6};
+        float lg[3][Q4_V];
+        uint16_t out[3][Q4_HC * Q4_H];
+        for (int k = 0; k < 3; k++) {
+            const int *sizes = k == 0 ? whole : k == 1 ? split : NULL;
+            const int n_sizes = k == 0 ? 1 : k == 1 ? 2 : R;
+            for (int c = 0, p0 = 0; c < n_sizes; c++) {
+                const int rows = sizes ? sizes[c] : 1;
+                ath_tensor hr, l, o;
+                ATH_REQUIRE_OK(ath_tensor_slice(&hv, 0, p0, rows, &hr));
+                ATH_REQUIRE_OK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, Q4_V}, lg[k], ATH_TIER_RAM));
+                ATH_REQUIRE_OK(ath_tensor_init(&o, ATH_DTYPE_BF16, 2, (int64_t[]){1, W}, out[k], ATH_TIER_RAM));
+                ATH_REQUIRE_OK(ath_model_draft(&m,
+                                               &(ath_draft){.tokens = TOKENS + p0 + 1, .hidden = &hr, .n_tokens = rows,
+                                                            .pos0 = p0, .logits = &l, .hidden_out = &o},
+                                               &s, &scratch, k == 1 ? NULL : &pool));
+                p0 += rows;
+            }
+        }
+        ATH_EXPECT(memcmp(lg[0], lg[1], sizeof lg[0]) == 0 && memcmp(lg[0], lg[2], sizeof lg[0]) == 0);
+        ATH_EXPECT(memcmp(out[0], out[1], sizeof out[0]) == 0 && memcmp(out[0], out[2], sizeof out[0]) == 0);
+        ath_pool_free(&pool);
+        ath_model_close(&m);
+        tmpdir_remove(&d);
+        ath_arena_free(&scratch);
+        ath_arena_free(&a);
+    }
+}
+
 static const char *qwen4_dir(void)
 {
     const char *d = getenv("ATH_QWEN4_DIR");
@@ -257,6 +310,28 @@ static const char *golden4_dir(void)
  * forced), as the reference ran them: the residual entering every layer
  * against the reference's bf16 and f32 runs, and the logits' KL against
  * the f32 run, no larger on the mean than the bf16 reference's. */
+/* The mean KL of our logits [n, V] against the f32 reference's, at most the
+ * bf16 reference's; printed with how many greedy choices agree. */
+static bool kl_gate(const char *what, const float *ours, const float *l32, const float *l16, int64_t n, int64_t V)
+{
+    double ka = 0, kr = 0, kamax = 0;
+    int same = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const float *p32 = l32 + i * V, *p16 = l16 + i * V, *o = ours + i * V;
+        const double k1 = kl_row(p32, o, V), k2 = kl_row(p32, p16, V);
+        ka += k1, kr += k2, kamax = fmax(kamax, k1);
+        int64_t am = 0, ar = 0;
+        for (int64_t v = 1; v < V; v++) {
+            am = o[v] > o[am] ? v : am;
+            ar = p32[v] > p32[ar] ? v : ar;
+        }
+        same += am == ar;
+    }
+    printf("    %s mean KL against f32: athanor %.3e (max %.3e), bf16 reference %.3e; greedy %d of %lld as f32\n", what,
+           ka / (double)n, kamax, kr / (double)n, same, (long long)n);
+    return ka <= kr;
+}
+
 ATH_TEST(qwen4_real_golden)
 {
     char p[1024], gp[1024];
@@ -286,16 +361,22 @@ ATH_TEST(qwen4_real_golden)
     for (int64_t l = 0; l <= L; l++)
         r.res[l] = ath_arena_alloc(&a, (size_t)(N * width) * sizeof(float), 64);
     float *logits = ath_arena_alloc(&a, (size_t)(N * V) * sizeof(float), 64);
-    ATH_REQUIRE(logits);
+    /* the rows the draft head reads (the branches before the final mix) */
+    uint16_t *hid = ath_arena_alloc(&a, (size_t)(N * width) * sizeof *hid, 64);
+    ATH_REQUIRE(logits && hid);
+    ATH_EXPECT_EQ_INT(m.draft_width, width);
     const int32_t *ids = tok->t.data, *sizes = calls->t.data;
     ath_hooks h = {.on_residual = on_residual, .u = &r};
     for (int64_t c = 0, done = 0; c < nc; done += sizes[c++]) {
-        ath_tensor l;
+        ath_tensor l, hv;
         ATH_REQUIRE_OK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){sizes[c], V}, logits + done * V, ATH_TIER_RAM));
+        ATH_REQUIRE_OK(ath_tensor_init(&hv, ATH_DTYPE_BF16, 2, (int64_t[]){sizes[c], width}, hid + done * width,
+                                       ATH_TIER_RAM));
         r.row0 = done;
         const double t0 = ath_clock_s();
-        ATH_REQUIRE_OK(ath_model_forward(&m, &(ath_batch){.tokens = ids + done, .n_tokens = sizes[c], .logits = &l},
-                                         &s, &h, &scratch, &pool));
+        ATH_REQUIRE_OK(ath_model_forward(
+            &m, &(ath_batch){.tokens = ids + done, .n_tokens = sizes[c], .logits = &l, .hidden = m.n_draft_layers ? &hv : NULL},
+            &s, &h, &scratch, &pool));
         printf("    call %lld: %d tokens, %.2f s\n", (long long)c, sizes[c], ath_clock_s() - t0);
     }
     for (int64_t l = 0; l <= L; l++) {
@@ -309,22 +390,35 @@ ATH_TEST(qwen4_real_golden)
         if (l < 4 || l % 8 == 0 || l >= L - 1)
             printf("    %-9s against bf16 %.4f, f32 %.4f\n", l < L ? n16 : "final", s16, s32);
     }
-    double ka = 0, kr = 0, kamax = 0;
-    int same = 0;
-    for (int64_t i = 0; i < N; i++) {
-        const float *p32 = (const float *)lg32->t.data + i * V, *p16 = (const float *)lg->t.data + i * V;
-        const double k1 = kl_row(p32, logits + i * V, V), k2 = kl_row(p32, p16, V);
-        ka += k1, kr += k2, kamax = fmax(kamax, k1);
-        int64_t am = 0, ar = 0;
-        for (int64_t v = 1; v < V; v++) {
-            am = logits[i * V + v] > logits[i * V + am] ? v : am;
-            ar = p32[v] > p32[ar] ? v : ar;
+    ATH_EXPECT(kl_gate("model", logits, lg32->t.data, lg->t.data, N, V));
+
+    /* the draft head (step C10): row p reads the branches at p and the token
+     * at p + 1, one row per call (all the rows in one call give the same
+     * bits: qwen4_tiny_draft_pieces) */
+    const ath_safetensors_entry *ml = ath_safetensors_find(&g, "mtp_logits"), *ml32 = ath_safetensors_find(&g, "mtp_logits32");
+    if (m.n_draft_layers && ml && ml32) {
+        float *guess = ath_arena_alloc(&a, (size_t)(N * V) * sizeof(float), 64);
+        float *r16 = ath_arena_alloc(&a, (size_t)(N * V) * sizeof(float), 64);
+        float *r32 = ath_arena_alloc(&a, (size_t)(N * V) * sizeof(float), 64);
+        ATH_REQUIRE(guess && r16 && r32);
+        int64_t n = 0;
+        for (int64_t p0 = 0; p0 < N - 1;) {
+            const int64_t rows = 1, last = p0;
+            ath_tensor hv, l1;
+            ATH_REQUIRE_OK(ath_tensor_init(&hv, ATH_DTYPE_BF16, 2, (int64_t[]){rows, width}, hid + p0 * width,
+                                           ATH_TIER_RAM));
+            ATH_REQUIRE_OK(ath_tensor_init(&l1, ATH_DTYPE_F32, 2, (int64_t[]){1, V}, guess + n * V, ATH_TIER_RAM));
+            ATH_REQUIRE_OK(ath_model_draft(&m,
+                                           &(ath_draft){.tokens = ids + p0 + 1, .hidden = &hv, .n_tokens = (int32_t)rows,
+                                                        .pos0 = (int32_t)p0, .logits = &l1},
+                                           &s, &scratch, &pool));
+            memcpy(r16 + n * V, (const float *)ml->t.data + last * V, (size_t)V * sizeof(float));
+            memcpy(r32 + n * V, (const float *)ml32->t.data + last * V, (size_t)V * sizeof(float));
+            n++;
+            p0 += rows;
         }
-        same += am == ar;
+        ATH_EXPECT(kl_gate("draft", guess, r32, r16, n, V));
     }
-    printf("    mean KL against f32: athanor %.3e (max %.3e), bf16 reference %.3e; greedy %d of %lld as f32\n", ka / N,
-           kamax, kr / N, same, (long long)N);
-    ATH_EXPECT(ka / N <= kr / N);
     ath_pool_free(&pool);
     ath_model_close(&m);
     ath_safetensors_close(&g);
@@ -336,6 +430,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(qwen4_tiny_binding),
     ATH_TEST_ENTRY(qwen4_tiny_pieces),
     ATH_TEST_ENTRY(qwen4_tiny_sparse),
+    ATH_TEST_ENTRY(qwen4_tiny_draft_pieces),
     ATH_TEST_ENTRY(qwen4_real_binding),
     ATH_TEST_ENTRY(qwen4_real_golden),
 };

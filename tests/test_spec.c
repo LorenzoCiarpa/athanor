@@ -9,10 +9,13 @@
  * the real checkpoint (ATH_MODEL_DIR, Qwen3.5-0.8B; skipped without it),
  * with its weights packed as bench and chat run them, where the share of
  * guesses kept is printed. And the binding and the argument checks of the
- * draft head.
+ * draft head. The same on a tiny Qwen4 with its MTP head (step C10): hidden
+ * rows of its branches, the states of its n-gram layer after each token,
+ * dense and sparse attention.
  */
 #include "test.h"
 #include "tiny.h"
+#include "tiny_qwen4.h"
 #include "util.h"
 
 #include "core/rng.h"
@@ -241,6 +244,79 @@ ATH_TEST(spec_matches_plain_tiny)
     ath_model_close(&t.m);
     tmpdir_remove(&t.d);
     ath_arena_free(&t.a);
+}
+
+/* ---- a tiny Qwen4 with its MTP head (step C10) ---------------------------------- */
+
+ATH_TEST(qwen4_draft_binding_tiny)
+{
+    tiny_model t;
+    ath_arena_init(&t.a, 0);
+    ATH_REQUIRE_OK(open_tiny_qwen4_opts(&t.a, &t.m, &t.d, 3, false, Q4_IXB, true));
+    ATH_EXPECT_EQ_INT(t.m.n_draft_layers, 1);
+    ATH_EXPECT_EQ_INT(t.m.draft_width, Q4_HC * Q4_H);
+    uint32_t draft = 0;
+    for (uint32_t i = 0; i < t.m.n_params; i++) {
+        const ath_param *p = &t.m.params[i];
+        draft += (p->flags & ATH_P_DRAFT) != 0;
+        if (p->flags & ATH_P_DRAFT)
+            ATH_EXPECT(p->layer == -1 || p->layer == t.m.n_layers);
+    }
+    /* 4 inputs, the mix's 3, the layer's 2 × 4 residual, 9 attention, 5 MoE
+     * and 6 per expert */
+    ATH_EXPECT_EQ_INT(draft, 4 + 3 + 8 + 9 + 5 + 6 * Q4_E);
+    ATH_EXPECT_EQ_INT(t.m.n_ignored, 1);   /* the vision encoder's group; "mtp." is not ignored */
+    uint32_t hidden = 0, kv = 0;
+    for (uint32_t i = 0; i < t.m.n_states; i++) {
+        const ath_state_spec *sp = &t.m.states[i];
+        hidden += sp->kind == ATH_STATE_HIDDEN && sp->fixed == Q4_HC * Q4_H;
+        kv += sp->kind == ATH_STATE_KV && sp->layer == t.m.n_layers;
+    }
+    ATH_EXPECT_EQ_INT(hidden, 1);
+    ATH_EXPECT_EQ_INT(kv, 3);   /* keys and values, the indexer's keys, the compressed keys */
+    ath_model_close(&t.m);
+    tmpdir_remove(&t.d);
+
+    /* without the MTP tensors there is no draft head */
+    ath_model m;
+    tmpdir d;
+    ATH_REQUIRE_OK(open_tiny_qwen4(&t.a, &m, &d, 3, false));
+    ATH_EXPECT_EQ_INT(m.n_draft_layers, 0);
+    ATH_EXPECT_EQ_INT(m.n_ignored, 2);
+    ath_model_close(&m);
+    tmpdir_remove(&d);
+    ath_arena_free(&t.a);
+}
+
+ATH_TEST(qwen4_spec_matches_plain_tiny)
+{
+    enum { NP = 9, NG = 60, CAP = 80 };
+    static const int32_t prompt[NP] = {3, 1, 4, 1, 5, 9, 2, 6, 5};
+    for (int sparse = 0; sparse < 2; sparse++) {
+        tiny_model t;
+        ath_arena_init(&t.a, 0);
+        ATH_REQUIRE_OK(open_tiny_qwen4_opts(&t.a, &t.m, &t.d, 6, false, sparse ? 4 : Q4_IXB, true));
+        ath_pool pool;
+        ATH_REQUIRE_OK(ath_pool_init(&pool, 3, &t.a));
+        ath_state s;
+        ATH_REQUIRE_OK(ath_state_init(&s, &t.m, ATH_DTYPE_BF16, CAP, &t.a));
+        counts c1, c2, c3;
+        const char *w1 = sparse ? "qwen4 sparse, 1 thread " : "qwen4, 1 thread ";
+        const char *w2 = sparse ? "qwen4 sparse, 3 threads" : "qwen4, 3 threads";
+        const char *w3 = sparse ? "qwen4 sparse, chains of 4" : "qwen4, chains of 4";
+        compare(t_, &t.m, &s, NULL, prompt, NP, 4, NG, w1, &c1, &(setting){0, 1, 0});
+        ATH_EXPECT_OK(ath_model_prepare(&t.m, &t.a, &pool));
+        compare(t_, &t.m, &s, &pool, prompt, NP, 64, NG, w2, &c2, &(setting){0, 1, 0});
+        compare(t_, &t.m, &s, &pool, prompt, NP, 64, NG, w3, &c3, &(setting){0, 4, 0});
+        /* every path of a step ran (the tiny head's guesses are random: a
+         * chain of 4 is rarely kept whole, a single guess sometimes) */
+        ATH_EXPECT(c1.all > 0 && c1.none > 0);
+        ATH_EXPECT(c3.some > 0 && c3.none > 0);
+        ath_pool_free(&pool);
+        ath_model_close(&t.m);
+        tmpdir_remove(&t.d);
+        ath_arena_free(&t.a);
+    }
 }
 
 /* An answer that ends at a stop token (an end of text), then a second turn:
@@ -496,6 +572,8 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(spec_matches_plain_tiny),
     ATH_TEST_ENTRY(spec_stops_like_plain_tiny),
     ATH_TEST_ENTRY(draft_checks),
+    ATH_TEST_ENTRY(qwen4_draft_binding_tiny),
+    ATH_TEST_ENTRY(qwen4_spec_matches_plain_tiny),
     ATH_TEST_ENTRY(spec_matches_plain_model),
 };
 
