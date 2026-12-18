@@ -6,18 +6,43 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C5: the last quarter of the prefill** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c5-cpu-fusion`, from `c4-cpu-prefill`, at the maintainer's request (all four tasks of the preview). **Done 2026-12-18** (committed locally, not pushed).
+**Step C6: speculative decoding with the MTP head on the CPU** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c6-cpu-mtp`, from `c5-cpu-fusion`, at the maintainer's request (the prefill is good enough for now; decode next, with MTP).
+
+Goal: decode faster than the memory bound of one token per read of the weights, with the tokens of plain decoding. A decode step reads 1505 MB (about 26 ms per token at the measured 57–59 GB/s, 38 tokens/s); a pass of 2 tokens reads the same weights once. Qwen3.5-0.8B carries a multi-token prediction head (`mtp.*`, 41 MB, one full-attention layer); on `main`, step 13 made it the draft head (`src/infer/spec.c`) and measured acceptance of 86 % on code and 76 % on a story. The head reads the shared output head (509 MB) for its guess, so a guess costs about a third of a step: about 1.3 times plain decoding is the expected gain, more if the guess reads a part of the vocabulary.
+
+### Tasks
+
+- [ ] **C6.1 Contract.** From step 13 on `main`: `ath_batch.hidden` (every token's output after the final norm), `ath_draft` and the family's `draft`, `ath_model_draft`, `ATH_P_DRAFT`, `ATH_STATE_HIDDEN`, `ath_state.n_draft`, `ath_model.n_draft_layers`.
+- [ ] **C6.2 The family.** The MTP tensors bound as the draft head (no longer an ignored group); its state (the layer's KV cache and the input waiting for the next token); the forward pass's hidden output; `ath_qwen35_draft`; `prepare` packs the head's matmul weights.
+- [ ] **C6.3 `src/infer/spec.{c,h}`.** The speculative decoder of step 13 on the CPU: draft one token, verify two in one pass, on a rejection restore the convolution and recurrent state from a copy and run the chosen token with the next pass.
+- [ ] **C6.4 The tools.** `athanor bench --mtp` (decode tokens/s, acceptance) and `athanor chat --mtp`.
+- [ ] **C6.5 A cheaper guess.** The guess only decides how many tokens a pass keeps: its output head can read part of the vocabulary (the most frequent tokens), to cut the 509 MB a guess reads; measured as acceptance and tokens/s.
+- [ ] **C6.6 Report and documentation.** Decode with and without MTP on chat prompts (code, prose), acceptance; against llama.cpp; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+
+### Acceptance criteria
+
+1. With MTP, greedy decoding gives plain decoding's tokens, bit for bit (a test on the real model and on a tiny one).
+2. Plain decoding and the forward pass unchanged: `test_golden`, `test_forward` (mean KL 2.129e-04), chat md5 `9a39e093…`, with and without `ATH_NO_AVX512=1`.
+3. Decode tokens/s with and without MTP and the acceptance rate reported (`docs/BENCHMARKS.md`).
+4. `make test` green with zero warnings, also with `DEBUG=1`; ThreadSanitizer clean on the pool and op tests; `ldd` unchanged.
+5. Documentation listed in C6.6 updated.
+
+## Completed steps
+
+### Step C5
+
+**Step C5: the last quarter of the prefill** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c5-cpu-fusion`, from `c4-cpu-prefill`, at the maintainer's request (all four tasks of the preview). **Done 2026-12-18** (committed locally, not pushed); step C6 followed.
 
 Goal: closer to the CPU's ceiling with the references' bits. At the end of step C4 athanor prefilled at about 70 % of the theoretical ceiling (about 4200 tokens/s at 512 and 4096 tokens: the bf16 rate of about 4.9 TFLOP/s on 8 cores, the recurrence on the multiply units, the head from memory). Profile of 2026-12-18 on an idle machine (`e3c6596`, ms per call): pp512 177 = matmul 125, recurrence 17, head 9, norms 8, elementwise 8, convolution 6, attention 3; pp4096 1459 = matmul 957, recurrence 143, attention 129, norms 86, elementwise 71, convolution 49, rest 14.
 
-### Tasks
+#### Tasks
 
 - [x] **C5.1 The matmul at oneDNN's rate in the model.** (a, b) A prompt's matmuls of one input in one run of the pool, the tasks shared out by work, so that a task has several blocks of 64 outputs and the next one's prefetch works: the matmuls of a 512-token prompt 137.7 → 128.8 ms, of a 4096-token one 992 → 979 ms (16 tasks per thread stayed best of 4 to 32). (c) A spinning pool thread yields its core every 64 pauses: with one core busy (`yes > /dev/null`) pure spinning made a 512-token prompt a third slower than sleeping workers (1600 against 2406 tokens/s); with the yield it is as fast as sleeping under load and as fast as spinning on an idle machine, and spinning now starts at 16 tokens (a 128-token prompt +4.5 %). (d) Prompts of 8 to 255 rows: x packed once for all the matmuls of one input and their tiles in one run: the matmuls of a 128-token prompt 37.1 → 35.2 ms. In the model the matmuls now run at about 4.0–4.1 TFLOP/s at 512 tokens and 4.2 at 4096 (machine with a browser open); `gemm_bench --cold` puts cold weights at about 3 % at 512 rows.
 - [x] **C5.2 The recurrence in one pass per token.** Token t's update and output and token t + 1's decay and prediction in one pass over the rows (`run_cols`): half the loads and stores, the same operations per element. Alone, the recurrence then runs at about 2.3 TSC cycles per token, row and block of 16 columns on one thread, near the 2 cycles its 4 multiplies need on two units (a scratch program); in the model it took about 50 % more, because the profile's "recurrence" also holds the gates, which ran on the calling thread: `ath_gdn_gates_fast` runs them on the pool with the reference's function. A/B (a machine with a browser using about half a core): recurrence 142 → 120 ms at 4096 tokens, 18.7 → 14.5 ms at 512; one pass alone gave 142 → 135.
 - [x] **C5.3 Fused row-wise ops.** Gate, up and SwiGLU in one pass in long bf16 prompts (`ath_matmul_swiglu_fast`: each block's outputs rounded as stored, then SwiGLU, only h written): elementwise 64 → 25 ms at 4096 tokens, the matmuls +25, pp4096 about +2 %. The convolution with the L2 norms of q and k (`ath_conv_l2norm_fast`, one pass per token, the row kept in a buffer): convolution 52 → 68 ms, norms 78 → 33, pp4096 about +2 %. Measured and dropped: the residual addition with the next RMSNorm (no change; the addition was already a fast streaming pass). Not done: attention's output gate (6 layers, a few ms) and the gated RMSNorm (about 18 ms at 4096 tokens; the recurrence's tasks hold half a head, the norm needs a whole one).
 - [x] **C5.4 Report and documentation.** `docs/results/2026-12-18-cpu-suite/` (run4, run5, the step's A/B table); `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. Every new path gives its reference's bits, also with `ATH_NO_AVX512=1`.
 2. The forward pass gives the same bits as at the end of step C4: `test_golden` and `test_forward` with the same numbers (mean KL 2.129e-04), and `athanor chat -p <635-token prompt> --temp 0 --max-tokens 48` md5 `9a39e093…` after each commit, with and without `ATH_NO_AVX512=1`.
@@ -34,8 +59,6 @@ Result (2026-12-18; a machine in use, report `docs/results/2026-12-18-cpu-suite/
 | 3 | measured | the A/B table of the report; suite run5: pp128 2196, pp512 2865 (3221 in a check right after), pp4096 3030 tokens/s against vLLM's 2115, 3062, 2610; decode 37.8 and 35.3 against llama.cpp's 36.9 and 35.8 |
 | 4 | tests | 24 + 11 + 24 + 1 + 8 + 12 tests pass, zero warnings, also with `DEBUG=1`; `test_core` and `test_ops` under ThreadSanitizer: no report; `ldd`: `libm`, `libc` only |
 | 5 | documentation | as listed |
-
-## Completed steps
 
 ### Step C4
 
