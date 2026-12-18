@@ -51,7 +51,18 @@ typedef struct {
     int64_t                  P;     /* tokens before them (n_past)    */
     float                    eps;   /* rms_norm_eps                   */
     ath_tensor               pos;   /* i32 [T]: P, P + 1, ...         */
+    ath_profile             *prof;  /* the caller's profile, or NULL  */
 } fwd;
+
+/* Run call (an ath_status expression) and return its status on failure;
+ * with a profile, add its time to kind. */
+#define OP(f, kind, call)                                          \
+    do {                                                           \
+        const double op_t0_ = (f)->prof ? ath_clock_s() : 0.0;     \
+        ATH_CHECK(call);                                           \
+        if ((f)->prof)                                             \
+            (f)->prof->seconds[kind] += ath_clock_s() - op_t0_;    \
+    } while (0)
 
 /* ---- tensors ------------------------------------------------------------------- */
 
@@ -123,7 +134,7 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     {
         const ath_tensor *w[3] = {&L->q_proj->t, &L->k_proj->t, &L->v_proj->t};
         ath_tensor *o[3] = {&qg, &k, &v_flat};
-        ATH_CHECK(ath_matmul_fast_n(xn, w, o, 3, f->pool, f->a));
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 3, f->pool, f->a));
     }
     ATH_CHECK(tmp(f, &q, act, 3, T, nh, hd));
     ATH_CHECK(tmp(f, &gate, act, 3, T, nh, hd));
@@ -138,23 +149,24 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     ATH_CHECK(view(&k, &k_rows, 2, T * nkv, hd, 0));
     ATH_CHECK(tmp(f, &qn, act, 2, T * nh, hd, 0));
     ATH_CHECK(tmp(f, &kn, act, 2, T * nkv, hd, 0));
-    ATH_CHECK(ath_rmsnorm_fast(&q_rows, &L->q_norm->t, 1.0f, f->eps, &qn, f->pool));
-    ATH_CHECK(ath_rmsnorm_fast(&k_rows, &L->k_norm->t, 1.0f, f->eps, &kn, f->pool));
+    OP(f, ATH_PROF_NORM, ath_rmsnorm_fast(&q_rows, &L->q_norm->t, 1.0f, f->eps, &qn, f->pool));
+    OP(f, ATH_PROF_NORM, ath_rmsnorm_fast(&k_rows, &L->k_norm->t, 1.0f, f->eps, &kn, f->pool));
     ATH_CHECK(view(&qn, &qn3, 3, T, nh, hd));
     ATH_CHECK(view(&kn, &kn3, 3, T, nkv, hd));
     ATH_CHECK(tmp(f, &qr, act, 3, T, nh, hd));
-    ATH_CHECK(ath_rope_fast(&qn3, &f->pos, c->rope_dim, (float)c->rope_theta, &qr, f->pool));
-    ATH_CHECK(ath_rope_fast(&kn3, &f->pos, c->rope_dim, (float)c->rope_theta, &k_new, f->pool));
+    OP(f, ATH_PROF_ELEMENTWISE, ath_rope_fast(&qn3, &f->pos, c->rope_dim, (float)c->rope_theta, &qr, f->pool));
+    OP(f, ATH_PROF_ELEMENTWISE, ath_rope_fast(&kn3, &f->pos, c->rope_dim, (float)c->rope_theta, &k_new, f->pool));
 
     /* attention over positions 0 … S − 1, output gate, output projection */
     ath_tensor o, o_flat, gate_flat, og;
     ATH_CHECK(tmp(f, &o, act, 3, T, nh, hd));
-    ATH_CHECK(ath_attn_fast(&qr, &k_all, &v_all, (float)(1.0 / sqrt((double)hd)), &o, f->pool, f->a));
+    OP(f, ATH_PROF_ATTENTION, ath_attn_fast(&qr, &k_all, &v_all, (float)(1.0 / sqrt((double)hd)), &o, f->pool, f->a));
     ATH_CHECK(view(&o, &o_flat, 2, T, nh * hd, 0));
     ATH_CHECK(view(&gate, &gate_flat, 2, T, nh * hd, 0));
     ATH_CHECK(tmp(f, &og, act, 2, T, nh * hd, 0));
-    ATH_CHECK(ath_sigmoid_mul_fast(&o_flat, &gate_flat, &og, f->pool));
-    return ath_matmul_fast(&og, &L->o_proj->t, out, f->pool, f->a);
+    OP(f, ATH_PROF_ELEMENTWISE, ath_sigmoid_mul_fast(&o_flat, &gate_flat, &og, f->pool));
+    OP(f, ATH_PROF_MATMUL, ath_matmul_fast(&og, &L->o_proj->t, out, f->pool, f->a));
+    return ATH_OK;
 }
 
 /* Gated DeltaNet (contract, Gated DeltaNet layer): projections; causal conv
@@ -177,14 +189,14 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     {
         const ath_tensor *w[4] = {&L->qkv_proj->t, &L->z_proj->t, &L->a_proj->t, &L->b_proj->t};
         ath_tensor *o[4] = {&qkv, &z, &a, &b};
-        ATH_CHECK(ath_matmul_fast_n(xn, w, o, 4, f->pool, f->a));
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 4, f->pool, f->a));
     }
 
     /* convolution over all conv_dim channels, then the split into q, k, v */
     ath_tensor conv_state, mixed, q, k, v, q2, k2, v2;
     ATH_CHECK(wrap(&conv_state, act, f->s->buf[L->conv_state], 2, c->conv_kernel - 1, conv_dim, 0));
     ATH_CHECK(tmp(f, &mixed, act, 2, T, conv_dim, 0));
-    ATH_CHECK(ath_conv_fast(&qkv, &L->conv->t, &conv_state, ATH_ACT_SILU, &mixed, f->pool));
+    OP(f, ATH_PROF_CONV, ath_conv_fast(&qkv, &L->conv->t, &conv_state, ATH_ACT_SILU, &mixed, f->pool));
     ATH_CHECK(tmp(f, &q, act, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &k, act, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &v, act, 3, T, nv, dv));
@@ -199,25 +211,26 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     ath_tensor qn, kn, g, beta, rec, o;
     ATH_CHECK(tmp(f, &qn, ATH_DTYPE_F32, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &kn, ATH_DTYPE_F32, 3, T, nk, dk));
-    ATH_CHECK(ath_l2norm_fast(&q, L2NORM_EPS, &qn, f->pool));
-    ATH_CHECK(ath_l2norm_fast(&k, L2NORM_EPS, &kn, f->pool));
+    OP(f, ATH_PROF_NORM, ath_l2norm_fast(&q, L2NORM_EPS, &qn, f->pool));
+    OP(f, ATH_PROF_NORM, ath_l2norm_fast(&k, L2NORM_EPS, &kn, f->pool));
     /* beta = sigmoid(b) is rounded to the activation dtype, as the reference
      * computes it on the bf16 projection; g is fp32 */
     ATH_CHECK(tmp(f, &g, ATH_DTYPE_F32, 2, T, nv, 0));
     ATH_CHECK(tmp(f, &beta, act, 2, T, nv, 0));
-    ATH_CHECK(ath_gdn_gates_ref(&a, &b, &L->a_log->t, &L->dt_bias->t, &g, &beta));
+    OP(f, ATH_PROF_RECURRENCE, ath_gdn_gates_ref(&a, &b, &L->a_log->t, &L->dt_bias->t, &g, &beta));
     ATH_CHECK(wrap(&rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, nv, dk, dv));
     ATH_CHECK(tmp(f, &o, act, 3, T, nv, dv));
-    ATH_CHECK(ath_gdn_fast(&qn, &kn, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), &rec, &o, f->pool));
+    OP(f, ATH_PROF_RECURRENCE, ath_gdn_fast(&qn, &kn, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), &rec, &o, f->pool));
 
     /* gated RMSNorm per value head, then the output projection */
     ath_tensor o_rows, z_rows, on, on_flat;
     ATH_CHECK(view(&o, &o_rows, 2, T * nv, dv, 0));
     ATH_CHECK(view(&z, &z_rows, 2, T * nv, dv, 0));
     ATH_CHECK(tmp(f, &on, act, 2, T * nv, dv, 0));
-    ATH_CHECK(ath_rmsnorm_gated_fast(&o_rows, &z_rows, &L->norm->t, f->eps, &on, f->pool));
+    OP(f, ATH_PROF_NORM, ath_rmsnorm_gated_fast(&o_rows, &z_rows, &L->norm->t, f->eps, &on, f->pool));
     ATH_CHECK(view(&on, &on_flat, 2, T, value_dim, 0));
-    return ath_matmul_fast(&on_flat, &L->out_proj->t, out, f->pool, f->a);
+    OP(f, ATH_PROF_MATMUL, ath_matmul_fast(&on_flat, &L->out_proj->t, out, f->pool, f->a));
+    return ATH_OK;
 }
 
 /* SwiGLU MLP (contract, MLP): down(silu(gate(x)) · up(x)). */
@@ -231,10 +244,11 @@ static ath_status mlp(fwd *f, const ath_qwen35_layer *L, const ath_tensor *xn, a
     {
         const ath_tensor *w[2] = {&L->gate_proj->t, &L->up_proj->t};
         ath_tensor *o[2] = {&gate, &up};
-        ATH_CHECK(ath_matmul_fast_n(xn, w, o, 2, f->pool, f->a));
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 2, f->pool, f->a));
     }
-    ATH_CHECK(ath_swiglu_fast(&gate, &up, &h, f->pool));
-    return ath_matmul_fast(&h, &L->down_proj->t, out, f->pool, f->a);
+    OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&gate, &up, &h, f->pool));
+    OP(f, ATH_PROF_MATMUL, ath_matmul_fast(&h, &L->down_proj->t, out, f->pool, f->a));
+    return ATH_OK;
 }
 
 /* One decoder layer, in place on the residual stream x [T, hidden]. Both
@@ -247,16 +261,17 @@ static ath_status layer(fwd *f, int32_t l, ath_tensor *x)
     ATH_CHECK(tmp(f, &xn, f->act, 2, T, H, 0));
     ATH_CHECK(tmp(f, &y, f->act, 2, T, H, 0));
 
-    ATH_CHECK(ath_rmsnorm_fast(x, &L->input_norm->t, 1.0f, f->eps, &xn, f->pool));
+    OP(f, ATH_PROF_NORM, ath_rmsnorm_fast(x, &L->input_norm->t, 1.0f, f->eps, &xn, f->pool));
     if (f->c->mixer[l] == ATH_QWEN35_ATTENTION)
         ATH_CHECK(attention(f, L, &xn, &y));
     else
         ATH_CHECK(gated_deltanet(f, L, &xn, &y));
-    ATH_CHECK(ath_add_fast(x, &y, x, f->pool));
+    OP(f, ATH_PROF_ELEMENTWISE, ath_add_fast(x, &y, x, f->pool));
 
-    ATH_CHECK(ath_rmsnorm_fast(x, &L->post_norm->t, 1.0f, f->eps, &xn, f->pool));
+    OP(f, ATH_PROF_NORM, ath_rmsnorm_fast(x, &L->post_norm->t, 1.0f, f->eps, &xn, f->pool));
     ATH_CHECK(mlp(f, L, &xn, &y));
-    return ath_add_fast(x, &y, x, f->pool);
+    OP(f, ATH_PROF_ELEMENTWISE, ath_add_fast(x, &y, x, f->pool));
+    return ATH_OK;
 }
 
 /* ---- entry point ------------------------------------------------------------------ */
@@ -272,7 +287,7 @@ ath_status ath_qwen35_forward(const ath_model *m, const ath_batch *b, ath_state 
     }
     fwd f = {
         .m = m, .c = c, .s = s, .a = scratch, .pool = pool, .act = s->act,
-        .T = b->n_tokens, .P = s->n_past, .eps = (float)c->rms_eps,
+        .T = b->n_tokens, .P = s->n_past, .eps = (float)c->rms_eps, .prof = h ? h->profile : NULL,
     };
     const int64_t T = f.T, H = c->hidden;
 
@@ -302,6 +317,7 @@ ath_status ath_qwen35_forward(const ath_model *m, const ath_batch *b, ath_state 
     if (b->logits->shape[0] == 1)
         ATH_CHECK(ath_tensor_slice(&x, 0, T - 1, 1, &rows));
     ATH_CHECK(tmp(&f, &xn, f.act, 2, rows.shape[0], H, 0));
-    ATH_CHECK(ath_rmsnorm_fast(&rows, &q->norm->t, 1.0f, f.eps, &xn, f.pool));
-    return ath_matmul_fast(&xn, &q->head->t, b->logits, f.pool, f.a);
+    OP(&f, ATH_PROF_NORM, ath_rmsnorm_fast(&rows, &q->norm->t, 1.0f, f.eps, &xn, f.pool));
+    OP(&f, ATH_PROF_HEAD, ath_matmul_fast(&xn, &q->head->t, b->logits, f.pool, f.a));
+    return ATH_OK;
 }

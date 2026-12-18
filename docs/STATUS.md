@@ -13,7 +13,7 @@ Goal: athanor's CPU prefill faster than vLLM's, the fastest of the engines on th
 ### Tasks
 
 - [x] **C4.1 The CPU suite.** `tools/dev/cpu_suite.sh` measures athanor, llama.cpp and vLLM one at a time, each for under a minute; `tools/dev/vllm_cpu_bench.py` is step C2's vLLM script with its start-up time. Baseline: `docs/results/2026-12-18-cpu-suite/` (run1).
-- [ ] **C4.2 A profile per op.** `athanor bench --profile`: the time of each kind of op in the forward pass, for prompts and for decode steps, through the forward pass's hooks.
+- [x] **C4.2 A profile per op.** `athanor bench --profile`: the time of each kind of op in the forward pass, for prompts and for decode steps, through the forward pass's hooks.
 - [ ] **C4.3 The Gated DeltaNet recurrence.** Several blocks of 16 state columns per task, their chains interleaved, so that the latency of the reference's ordered sums is hidden; q and k converted once per token.
 - [ ] **C4.4 Weights packed once.** The bf16 matmul weights packed at load into the layout of the tiles path, used by prompts and decode, instead of packing them on every call.
 - [ ] **C4.5 The matmul kernel.** A tile shape with fewer loads per VDPBF16PS.

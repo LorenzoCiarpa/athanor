@@ -172,10 +172,31 @@ ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *
                        m->vocab_size);
     ATH_CHECK(check_logits(m, b));
 
+    ath_profile *prof = h ? h->profile : NULL;
+    const double t0 = prof ? ath_clock_s() : 0.0;
     ath_arena_pos mark = ath_arena_mark(scratch);
     ath_status st = m->family->forward(m, b, s, h, scratch, pool);
     ath_arena_reset(scratch, mark);
+    if (prof) {
+        prof->total += ath_clock_s() - t0;
+        prof->calls++;
+        prof->tokens += b->n_tokens;
+    }
     if (st == ATH_OK)
         s->n_past += b->n_tokens;
     return st;
+}
+
+const char *ath_prof_kind_name(ath_prof_kind k)
+{
+    static const char *const names[ATH_PROF_KINDS] = {
+        [ATH_PROF_MATMUL]      = "matmul",
+        [ATH_PROF_HEAD]        = "head",
+        [ATH_PROF_ATTENTION]   = "attention",
+        [ATH_PROF_RECURRENCE]  = "recurrence",
+        [ATH_PROF_CONV]        = "conv",
+        [ATH_PROF_NORM]        = "norm",
+        [ATH_PROF_ELEMENTWISE] = "elementwise",
+    };
+    return (unsigned)k < ATH_PROF_KINDS ? names[k] : "unknown";
 }

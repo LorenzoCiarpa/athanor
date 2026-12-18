@@ -234,6 +234,31 @@ typedef struct {
                              * token) or [1, vocab_size] (the last token only)            */
 } ath_batch;
 
+/* Kinds of work in a forward pass, for a profile. */
+typedef enum {
+    ATH_PROF_MATMUL,       /* the layers' projections                                  */
+    ATH_PROF_HEAD,         /* the output projection (logits)                           */
+    ATH_PROF_ATTENTION,    /* softmax attention over the KV cache                      */
+    ATH_PROF_RECURRENCE,   /* linear-attention recurrences and their gates             */
+    ATH_PROF_CONV,         /* short causal convolutions                                */
+    ATH_PROF_NORM,         /* RMS and L2 norms                                         */
+    ATH_PROF_ELEMENTWISE,  /* activations, RoPE, gating products, residual additions   */
+    ATH_PROF_KINDS
+} ath_prof_kind;
+
+/* Time spent in forward passes (step C4). The family adds the seconds of
+ * each op it runs to the op's kind; ath_model_forward adds the whole call
+ * to total, so total minus the kinds is the rest (embedding, copies,
+ * bookkeeping). Zero it before use; it adds up over calls. */
+typedef struct {
+    double  seconds[ATH_PROF_KINDS];
+    double  total;
+    int64_t calls, tokens;
+} ath_profile;
+
+/* A short name of each kind, as profiles print it ("matmul", "head", ...). */
+const char *ath_prof_kind_name(ath_prof_kind k);
+
 /* Callbacks from inside the forward pass. Every member may be NULL; the
  * tensors are valid during the call only and must not be written. */
 typedef struct {
@@ -243,6 +268,9 @@ typedef struct {
      * it (phase 3); the forward tests compare it with the reference. */
     void (*on_residual)(void *u, int32_t layer, const ath_tensor *x);
     void  *u;
+    /* If not NULL, the time of the call by kind of op (ath_profile). Timing
+     * changes nothing else; without a profile the family reads no clock. */
+    ath_profile *profile;
 } ath_hooks;
 
 struct ath_family {

@@ -17,6 +17,10 @@
  * (ath_state_copy), so a deep test does not pay its prompt on every run.
  * The JSON report (--json) records the hardware, the software, the model
  * files, the workload, the method and every measured run.
+ *
+ * --profile (step C4) adds the time of each kind of op per forward call of
+ * a test, warm-up runs included and a tg test's depth prompt excluded,
+ * through the forward pass's hooks (ath_profile).
  */
 #include "commands.h"
 
@@ -59,6 +63,7 @@ void ath_cmd_bench_usage(FILE *out)
             "  --threads <n>         CPU threads (default: all online CPUs)\n"
             "  --f32                 f32 activations and state (default bf16, as athanor chat)\n"
             "  --seed <n>            seed of the token ids (default 1)\n"
+            "  --profile             also the time of each kind of op per forward call\n"
             "  --json <file>         write the report there\n",
             MAX_REPS);
 }
@@ -69,7 +74,7 @@ typedef struct {
     int32_t     n_prompts, n_depths;
     int32_t     gen, reps, warmup, chunk, threads;
     uint64_t    seed;
-    bool        f32;
+    bool        f32, profile;
 } options;
 
 typedef struct {
@@ -80,6 +85,7 @@ typedef struct {
     double  s[MAX_REPS]; /* seconds of each measured run                              */
     double  ttft[MAX_REPS];
     int32_t runs;
+    ath_profile prof;    /* --profile: every forward call of the test's runs           */
 } result;
 
 typedef struct {
@@ -131,22 +137,22 @@ static bool parse_list(const char *s, bool keep0, int64_t *out, int32_t *n)
 
 /* ids[0 .. n) into the state, in pieces of chunk tokens (0: all at once);
  * the logits of the last token if want. */
-static ath_status feed(bench *b, const int32_t *ids, int64_t n, int32_t chunk, bool want)
+static ath_status feed(bench *b, const int32_t *ids, int64_t n, int32_t chunk, bool want, const ath_hooks *h)
 {
     const int64_t step = chunk > 0 ? chunk : n;
     for (int64_t i = 0; i < n; i += step) {
         int64_t k = n - i < step ? n - i : step;
         ath_batch bt = {.tokens = ids + i, .n_tokens = (int32_t)k, .logits = want && i + k == n ? &b->logits : NULL};
-        ATH_CHECK(ath_model_forward(&b->m, &bt, &b->st, NULL, b->scratch, &b->pool));
+        ATH_CHECK(ath_model_forward(&b->m, &bt, &b->st, h, b->scratch, &b->pool));
     }
     return ATH_OK;
 }
 
-static ath_status run_pp(bench *b, const options *o, int64_t n, double *secs, double *ttft)
+static ath_status run_pp(bench *b, const options *o, int64_t n, const ath_hooks *h, double *secs, double *ttft)
 {
     ath_state_reset(&b->st, &b->m);
     double t0 = now_s();
-    ATH_CHECK(feed(b, b->ids, n, o->chunk, true));
+    ATH_CHECK(feed(b, b->ids, n, o->chunk, true, h));
     double t1 = now_s();
     int32_t tok;
     ATH_CHECK(ath_sample_ref(&b->logits, &b->greedy, 0.0, b->scratch, &tok));
@@ -159,18 +165,18 @@ static ath_status run_pp(bench *b, const options *o, int64_t n, double *secs, do
 static ath_status prepare_tg(bench *b, const options *o, int64_t depth)
 {
     ath_state_reset(&b->st, &b->m);
-    ATH_CHECK(feed(b, b->ids, depth, o->chunk, false));
+    ATH_CHECK(feed(b, b->ids, depth, o->chunk, false, NULL));
     return ath_state_copy(&b->snap, &b->st, &b->m);
 }
 
-static ath_status run_tg(bench *b, const options *o, int64_t depth, double *secs)
+static ath_status run_tg(bench *b, const options *o, int64_t depth, const ath_hooks *h, double *secs)
 {
     ATH_CHECK(ath_state_copy(&b->st, &b->snap, &b->m));
     int32_t tok = b->ids[depth];
     double t0 = now_s();
     for (int32_t i = 0; i < o->gen; i++) {
         ath_batch bt = {.tokens = &tok, .n_tokens = 1, .logits = &b->logits};
-        ATH_CHECK(ath_model_forward(&b->m, &bt, &b->st, NULL, b->scratch, &b->pool));
+        ATH_CHECK(ath_model_forward(&b->m, &bt, &b->st, h, b->scratch, &b->pool));
         ATH_CHECK(ath_sample_ref(&b->logits, &b->greedy, 0.0, b->scratch, &tok));
     }
     *secs = now_s() - t0;
@@ -194,13 +200,43 @@ static void stats(const double *v, int32_t n, double *med, double *lo, double *h
     *med = n % 2 ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
 }
 
+/* Milliseconds per forward call of each kind in p, and of the rest. */
+static void profile_ms(const ath_profile *p, double ms[ATH_PROF_KINDS + 2])
+{
+    const double per = p->calls ? 1e3 / (double)p->calls : 0.0;
+    double sum = 0;
+    for (int32_t k = 0; k < ATH_PROF_KINDS; k++) {
+        ms[k] = p->seconds[k] * per;
+        sum += p->seconds[k];
+    }
+    ms[ATH_PROF_KINDS] = (p->total - sum) * per;   /* the rest */
+    ms[ATH_PROF_KINDS + 1] = p->total * per;
+}
+
+static const char *profile_name(int32_t k)
+{
+    return k < ATH_PROF_KINDS ? ath_prof_kind_name((ath_prof_kind)k) : k == ATH_PROF_KINDS ? "rest" : "total";
+}
+
+static void print_profile(const ath_profile *p)
+{
+    double ms[ATH_PROF_KINDS + 2];
+    profile_ms(p, ms);
+    printf("  ms per call (%lld calls):", (long long)p->calls);
+    for (int32_t k = 0; k < ATH_PROF_KINDS + 2; k++)
+        printf("%s %s %.3f", k ? "," : "", profile_name(k), ms[k]);
+    printf("\n");
+}
+
 static ath_status run_test(bench *b, const options *o, result *r)
 {
     if (r->decode)
         ATH_CHECK(prepare_tg(b, o, r->depth));
+    const ath_hooks hooks = {.profile = &r->prof};
+    const ath_hooks *h = o->profile ? &hooks : NULL;
     for (int32_t i = 0; i < o->warmup + o->reps; i++) {
         double secs = 0, ttft = 0;
-        ATH_CHECK(r->decode ? run_tg(b, o, r->depth, &secs) : run_pp(b, o, r->n, &secs, &ttft));
+        ATH_CHECK(r->decode ? run_tg(b, o, r->depth, h, &secs) : run_pp(b, o, r->n, h, &secs, &ttft));
         if (i >= o->warmup) {
             r->s[r->runs] = secs;
             r->ttft[r->runs++] = ttft;
@@ -217,6 +253,8 @@ static ath_status run_test(bench *b, const options *o, result *r)
         stats(r->ttft, r->runs, &med, &lo, &hi);
         printf("  TTFT %.1f ms\n", 1e3 * med);
     }
+    if (o->profile)
+        print_profile(&r->prof);
     fflush(stdout);
     return ATH_OK;
 }
@@ -356,6 +394,17 @@ static ath_status write_report(const bench *b, const options *o, const result *r
             ATH_CHECK(write_stats(j, "ms_per_token", r->s, r->runs, 1e3 / (double)r->n, false));
         else
             ATH_CHECK(write_stats(j, "ttft_ms", r->ttft, r->runs, 1e3, false));
+        if (o->profile) {
+            double ms[ATH_PROF_KINDS + 2];
+            profile_ms(&r->prof, ms);
+            ATH_CHECK(ath_buf_printf(j, ", \"profile\": {\"calls\": %lld, \"ms_per_call\": {",
+                                     (long long)r->prof.calls));
+            for (int32_t k = 0; k < ATH_PROF_KINDS + 2; k++) {
+                ATH_CHECK(ath_buf_printf(j, "%s\"%s\": ", k ? ", " : "", profile_name(k)));
+                ATH_CHECK(ath_json_write_double(j, ms[k]));
+            }
+            ATH_CHECK(ath_buf_puts(j, "}}"));
+        }
         ATH_CHECK(ath_buf_puts(j, "}"));
     }
     struct rusage ru;
@@ -407,6 +456,8 @@ static int parse(int argc, char **argv, options *o)
             o->json = v;
         else if (!strcmp(a, "--f32"))
             o->f32 = true, takes = false;
+        else if (!strcmp(a, "--profile"))
+            o->profile = true, takes = false;
         else if (a[0] != '-' && !o->model)
             o->model = a, takes = false;
         else

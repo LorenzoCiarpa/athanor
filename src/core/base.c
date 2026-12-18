@@ -1,10 +1,11 @@
-/* base.c: status strings and logging. See base.h. */
+/* base.c: status strings, logging and the clock. See base.h. */
 #include "core/base.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 const char *ath_status_str(ath_status s)
 {
@@ -62,4 +63,11 @@ void ath_log(ath_log_level level, const char *fmt, ...)
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
+}
+
+double ath_clock_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
 }

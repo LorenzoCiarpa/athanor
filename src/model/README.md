@@ -4,7 +4,7 @@ The contract between pipelines and model families, and the static registry. Intr
 
 | File | Content |
 | --- | --- |
-| `model.h` | `ath_role` and `ath_role_name`, param flags, `ath_param`, the layer schedule `ath_layer`, ignored groups `ath_ignored` (their tensors are params flagged `ATH_P_UNUSED`), state kinds and specs (`ath_state_spec`), `ath_model`, `ath_state`, `ath_batch`, `ath_hooks`, the text types (`ath_tool_def`, `ath_tool_call`, `ath_msg`, `ATH_CHAT_*`, `ath_out_event`, `ath_parse_state`), `ath_family` (`match`, `load`, `forward`, `pretokenize_regex`, `pretokenize`, `chat`, `parse`); the functions of `registry.c`, `state.c` and `text.c` |
+| `model.h` | `ath_role` and `ath_role_name`, param flags, `ath_param`, the layer schedule `ath_layer`, ignored groups `ath_ignored` (their tensors are params flagged `ATH_P_UNUSED`), state kinds and specs (`ath_state_spec`), `ath_model`, `ath_state`, `ath_batch`, `ath_hooks`, `ath_prof_kind` and `ath_profile`, the text types (`ath_tool_def`, `ath_tool_call`, `ath_msg`, `ATH_CHAT_*`, `ath_out_event`, `ath_parse_state`), `ath_family` (`match`, `load`, `forward`, `pretokenize_regex`, `pretokenize`, `chat`, `parse`); the functions of `registry.c`, `state.c` and `text.c` |
 | `registry.c` | the compiled-in families (from the Makefile `FAMILIES` list through the generated `families.h`); `ath_model_open(dir)` reads `config.json`, picks the family whose `match` accepts it, maps the checkpoint, calls `load`, then runs the coverage check |
 | `state.c` | `ath_state_bytes`, `ath_state_init`, `ath_state_reset`: the state of one sequence from the model's specs, in host memory; `ath_model_forward`: argument checks, the family's `forward` (with the caller's thread pool), scratch memory released, `n_past` advanced; `ath_state_copy` (step 5) |
 | `text.c` | `ath_model_tokenizer` (the checkpoint's `tokenizer.json` with the family's pre-tokenization), `ath_model_chat`, `ath_model_parse`: argument checks, then the family's function (step 5) |
@@ -79,6 +79,8 @@ Tools are `ath_tool_def`s (name, description, the parameters schema as raw JSON)
 `m.states` lists what one sequence needs, in layer order: `ATH_STATE_KV` (keys and values per token: `per_token` elements), `ATH_STATE_CONV` (the last inputs of a short convolution: `fixed` elements), `ATH_STATE_RECURRENT` (a linear-attention state: `fixed` elements). KV and conv state hold activations and take the state's activation dtype; the recurrent state is always fp32. `ath_state_bytes` sums them, each buffer rounded up to 64 bytes. For Qwen3.5-0.8B in bf16: 6 KV, 18 conv and 18 recurrent buffers, 18.6 MiB fixed plus 12 KiB per token.
 
 `on_residual` in `ath_hooks` sees the residual stream entering every layer (`layer` 0 … n_layers − 1) and the final norm (`layer` = n_layers), as `[n_tokens, hidden_size]` in the activation dtype.
+
+`profile` in `ath_hooks` (step C4), if not NULL, collects the time of the calls: the family adds the seconds of each op it runs to the op's kind (`ath_prof_kind`: matmul, head, attention, recurrence, conv, norm, elementwise), and `ath_model_forward` adds the whole call to `total`, with the number of calls and tokens. Without a profile the family reads no clock; with one only the time is recorded, so the results are the same bits. `athanor bench --profile` uses it.
 
 ## The coverage rule
 

@@ -49,6 +49,11 @@ typedef enum {
 bool ath_log_enabled(ath_log_level level);
 void ath_log(ath_log_level level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
+/* ---- time ----------------------------------------------------------------- */
+
+/* Seconds on a monotonic clock (CLOCK_MONOTONIC), for intervals only. */
+double ath_clock_s(void);
+
 /* ---- status propagation --------------------------------------------------- */
 
 /* Evaluate expr; if it fails, return its status from the current function.

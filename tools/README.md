@@ -80,14 +80,15 @@ The capital of Italy is Rome.
 
 ```
 athanor bench <model_dir> [-p <list>] [-n <n>] [-d <list>] [-r <n>] [--warmup <n>]
-              [--chunk <n>] [--threads <n>] [--f32] [--seed <n>] [--json <file>]
+              [--chunk <n>] [--threads <n>] [--f32] [--seed <n>] [--json <file>] [--profile]
 ```
 
 Prefill and decode speed on the CPU, with the tests named as llama-bench names them, so the two tables line up: `ppN` is a prompt of N tokens into an empty state (prefill tokens/s and the time to the first token), `tgN@dD` is N tokens decoded one by one, greedy, after a prompt of D tokens. The token ids are pseudo-random (seeded), which costs the model what text costs. Every test runs `--warmup` times unmeasured (default 1) and `--reps` times measured (default 5); the output gives the median with the minimum and the maximum. A tg test runs its depth prompt once and starts every run from a copy of that state.
 
 - Defaults: `-p 512,4096 -n 128 -d 0,4096`, the whole prompt in one forward call (`--chunk 0`, as `athanor chat` runs a prompt), bf16 activations (`--f32` for f32), all online CPUs.
 - `--json` writes the report `docs/BENCHMARKS.md` asks for: hardware, software (commit, compiler, threads), the model files with their sizes and Hugging Face revision, workload, method, every measured run, and the peak RSS. The weight hashes are recorded beside the report.
-- `make test` runs it once on a tiny workload as a smoke test.
+- `--profile` (step C4) prints, under each test, the milliseconds per forward call of each kind of op (`ath_profile`, through the forward pass's hooks: matmul, head, attention, recurrence, conv, norm, elementwise, and the rest), warm-up runs included and a tg test's depth prompt excluded; the JSON report gets the same numbers per test.
+- `make test` runs it once on a tiny workload as a smoke test, with `--profile`.
 
 ```
 $ athanor bench models/Qwen3.5-0.8B -p 512 -d 0 -r 3

@@ -97,7 +97,7 @@ test: $(TESTS) $(BUILD)/athanor
 		echo "== athanor inspect $(ATH_MODEL_DIR) --roles"; \
 		./$(BUILD)/athanor inspect "$(ATH_MODEL_DIR)" --roles > /dev/null; echo "ok"; \
 		echo "== athanor bench $(ATH_MODEL_DIR) (smoke)"; \
-		./$(BUILD)/athanor bench "$(ATH_MODEL_DIR)" -p 8 -n 4 -d 0,8 -r 1 --warmup 0 > /dev/null; echo "ok"; \
+		./$(BUILD)/athanor bench "$(ATH_MODEL_DIR)" -p 8 -n 4 -d 0,8 -r 1 --warmup 0 --profile > /dev/null; echo "ok"; \
 	else echo "== athanor inspect, bench: skipped, no $(ATH_MODEL_DIR)"; fi
 ifneq ($(DEBUG),1)
 	@if [ -d "$(ATH_MODEL_DIR)" ]; then $(MAKE) --no-print-directory check-alloc; fi

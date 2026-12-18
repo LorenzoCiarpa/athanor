@@ -91,10 +91,14 @@ typedef struct {
 
 typedef struct { ath_dtype act; int32_t capacity, n_past; void **buf; } ath_state;   /* one sequence */
 typedef struct { const int32_t *tokens; int32_t n_tokens; ath_tensor *logits; } ath_batch;
+typedef enum { ATH_PROF_MATMUL, ATH_PROF_HEAD, ATH_PROF_ATTENTION, ATH_PROF_RECURRENCE, ATH_PROF_CONV,
+               ATH_PROF_NORM, ATH_PROF_ELEMENTWISE, ATH_PROF_KINDS } ath_prof_kind;   /* step C4 */
+typedef struct { double seconds[ATH_PROF_KINDS], total; int64_t calls, tokens; } ath_profile;
 typedef struct {
     void (*on_residual)(void *u, int32_t layer, const ath_tensor *x);   /* stream entering a layer */
     /* later (phase 2): on_matmul_in */
     void *u;
+    ath_profile *profile;   /* time per kind of op (step C4, the cpu-only line) */
 } ath_hooks;
 
 /* text (step 5) */
@@ -179,7 +183,7 @@ The text members joined the contract in step 5, as CHANGE-001 (2026-11-24) speci
 
 ### State and the forward pass
 
-A model lists the state one sequence needs as specs: for Qwen3.5, a KV cache per attention layer and a conv state plus a recurrent state per Gated DeltaNet layer. `ath_state_init` allocates one buffer per spec in host memory and `ath_state_reset` starts a new sequence; a pipeline never needs to know which layer types produced the specs. `ath_model_forward` is the only way into a family's `forward`: it checks the batch (token ids in the vocabulary, room in the state, logits f32 `[n_tokens, vocab]` or `[1, vocab]`), runs the family's forward at positions `n_past …`, releases the scratch memory and advances `n_past`. Prefill, a prompt in pieces and decode take the same path, and give the same logits and state bit for bit (`tests/test_forward.c`). `on_residual` sees the residual stream entering every layer and the final norm; abliteration will capture it, and the forward tests compare it with the reference.
+A model lists the state one sequence needs as specs: for Qwen3.5, a KV cache per attention layer and a conv state plus a recurrent state per Gated DeltaNet layer. `ath_state_init` allocates one buffer per spec in host memory and `ath_state_reset` starts a new sequence; a pipeline never needs to know which layer types produced the specs. `ath_model_forward` is the only way into a family's `forward`: it checks the batch (token ids in the vocabulary, room in the state, logits f32 `[n_tokens, vocab]` or `[1, vocab]`), runs the family's forward at positions `n_past …`, releases the scratch memory and advances `n_past`. Prefill, a prompt in pieces and decode take the same path, and give the same logits and state bit for bit (`tests/test_forward.c`). `on_residual` sees the residual stream entering every layer and the final norm; abliteration will capture it, and the forward tests compare it with the reference. `profile` (step C4) collects the time of each kind of op, for `athanor bench --profile`; the kinds name ops, not models.
 
 ### Loading and the coverage rule
 

@@ -1100,6 +1100,22 @@ What was implemented:
 - Each engine at its best known setting from steps C2 and C3: athanor 8 threads; llama.cpp 8 threads and `-ub 512` for prompts, 7 threads for decode; vLLM 8 threads for prompts and its default binding (7) for decode, in two processes.
 - vLLM's d0 is a 2-id prompt: a 1-id prompt fails in its CPU convolution (step C2).
 
+#### C4.2 A profile per op
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/model/model.h`, `src/model/state.c` | Changed | `ath_prof_kind`, `ath_profile`, `ath_prof_kind_name`; `ath_hooks.profile`; `ath_model_forward` adds the whole call to the profile |
+| `src/models/qwen35/forward.c` | Changed | `OP()`: each op call through it, its time added to its kind when the caller passed a profile |
+| `src/core/base.{h,c}` | Changed | `ath_clock_s`, a monotonic clock |
+| `tools/bench.c` | Changed | `--profile`: milliseconds per forward call of each kind, under each test and in the JSON report |
+| `Makefile` | Changed | the bench smoke test with `--profile` |
+
+What was implemented:
+
+- The kinds name ops, not models (invariant 2): matmul, head (the output projection), attention, recurrence (Gated DeltaNet and its gates), conv, norm, elementwise; the rest is the call's total minus the kinds (embedding, copies, bookkeeping).
+- Without a profile the forward pass reads no clock; a profile changes no result (chat md5 unchanged).
+- The step's first profile was taken with temporary timers in a scratch copy, before this task (report `docs/results/2026-12-18-cpu-suite/`); `--profile` gives the same split.
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).
