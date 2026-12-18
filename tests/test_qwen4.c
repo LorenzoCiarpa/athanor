@@ -586,6 +586,48 @@ ATH_TEST(qwen4_text_golden)
         }
     }
 
+    /* the corpus: the reference tokenizer's ids and decoded text */
+    ath_safetensors data;
+    int corpus_same = 0, corpus_n = 0;
+    size_t corpus_tokens = 0;
+    if (have_tok && ath_path_join(path, sizeof path, golden4_dir(), "text.safetensors") == ATH_OK &&
+        ath_file_exists(path) && ath_safetensors_open_file(&data, &a, path) == ATH_OK) {
+        for (const ath_json *rec = ath_json_first(ath_json_get(g, "corpus")); rec; rec = rec->next, corpus_n++) {
+            char key[64];
+            snprintf(key, sizeof key, "corpus.%d.text", corpus_n);
+            const ath_safetensors_entry *et = ath_safetensors_find(&data, key);
+            snprintf(key, sizeof key, "corpus.%d.ids", corpus_n);
+            const ath_safetensors_entry *ei = ath_safetensors_find(&data, key);
+            snprintf(key, sizeof key, "corpus.%d.decoded", corpus_n);
+            const ath_safetensors_entry *ed = ath_safetensors_find(&data, key);
+            ATH_REQUIRE(et && ei && ed);
+            const ath_arena_pos mark = ath_arena_mark(&a), smark = ath_arena_mark(&scratch);
+            ath_tokens out;
+            ath_tokens_init(&out, &a);   /* not the scratch arena */
+            const size_t nt = (size_t)ath_tensor_numel(&et->t), ni = (size_t)ath_tensor_numel(&ei->t);
+            ATH_EXPECT_OK(ath_tokenizer_encode(&tok, et->t.data, nt, &out, &scratch));
+            bool same = out.n == ni && memcmp(out.ids, ei->t.data, ni * sizeof(int32_t)) == 0;
+            ath_buf back;
+            ath_buf_init(&back, &a);
+            ATH_EXPECT_OK(ath_tokenizer_decode(&tok, ei->t.data, ni, &back));
+            const size_t nd = (size_t)ath_tensor_numel(&ed->t);
+            same = same && back.len == nd && memcmp(back.data, ed->t.data, nd) == 0;
+            if (!same) {
+                size_t k = 0;
+                while (k < out.n && k < ni && out.ids[k] == ((const int32_t *)ei->t.data)[k])
+                    k++;
+                printf("  corpus '%s': differs at token %zu of %zu (athanor %zu tokens)\n", json_str(rec, "name"), k, ni,
+                       out.n);
+            }
+            ATH_EXPECT(same);
+            corpus_same += same;
+            corpus_tokens += ni;
+            ath_arena_reset(&scratch, smark);
+            ath_arena_reset(&a, mark);
+        }
+        ath_safetensors_close(&data);
+    }
+
     int parsed = 0;
     for (const ath_json *rec = ath_json_first(ath_json_get(g, "parse")); rec; rec = rec->next) {
         const char *name = json_str(rec, "name"), *out = json_str(rec, "output");
@@ -622,7 +664,8 @@ ATH_TEST(qwen4_text_golden)
         parsed += ok;
     }
     printf("  %d prompts byte-identical to encoding_qwen4.py (%d with the same token ids%s), %d outputs parsed as "
-           "its parser does\n", rendered, same_ids, have_tok ? "" : ", no tokenizer here", parsed);
+           "its parser does; corpus %d of %d texts (%zu tokens) as the reference tokenizer\n", rendered, same_ids,
+           have_tok ? "" : ", no tokenizer here", parsed, corpus_same, corpus_n, corpus_tokens);
     ath_file_close(&mf);
     ath_arena_free(&scratch);
     ath_arena_free(&a);

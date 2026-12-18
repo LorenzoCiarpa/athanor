@@ -12,6 +12,10 @@ parse_assistant_response_ids), which needs no tokenizer to render:
     enable_thinking = the case's thinking flag (effort high, or off), byte for
     byte; with --tokenizer (tokenizer-compat/tokenizer.json) also the ids
     of the rendered string, as athanor tokenizes it;
+  - corpus (with --tokenizer): text.py's texts (hand-written cases, files of
+    this repository, every code point in a few contexts, decompositions with
+    shuffled marks) and the ids the checkpoint's tokenizer.json gives them
+    with the tokenizers library (no NFC, ignore_merges);
   - parse: model outputs, and the reasoning, content and tool calls the
     reference parser gives for them. Its input is token ids whose control
     tokens (<think>, </think>, <tool_call>, </tool_call>, <|im_end|>) delimit
@@ -21,7 +25,8 @@ parse_assistant_response_ids), which needs no tokenizer to render:
     tests/golden/.venv-qwen4/bin/python -I tests/golden/text_qwen4.py models/Qwen4-35B-A3B-FP8 \\
         --tokenizer models/Qwen4-35B-A3B-FP8/tokenizer-compat/tokenizer.json
 
-writes tests/golden/data/qwen4-35b-a3b/text.json.
+writes tests/golden/data/qwen4-35b-a3b/text.json (and, with --tokenizer,
+text.safetensors: the corpus's texts, ids and decoded texts).
 """
 
 import argparse
@@ -165,6 +170,27 @@ def main():
             rec["ids"] = tok.encode(s, add_special_tokens=False).ids
         templates.append(rec)
 
+    corpus = []
+    if tok:
+        repo = os.path.dirname(os.path.dirname(HERE))
+        cases = list(text.CASES)
+        for rel in text.REPO_FILES:
+            with open(os.path.join(repo, rel), encoding="utf-8") as f:
+                cases.append(("file:" + rel, f.read()))
+        cases += text.all_code_points_cases() + text.decomposition_cases()
+        import numpy as np
+        from safetensors.numpy import save_file
+        tensors = {}
+        for i, (name, t) in enumerate(cases):
+            ids = tok.encode(t, add_special_tokens=False).ids
+            back = tok.decode(ids, skip_special_tokens=False)
+            tensors[f"corpus.{i}.text"] = np.frombuffer(t.encode("utf-8"), dtype=np.uint8).copy()
+            tensors[f"corpus.{i}.ids"] = np.array(ids, dtype=np.int32)
+            tensors[f"corpus.{i}.decoded"] = np.frombuffer(back.encode("utf-8"), dtype=np.uint8).copy()
+            corpus.append({"name": name, "bytes": len(t.encode("utf-8")), "tokens": len(ids)})
+        os.makedirs(args.out, exist_ok=True)
+        save_file(tensors, os.path.join(args.out, "text.safetensors"))
+
     ct = CharTokenizer()
     parse = []
     for name, think, out in PARSE:
@@ -182,6 +208,7 @@ def main():
         "reference": {"encoding_qwen4.py sha256": enc_sha},
         "templates": templates,
         "parse": parse,
+        "corpus": corpus,
     }
     if args.tokenizer:
         with open(args.tokenizer, "rb") as f:
@@ -190,7 +217,8 @@ def main():
     with open(os.path.join(args.out, "text.json"), "w") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
         f.write("\n")
-    print(f"{len(templates)} templates ({sum('error' in t for t in templates)} errors), {len(parse)} parser cases")
+    print(f"{len(templates)} templates ({sum('error' in t for t in templates)} errors), {len(parse)} parser cases, "
+          f"{len(corpus)} corpus texts ({sum(c['tokens'] for c in corpus)} tokens)")
 
 
 if __name__ == "__main__":

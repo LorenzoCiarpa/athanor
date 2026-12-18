@@ -78,6 +78,12 @@ typedef struct {
     uint64_t            merge_mask;   /* capacity − 1                              */
     int32_t             n_merges;
     bool                nfc;
+    /* ignore_merges (Qwen4's tokenizer, as tiktoken): a piece that is a
+     * token of model.vocab is that token, without merges. vocab_slot maps
+     * the bytes of those tokens to their ids (open addressing, -1 empty);
+     * NULL without ignore_merges. */
+    int32_t            *vocab_slot;
+    uint64_t            vocab_mask;
     ath_pretokenize_fn  split;
 } ath_tokenizer;
 
