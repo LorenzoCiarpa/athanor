@@ -3,12 +3,15 @@
  * tools/dev/gemm_bench_vllm.py runs the same shapes through vLLM's oneDNN
  * GEMM, so the two can be compared shape by shape.
  *
- *   build/gemm_bench [--threads n] [-n rows,...]
+ *   build/gemm_bench [--threads n] [-n rows,...] [--cold]
  *
  * x [N, K] and w [M, K] hold pseudo-random bf16 values; w is packed once
  * (ath_matmul_pack), as ath_model_prepare packs the model's weights. Each
  * shape runs 2 times unmeasured, then as many times as fit in about 0.3 s;
  * the line gives the median time and its rate, 2·N·M·K flop per call.
+ * --cold rotates every call through copies of w that add up to 256 MB,
+ * more than the L3 holds, so each call reads its weights from memory, as
+ * the model's matmuls do.
  */
 #include "core/arena.h"
 #include "core/threads.h"
@@ -51,6 +54,7 @@ int main(int argc, char **argv)
     int32_t threads = ath_pool_default_threads();
     int64_t rows[8] = {512, 4096};
     int nrows = 2;
+    bool cold = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--threads") && i + 1 < argc)
             threads = atoi(argv[++i]);
@@ -58,8 +62,10 @@ int main(int argc, char **argv)
             nrows = 0;
             for (char *s = argv[++i], *t; nrows < 8 && (t = strtok(s, ",")); s = NULL)
                 rows[nrows++] = atoll(t);
+        } else if (!strcmp(argv[i], "--cold")) {
+            cold = true;
         } else {
-            fprintf(stderr, "usage: gemm_bench [--threads n] [-n rows,...]\n");
+            fprintf(stderr, "usage: gemm_bench [--threads n] [-n rows,...] [--cold]\n");
             return 2;
         }
     }
@@ -69,7 +75,8 @@ int main(int argc, char **argv)
     ath_pool pool;
     if (ath_pool_init(&pool, threads, &a) != ATH_OK)
         return 1;
-    printf("gemm_bench: athanor ath_matmul_fast_w, bf16, packed weights, %d threads\n", threads);
+    printf("gemm_bench: athanor ath_matmul_fast_w, bf16, packed weights, %d threads%s\n", threads,
+           cold ? ", weights cold (256 MB of copies)" : "");
     uint32_t st = 1;
     for (int r = 0; r < nrows; r++)
         for (size_t s = 0; s < sizeof shapes / sizeof *shapes; s++) {
@@ -82,18 +89,25 @@ int main(int argc, char **argv)
             ath_tensor_init(&wt, ATH_DTYPE_BF16, 2, (int64_t[]){M, K}, w, ATH_TIER_RAM);
             ath_tensor_init(&ot, ATH_DTYPE_BF16, 2, (int64_t[]){N, M}, o, ATH_TIER_RAM);
             const size_t pb = ath_matmul_pack_bytes(&wt);
-            void *pk = pb ? ath_arena_alloc(&a, pb, 64) : NULL;
-            if (!x || !w || !o || (pb && !pk))
+            enum { MAX_COPIES = 512 };
+            const int copies = cold && pb ? (int)(((size_t)256 << 20) / pb + 1) : 1;
+            if (copies > MAX_COPIES)
                 return 1;
-            if (pk)
-                ath_matmul_pack(&wt, pk, &pool);
-            const ath_mm_weight mw = {.w = &wt, .pairs = pk};
+            ath_mm_weight mws[MAX_COPIES];
+            for (int c = 0; c < copies; c++) {
+                void *pk = pb ? ath_arena_alloc(&a, pb, 64) : NULL;
+                if (!x || !w || !o || (pb && !pk))
+                    return 1;
+                if (pk)
+                    ath_matmul_pack(&wt, pk, &pool);
+                mws[c] = (ath_mm_weight){.w = &wt, .pairs = pk};
+            }
             double t[200];
             int n = 0;
             double total = 0;
             for (int i = 0; i < 2 + 200 && (i < 2 + 5 || total < 0.3); i++) {
                 const double t0 = ath_clock_s();
-                ath_matmul_fast_w(&xt, &mw, &ot, &pool, &scratch);
+                ath_matmul_fast_w(&xt, &mws[i % copies], &ot, &pool, &scratch);
                 const double dt = ath_clock_s() - t0;
                 if (i >= 2) {
                     t[n++] = dt;
