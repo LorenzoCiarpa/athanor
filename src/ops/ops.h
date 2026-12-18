@@ -101,6 +101,14 @@ ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *w, ath_te
 ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *const *out, int32_t n,
                              ath_pool *pool, ath_arena *scratch);
 
+/* h = swiglu(x · gateᵀ, x · upᵀ): the same bits as ath_matmul_fast_n on
+ * gate and up into tensors of h's dtype, then ath_swiglu_fast (step C5).
+ * A bf16 prompt of at least 256 rows computes it in one pass, rounding each
+ * block's gate and up outputs as they would be stored and writing only h;
+ * otherwise in those three steps, with the two outputs in scratch. */
+ath_status ath_matmul_swiglu_fast(const ath_tensor *x, const ath_mm_weight *gate, const ath_mm_weight *up,
+                                  ath_tensor *h, ath_pool *pool, ath_arena *scratch);
+
 /* ---- norm.c ---------------------------------------------------------------- */
 
 /* RMSNorm over the last dimension:

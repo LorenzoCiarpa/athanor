@@ -274,6 +274,50 @@ ATH_TEST(matmul_packed_same_bits)
     ATH_EXPECT_STATUS(ath_matmul_fast_w(&x, NULL, &out, NULL, NULL), ATH_ERR_INVALID_ARG);
 }
 
+/* ath_matmul_swiglu_fast (step C5) gives the bits of the two matmuls'
+ * references into tensors of h's dtype, then swiglu's: in one pass (bf16,
+ * at least 256 rows, packed weights or not, partial blocks, K odd) and in
+ * three steps otherwise. */
+ATH_TEST(matmul_swiglu_same_bits)
+{
+    static const int64_t shapes[][3] = {   /* N, M, K */
+        {3, 48, 100}, {20, 64, 33}, {256, 64, 32}, {263, 48, 101}, {300, 320, 64},
+    };
+    static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
+    for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
+        for (int c = 0; c < 4; c++) {   /* dtype of x and w, dtype of h */
+            const int64_t N = shapes[i][0], M = shapes[i][1], K = shapes[i][2];
+            ath_tensor x = random_tensor(dt[c & 1], 2, (const int64_t[]){N, K});
+            ath_tensor wg = random_tensor(dt[c & 1], 2, (const int64_t[]){M, K});
+            ath_tensor wu = random_tensor(dt[c & 1], 2, (const int64_t[]){M, K});
+            const ath_dtype hd = dt[c >> 1];
+            ath_tensor g = mk(hd, 2, (const int64_t[]){N, M}, NULL), u = mk(hd, 2, (const int64_t[]){N, M}, NULL);
+            ath_tensor ref = mk(hd, 2, (const int64_t[]){N, M}, NULL);
+            ATH_EXPECT_OK(ath_matmul_ref(&x, &wg, &g));
+            ATH_EXPECT_OK(ath_matmul_ref(&x, &wu, &u));
+            ATH_EXPECT_OK(ath_swiglu_ref(&g, &u, &ref));
+            for (int packed = 0; packed < 2; packed++) {
+                ath_mm_weight mg = {.w = &wg}, mu = {.w = &wu};
+                const size_t bytes = packed ? ath_matmul_pack_bytes(&wg) : 0;
+                if (bytes) {
+                    mg.pairs = ath_arena_alloc(&arena, bytes, 64);
+                    mu.pairs = ath_arena_alloc(&arena, bytes, 64);
+                    ATH_REQUIRE(mg.pairs && mu.pairs);
+                    ATH_EXPECT_OK(ath_matmul_pack(&wg, (void *)mg.pairs, &pool));
+                    ATH_EXPECT_OK(ath_matmul_pack(&wu, (void *)mu.pairs, &pool));
+                }
+                ath_tensor h = mk(hd, 2, (const int64_t[]){N, M}, NULL);
+                ATH_EXPECT_OK(ath_matmul_swiglu_fast(&x, &mg, &mu, &h, &pool, &arena));
+                ATH_EXPECT(same_bits(&ref, &h));
+            }
+        }
+    ath_tensor x = B(SHAPE(2, 8), NULL), w = B(SHAPE(16, 8), NULL), h = B(SHAPE(2, 16), NULL);
+    const ath_mm_weight mw = {.w = &w};
+    ATH_EXPECT_STATUS(ath_matmul_swiglu_fast(&x, &mw, &mw, &h, &pool, NULL), ATH_ERR_INVALID_ARG);
+    ath_tensor bad = B(SHAPE(2, 15), NULL);
+    ATH_EXPECT_STATUS(ath_matmul_swiglu_fast(&x, &mw, &mw, &bad, &pool, &arena), ATH_ERR_INVALID_ARG);
+}
+
 /* ---- ops_expf (step C2) ---------------------------------------------------------- */
 
 static uint32_t fbits(float f)
@@ -942,6 +986,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(matmul_small),
     ATH_TEST_ENTRY(matmul_fast_same_bits),
     ATH_TEST_ENTRY(matmul_packed_same_bits),
+    ATH_TEST_ENTRY(matmul_swiglu_same_bits),
     ATH_TEST_ENTRY(rmsnorm_hand),
     ATH_TEST_ENTRY(rmsnorm_gated_hand),
     ATH_TEST_ENTRY(l2norm_hand),

@@ -282,20 +282,15 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     return ATH_OK;
 }
 
-/* SwiGLU MLP (contract, MLP): down(silu(gate(x)) · up(x)). */
+/* SwiGLU MLP (contract, MLP): down(silu(gate(x)) · up(x)). Gate, up and
+ * SwiGLU in one call (step C5): a long prompt never stores gate and up. */
 static ath_status mlp(fwd *f, const ath_qwen35_layer *L, const ath_tensor *xn, ath_tensor *out)
 {
     const int64_t T = f->T, I = f->c->intermediate;
-    ath_tensor gate, up, h;
-    ATH_CHECK(tmp(f, &gate, f->act, 2, T, I, 0));
-    ATH_CHECK(tmp(f, &up, f->act, 2, T, I, 0));
+    ath_tensor h;
     ATH_CHECK(tmp(f, &h, f->act, 2, T, I, 0));
-    {
-        const ath_mm_weight w[2] = {L->mm[ATH_QWEN35_MM_GATE], L->mm[ATH_QWEN35_MM_UP]};
-        ath_tensor *o[2] = {&gate, &up};
-        OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 2, f->pool, f->a));
-    }
-    OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&gate, &up, &h, f->pool));
+    OP(f, ATH_PROF_MATMUL,
+       ath_matmul_swiglu_fast(xn, &L->mm[ATH_QWEN35_MM_GATE], &L->mm[ATH_QWEN35_MM_UP], &h, f->pool, f->a));
     OP(f, ATH_PROF_MATMUL, ath_matmul_fast_w(&h, &L->mm[ATH_QWEN35_MM_DOWN], out, f->pool, f->a));
     return ATH_OK;
 }

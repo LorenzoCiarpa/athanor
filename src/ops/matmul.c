@@ -438,7 +438,8 @@ static void pairs_tiles_task(void *ctx, int32_t t, int32_t n)
 enum { BR = 6, BV = 4, BLOCKS_MIN_ROWS = 256 };
 
 __attribute__((target("avx512f,avx512bf16"), always_inline))
-static inline void block_rv(const job *j, int64_t r0, int64_t p0, const int R, const int V)
+static inline void block_rv(const job *j, int64_t r0, int64_t p0, const int R, const int V, const int mode,
+                            float *tmp)
 {
     const int64_t K = j->K, kp = j->kp, M = j->M, full = K / 2;
     const uint16_t *x = (const uint16_t *)j->x->data + r0 * K;
@@ -467,11 +468,29 @@ static inline void block_rv(const job *j, int64_t r0, int64_t p0, const int R, c
                 acc[r][v] = _mm512_dpbf16_ps(acc[r][v], wv[v], xv);
         }
     }
+    /* mode 0: the outputs. SwiGLU (step C5): mode 1 keeps gate's outputs,
+     * rounded as out would store them, in tmp; mode 2 rounds up's the same
+     * way and stores silu(gate) · up, as ath_swiglu_fast computes it */
+    const bool bf16 = j->out->dtype == ATH_DTYPE_BF16;
 #pragma GCC unroll 6
     for (int r = 0; r < R; r++)
 #pragma GCC unroll 4
-        for (int v = 0; v < V; v++)
-            ops_store16(j->out, (r0 + r) * M + (p0 + v) * PANEL, acc[r][v]);
+        for (int v = 0; v < V; v++) {
+            if (mode == 0) {
+                ops_store16(j->out, (r0 + r) * M + (p0 + v) * PANEL, acc[r][v]);
+            } else {
+                const __m512 a = bf16 ? ops_round_bf16(acc[r][v]) : acc[r][v];
+                float *tv = tmp + (r * BV + v) * PANEL;
+                if (mode == 1) {
+                    _mm512_store_ps(tv, a);
+                } else {
+                    const __m512 g = _mm512_load_ps(tv);
+                    const __m512 ng = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(g), _mm512_set1_epi32((int)0x80000000u)));
+                    const __m512 silu = _mm512_div_ps(g, _mm512_add_ps(_mm512_set1_ps(1.0f), ops_expf16(ng)));
+                    ops_store16(j->out, (r0 + r) * M + (p0 + v) * PANEL, _mm512_mul_ps(silu, a));
+                }
+            }
+        }
 }
 
 /* block_rv with R and V constants, so that its accumulators stay in registers. */
@@ -480,7 +499,7 @@ static void block_any(const job *j, int64_t r0, int64_t p0, int R, int V)
 {
 #define BLOCK_CASE(r, v) \
     case (r) * 8 + (v): \
-        block_rv(j, r0, p0, r, v); \
+        block_rv(j, r0, p0, r, v, 0, NULL); \
         break;
 #define BLOCK_ROW(r) BLOCK_CASE(r, 1) BLOCK_CASE(r, 2) BLOCK_CASE(r, 3) BLOCK_CASE(r, 4)
     switch (R * 8 + V) {
@@ -490,6 +509,26 @@ static void block_any(const job *j, int64_t r0, int64_t p0, int R, int V)
     }
 #undef BLOCK_ROW
 #undef BLOCK_CASE
+}
+
+/* Gate's block, then up's, then SwiGLU (step C5). */
+__attribute__((target("avx512f,avx512bf16")))
+static void block_swiglu(const job *jg, const job *ju, int64_t r0, int64_t p0, int R, int V)
+{
+    _Alignas(64) float tmp[BR * BV * PANEL];
+#define SW_CASE(r, v) \
+    case (r) * 8 + (v): \
+        block_rv(jg, r0, p0, r, v, 1, tmp); \
+        block_rv(ju, r0, p0, r, v, 2, tmp); \
+        break;
+#define SW_ROW(r) SW_CASE(r, 1) SW_CASE(r, 2) SW_CASE(r, 3) SW_CASE(r, 4)
+    switch (R * 8 + V) {
+        SW_ROW(1) SW_ROW(2) SW_ROW(3) SW_ROW(4) SW_ROW(5) SW_ROW(6)
+    default:
+        break;
+    }
+#undef SW_ROW
+#undef SW_CASE
 }
 
 /* Groups of row blocks whose rows of x fit GROUP_BYTES, and ranges of
@@ -540,6 +579,25 @@ static void blocks_task(void *ctx, int32_t t, int32_t n)
             for (int64_t l = (rt - rt0) * per; l < (rt - rt0 + 1) * per && l < lines; l++)
                 _mm_prefetch(next + l * 64, _MM_HINT_T1);
             block_any(j, r0, p0, (int)R, (int)V);
+        }
+    }
+}
+
+/* SwiGLU's task: blocks_task's loops over gate's and up's blocks together;
+ * jobs[0] is gate, jobs[1] up, with the plan of up. */
+__attribute__((target("avx512f,avx512bf16")))
+static void swiglu_task(void *ctx, int32_t t, int32_t n)
+{
+    (void)n;
+    const job *jg = &((const job *)ctx)[0], *j = &((const job *)ctx)[1];
+    const int64_t g = t % j->g_n, pg = t / j->g_n;
+    const int64_t rt0 = g * j->g_rt, rt1 = rt0 + j->g_rt < j->rtiles ? rt0 + j->g_rt : j->rtiles;
+    const int64_t ob0 = j->oblocks * pg / j->pg_n, ob1 = j->oblocks * (pg + 1) / j->pg_n;
+    for (int64_t ob = ob0; ob < ob1; ob++) {
+        const int64_t p0 = ob * BV, V = j->panels - p0 < BV ? j->panels - p0 : BV;
+        for (int64_t rt = rt0; rt < rt1; rt++) {
+            const int64_t r0 = rt * BR, R = j->N - r0 < BR ? j->N - r0 : BR;
+            block_swiglu(jg, j, r0, p0, (int)R, (int)V);
         }
     }
 }
@@ -912,6 +970,62 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_te
     for (int32_t i = 0; i < n; i++)
         ATH_CHECK(ath_matmul_fast_w(x, &w[i], out[i], pool, scratch));
     return ATH_OK;
+}
+
+/* ---- the MLP's first half with SwiGLU (step C5) ---------------------------------- */
+
+ath_status ath_matmul_swiglu_fast(const ath_tensor *x, const ath_mm_weight *gate, const ath_mm_weight *up,
+                                  ath_tensor *h, ath_pool *pool, ath_arena *scratch)
+{
+    if (!gate || !up || !h || !scratch)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "ath_matmul_swiglu_fast: missing argument");
+    job jobs[2] = {{.x = x, .w = gate->w, .out = h}, {.x = x, .w = up->w, .out = h}};
+    ATH_CHECK(check(x, gate->w, h, &jobs[0].N, &jobs[0].M, &jobs[0].K));
+    ATH_CHECK(check(x, up->w, h, &jobs[1].N, &jobs[1].M, &jobs[1].K));
+#ifdef HAVE_TILES
+    jobs[0].wpk = usable_pairs(gate);
+    jobs[1].wpk = usable_pairs(up);
+    if (ops_avx512_bf16() && pairs_order(x, gate->w) && pairs_order(x, up->w) && jobs[0].N >= BLOCKS_MIN_ROWS &&
+        jobs[0].M >= PANEL && jobs[0].M % PANEL == 0) {   /* in one pass */
+        const ath_arena_pos mark = ath_arena_mark(scratch);
+        bool ok = true;
+        for (int i = 0; i < 2 && ok; i++) {
+            job *j = &jobs[i];
+            j->kp = (j->K + 1) / 2;
+            j->panels = j->M / PANEL;
+            j->wp = j->wpk ? (void *)j->wpk : ath_arena_alloc(scratch, (size_t)(j->panels * j->kp * PANEL) * 4, 64);
+            ok = j->wp != NULL;
+            if (ok && !j->wpk)
+                ath_pool_run(pool, tasks_for(j, pool, j->panels), pack_w_pairs_task, j);
+        }
+        if (ok) {
+            plan_blocks(&jobs[1], pool);
+            ath_pool_run(pool, (int32_t)(jobs[1].g_n * jobs[1].pg_n), swiglu_task, jobs);
+        }
+        ath_arena_reset(scratch, mark);
+        if (ok)
+            return ATH_OK;
+    }
+#endif
+    /* otherwise the two matmuls, then SwiGLU, in h's dtype */
+    const ath_arena_pos mark = ath_arena_mark(scratch);
+    ath_tensor g, u;
+    ath_status st = ath_tensor_init(&g, h->dtype, h->ndim, h->shape, ath_arena_alloc(scratch, ath_tensor_nbytes(h), 64),
+                                    ATH_TIER_RAM);
+    if (st == ATH_OK)
+        st = ath_tensor_init(&u, h->dtype, h->ndim, h->shape, ath_arena_alloc(scratch, ath_tensor_nbytes(h), 64),
+                             ATH_TIER_RAM);
+    if (st == ATH_OK && (!g.data || !u.data))
+        st = ATH_ERR_NOMEM;
+    if (st == ATH_OK) {
+        const ath_mm_weight w[2] = {*gate, *up};
+        ath_tensor *o[2] = {&g, &u};
+        st = ath_matmul_fast_n(x, w, o, 2, pool, scratch);
+    }
+    if (st == ATH_OK)
+        st = ath_swiglu_fast(&g, &u, h, pool);
+    ath_arena_reset(scratch, mark);
+    return st;
 }
 
 /* ---- packed weights (step C4) -------------------------------------------------- */
