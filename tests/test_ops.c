@@ -797,6 +797,20 @@ ATH_TEST(gdn_gates_hand)
     ATH_EXPECT(at(&beta, 0) == 0.5f);
     ATH_EXPECT_NEAR(at(&beta, 1), 1 / (1 + exp(-2.0)), 1e-7);
     ATH_EXPECT_NEAR(at(&beta, 2), 1 / (1 + exp(2.0)), 1e-7);
+
+    /* the fast version (step C5): the same bits on a pool, from 1 to 600 tokens */
+    for (int64_t T = 1; T <= 600; T *= 5) {
+        ath_tensor ra = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){T, 16});
+        ath_tensor rb = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){T, 16});
+        ath_tensor rl = random_tensor(ATH_DTYPE_F32, 1, (const int64_t[]){16});
+        ath_tensor rd = random_tensor(ATH_DTYPE_BF16, 1, (const int64_t[]){16});
+        ath_tensor g1 = F(SHAPE(T, 16), NULL), g2 = F(SHAPE(T, 16), NULL);
+        ath_tensor b1 = B(SHAPE(T, 16), NULL), b2 = B(SHAPE(T, 16), NULL);
+        ATH_EXPECT_OK(ath_gdn_gates_ref(&ra, &rb, &rl, &rd, &g1, &b1));
+        ATH_EXPECT_OK(ath_gdn_gates_fast(&ra, &rb, &rl, &rd, &g2, &b2, &pool));
+        ATH_EXPECT(same_bits(&g1, &g2) && same_bits(&b1, &b2));
+    }
+    ATH_EXPECT_STATUS(ath_gdn_gates_fast(&a, &b, &a_log, &dt, &g, &a_log, &pool), ATH_ERR_INVALID_ARG);
 }
 
 ATH_TEST(gdn_hand)

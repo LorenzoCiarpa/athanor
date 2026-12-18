@@ -1247,6 +1247,24 @@ What was implemented:
 | `docs/results/2026-12-18-cpu-suite/README.md`, `run2/` | Changed, new | run2 of the suite, the step's A/B history, the profile at the end of the step, what was measured and dropped |
 | `docs/STATUS.md`, `docs/PLAN.md`, `README.md`, `docs/GUIDA-CPU.md`, module READMEs | Changed | the state of step C4 |
 
+### Step C5: the last quarter of the prefill
+
+Started on 2026-12-18 on branch `c5-cpu-fusion`, from `c4-cpu-prefill` (`STATUS.md`).
+
+#### C5.2 The recurrence in one pass per token
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/gdn.c` | Changed | `load_qk`; `run_cols` in one pass per token; `gates_rows`, `check_gates`, `ath_gdn_gates_fast` |
+| `src/ops/ops.h` | Changed | `ath_gdn_gates_fast` |
+| `src/models/qwen35/forward.c` | Changed | the gates through `ath_gdn_gates_fast` |
+| `tests/test_ops.c` | Changed | `gdn_gates_hand`: the fast gates against the reference from 1 to 600 tokens |
+
+What was implemented:
+
+- Token 0's decay and prediction run alone; then each token's pass computes, per row, S + k_t δ_t, adds its product with q_t to o_t, multiplies it by α_{t+1} and adds that times k_{t+1} to u_{t+1}, and stores it; the last token stores S + k_t δ_t. Every element sees the operations of the two passes of `run_head` in the same order, and o and u still sum in order of rows.
+- The gates (−exp(a_log) softplus(a + dt_bias), sigmoid(b)) cost three exp and a log1p per element; on the calling thread a 4096-token prompt's gates took about 2.6 ms per layer (estimate). `ath_gdn_gates_fast` runs the reference's loop over ranges of tokens.
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

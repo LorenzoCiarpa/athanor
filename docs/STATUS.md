@@ -13,7 +13,7 @@ Goal: closer to the CPU's ceiling with the references' bits. At the end of step 
 ### Tasks
 
 - [ ] **C5.1 The matmul at oneDNN's rate in the model.** One run of the pool per group of matmuls of one input in prompts; tasks of several blocks of 64 outputs, the next one prefetched; a pool that stays fast when another process uses a core; short prompts.
-- [ ] **C5.2 The recurrence in one pass per token.** Token t's update and output and token t + 1's decay and prediction in one pass over the rows.
+- [x] **C5.2 The recurrence in one pass per token.** Token t's update and output and token t + 1's decay and prediction in one pass over the rows (`run_cols`): half the loads and stores, the same operations per element. Alone, the recurrence then runs at about 2.3 TSC cycles per token, row and block of 16 columns on one thread, near the 2 cycles its 4 multiplies need on two units (a scratch program); in the model it took about 50 % more, because the profile's "recurrence" also holds the gates, which ran on the calling thread: `ath_gdn_gates_fast` runs them on the pool with the reference's function. A/B (a machine with a browser using about half a core): recurrence 142 → 120 ms at 4096 tokens, 18.7 → 14.5 ms at 512; one pass alone gave 142 → 135.
 - [ ] **C5.3 Fused row-wise ops.** The residual addition and the next RMSNorm; gate and up with SwiGLU in the matmul's epilogue; the convolution with SiLU and the L2 norms of q and k; attention's output gate.
 - [ ] **C5.4 Report and documentation.** The suite and the profile before and after; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 

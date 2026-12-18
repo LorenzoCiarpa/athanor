@@ -214,6 +214,12 @@ ath_status ath_conv_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *s
 ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
                              const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta);
 
+/* The same contract and bits, the tokens spread over the threads of pool
+ * (step C5: on the calling thread a 4096-token prompt's gates took about
+ * 2.6 ms per layer). */
+ath_status ath_gdn_gates_fast(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
+                              const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta, ath_pool *pool);
+
 /* Gated delta rule, recurrent form. For every token t and value head h, with
  * the state S [dk, dv] of that head:
  *   S ← exp(g_t) S

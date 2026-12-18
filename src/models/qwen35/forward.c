@@ -266,7 +266,7 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
      * computes it on the bf16 projection; g is fp32 */
     ATH_CHECK(tmp(f, &g, ATH_DTYPE_F32, 2, T, nv, 0));
     ATH_CHECK(tmp(f, &beta, act, 2, T, nv, 0));
-    OP(f, ATH_PROF_RECURRENCE, ath_gdn_gates_ref(&a, &b, &L->a_log->t, &L->dt_bias->t, &g, &beta));
+    OP(f, ATH_PROF_RECURRENCE, ath_gdn_gates_fast(&a, &b, &L->a_log->t, &L->dt_bias->t, &g, &beta, f->pool));
     ATH_CHECK(wrap(&rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, nv, dk, dv));
     ATH_CHECK(tmp(f, &o, act, 3, T, nv, dv));
     OP(f, ATH_PROF_RECURRENCE, ath_gdn_fast(&qn, &kn, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), &rec, &o, f->pool));

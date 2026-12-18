@@ -20,6 +20,7 @@
 #include "ops/check.h"
 #include "ops/ops.h"
 #include "ops/simd.h"
+#include "ops/par.h"
 
 #include <math.h>
 #include <string.h>
@@ -30,8 +31,25 @@ static float softplus(float x)
     return x > 20.0f ? x : log1pf(ops_expf(x));
 }
 
-ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
-                             const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta)
+typedef struct {
+    const ath_tensor *a, *b, *a_log, *dt_bias, *g, *beta;
+} gates_job;
+
+/* Tokens t0 .. t1 − 1 of the gates. */
+static void gates_rows(const void *ctx, int64_t t0, int64_t t1)
+{
+    const gates_job *j = ctx;
+    const int64_t nv = j->a->shape[1];
+    for (int64_t t = t0; t < t1; t++)
+        for (int64_t h = 0; h < nv; h++) {
+            int64_t e = t * nv + h;
+            st(j->g, e, -ops_expf(ld(j->a_log, h)) * softplus(ld(j->a, e) + ld(j->dt_bias, h)));
+            st(j->beta, e, 1.0f / (1.0f + ops_expf(-ld(j->b, e))));
+        }
+}
+
+static ath_status check_gates(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
+                              const ath_tensor *dt_bias, const ath_tensor *g, const ath_tensor *beta)
 {
     static const char op[] = "gdn_gates";
     ATH_CHECK(ops_float(a, op, "a"));
@@ -44,14 +62,25 @@ ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath
         !ath_tensor_same_shape(a, beta) || a_log->ndim != 1 || a_log->shape[0] != a->shape[1] ||
         !ath_tensor_same_shape(a_log, dt_bias))
         return ops_fail(ATH_ERR_INVALID_ARG, op, "shapes must be a, b, g, beta [T, nv], a_log, dt_bias [nv]");
+    return ATH_OK;
+}
 
-    const int64_t T = a->shape[0], nv = a->shape[1];
-    for (int64_t t = 0; t < T; t++)
-        for (int64_t h = 0; h < nv; h++) {
-            int64_t e = t * nv + h;
-            st(g, e, -ops_expf(ld(a_log, h)) * softplus(ld(a, e) + ld(dt_bias, h)));
-            st(beta, e, 1.0f / (1.0f + ops_expf(-ld(b, e))));
-        }
+ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
+                             const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta)
+{
+    ATH_CHECK(check_gates(a, b, a_log, dt_bias, g, beta));
+    const gates_job j = {a, b, a_log, dt_bias, g, beta};
+    gates_rows(&j, 0, a->shape[0]);
+    return ATH_OK;
+}
+
+ath_status ath_gdn_gates_fast(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
+                              const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta, ath_pool *pool)
+{
+    ATH_CHECK(check_gates(a, b, a_log, dt_bias, g, beta));
+    const gates_job j = {a, b, a_log, dt_bias, g, beta};
+    /* about 100 multiply-adds' worth per element: exp twice, log1p */
+    ops_par_rows(pool, a->shape[0], (double)ath_tensor_numel(a) * 100.0, gates_rows, &j);
     return ATH_OK;
 }
 
@@ -174,45 +203,61 @@ static void task(void *ctx, int32_t h, int32_t n)
 
 enum { COLS = 16, COLS_MAX_DK = 512, MAX_BLOCKS = 4, LOCAL_MAX_DK = 128, LOCAL_MIN_T = 8 };
 
+/* Token t's k as fp32 into kf, and its q times the scale, rounded per
+ * element as run_head rounds it, into qs. */
+__attribute__((target("avx512f"), always_inline))
+static inline void load_qk(const job *j, int64_t qk, float *kf, float *qs)
+{
+    const __m512 q_scale = _mm512_set1_ps(j->q_scale);
+    int64_t i = 0;
+    for (; i + 16 <= j->dk; i += 16) {
+        _mm512_store_ps(kf + i, ops_load16(j->k, qk + i));
+        _mm512_store_ps(qs + i, _mm512_mul_ps(ops_load16(j->q, qk + i), q_scale));
+    }
+    for (; i < j->dk; i++) {
+        kf[i] = ld(j->k, qk + i);
+        qs[i] = ld(j->q, qk + i) * j->q_scale;
+    }
+}
+
 /* Columns c0 .. c0 + 16 nb − 1 of value head h over every token: run_head's
  * arithmetic, one column per lane, nb blocks of 16 at once; with local, on
- * a private copy of the group's rows, written back at the end. */
+ * a private copy of the group's rows, written back at the end.
+ *
+ * One pass over the rows per token (step C5). run_head makes two per token:
+ * decay and prediction (S ·= α_t, u_t += S k_t), then update and output
+ * (S += k_t δ_t, o_t += S q_t). Token t's second pass and token t + 1's
+ * first walk the same rows in the same order of i, so they share one pass:
+ * per row, S + k_t δ_t, its product with q_t into o_t, then its product
+ * with α_{t+1} (the state token t + 1 starts from) and that times k_{t+1}
+ * into u_{t+1}, and one store. The same operations per element in the same
+ * order, so the same bits, with half the loads and stores. Token 0's first
+ * pass runs alone, and the last token stores its state undecayed. */
 __attribute__((target("avx512f"), always_inline))
 static inline void run_cols(const job *j, int64_t h, int64_t c0, const int nb, const bool local)
 {
-    const ath_tensor *q = j->q, *k = j->k, *v = j->v, *g = j->g, *beta = j->beta, *out = j->out;
-    const int64_t nk = j->nk, dk = j->dk, nv = j->nv, dv = j->dv;
+    const ath_tensor *v = j->v, *g = j->g, *beta = j->beta, *out = j->out;
+    const int64_t nk = j->nk, dk = j->dk, nv = j->nv, dv = j->dv, T = j->T;
     const int64_t group = nv / nk;
     float *const Sg = (float *)j->state->data + h * dk * dv + c0;
-    _Alignas(64) float kf[COLS_MAX_DK], qs[COLS_MAX_DK];
+    _Alignas(64) float kbuf[2][COLS_MAX_DK], qs[COLS_MAX_DK];
     _Alignas(64) float Sl[LOCAL_MAX_DK * COLS * MAX_BLOCKS];   /* 32 KiB, used with local */
     const int64_t ls = local ? COLS * nb : dv;   /* row stride of S */
     float *const S = local ? Sl : Sg;
     if (local)
         for (int64_t r = 0; r < dk; r++)
             memcpy(Sl + r * ls, Sg + r * dv, sizeof(float) * (size_t)(COLS * nb));
-    const __m512 q_scale = _mm512_set1_ps(j->q_scale);
-    for (int64_t t = 0; t < j->T; t++) {
-        const int64_t qk = (t * nk + h / group) * dk;
-        const int64_t vb = (t * nv + h) * dv + c0;
-        const __m512 alpha = _mm512_set1_ps(ops_expf(ld(g, t * nv + h)));
-        const __m512 b = _mm512_set1_ps(ld(beta, t * nv + h));
-        /* k as fp32, and q times the scale rounded per element as run_head
-         * rounds it */
-        int64_t i = 0;
-        for (; i + 16 <= dk; i += 16) {
-            _mm512_store_ps(kf + i, ops_load16(k, qk + i));
-            _mm512_store_ps(qs + i, _mm512_mul_ps(ops_load16(q, qk + i), q_scale));
-        }
-        for (; i < dk; i++) {
-            kf[i] = ld(k, qk + i);
-            qs[i] = ld(q, qk + i) * j->q_scale;
-        }
-        __m512 u[MAX_BLOCKS], delta[MAX_BLOCKS], o[MAX_BLOCKS];
+    if (T < 1)
+        return;
+    __m512 u[MAX_BLOCKS];
+    /* token 0's decay and prediction */
+    {
+        load_qk(j, (h / group) * dk, kbuf[0], qs);
+        const __m512 alpha = _mm512_set1_ps(ops_expf(ld(g, h)));
         _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++)
             u[c] = _mm512_setzero_ps();
-        for (i = 0; i < dk; i++) {
-            const __m512 ki = _mm512_set1_ps(kf[i]);
+        for (int64_t i = 0; i < dk; i++) {
+            const __m512 ki = _mm512_set1_ps(kbuf[0][i]);
             float *row = S + i * ls;
             _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
                 const __m512 si = _mm512_mul_ps(_mm512_loadu_ps(row + 16 * c), alpha);
@@ -220,17 +265,46 @@ static inline void run_cols(const job *j, int64_t h, int64_t c0, const int nb, c
                 u[c] = _mm512_add_ps(u[c], _mm512_mul_ps(si, ki));
             }
         }
+    }
+    for (int64_t t = 0; t < T; t++) {
+        const float *kf = kbuf[t & 1];
+        float *kn = kbuf[(t + 1) & 1];
+        const int64_t vb = (t * nv + h) * dv + c0;
+        const __m512 b = _mm512_set1_ps(ld(beta, t * nv + h));
+        __m512 delta[MAX_BLOCKS], o[MAX_BLOCKS];
         _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
             delta[c] = _mm512_mul_ps(_mm512_sub_ps(ops_load16(v, vb + 16 * c), u[c]), b);
             o[c] = _mm512_setzero_ps();
         }
-        for (i = 0; i < dk; i++) {
-            const __m512 ki = _mm512_set1_ps(kf[i]), qi = _mm512_set1_ps(qs[i]);
-            float *row = S + i * ls;
-            _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
-                const __m512 si = _mm512_add_ps(_mm512_loadu_ps(row + 16 * c), _mm512_mul_ps(ki, delta[c]));
-                _mm512_storeu_ps(row + 16 * c, si);
-                o[c] = _mm512_add_ps(o[c], _mm512_mul_ps(si, qi));
+        if (t + 1 < T) {   /* this token's update and output, the next one's decay and prediction */
+            const int64_t qk = ((t + 1) * nk + h / group) * dk;
+            const __m512 alpha = _mm512_set1_ps(ops_expf(ld(g, (t + 1) * nv + h)));
+            _Alignas(64) float qn[COLS_MAX_DK];
+            load_qk(j, qk, kn, qn);
+            _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++)
+                u[c] = _mm512_setzero_ps();
+            for (int64_t i = 0; i < dk; i++) {
+                const __m512 ki = _mm512_set1_ps(kf[i]), qi = _mm512_set1_ps(qs[i]);
+                const __m512 kni = _mm512_set1_ps(kn[i]);
+                float *row = S + i * ls;
+                _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
+                    const __m512 si = _mm512_add_ps(_mm512_loadu_ps(row + 16 * c), _mm512_mul_ps(ki, delta[c]));
+                    o[c] = _mm512_add_ps(o[c], _mm512_mul_ps(si, qi));
+                    const __m512 sn = _mm512_mul_ps(si, alpha);
+                    _mm512_storeu_ps(row + 16 * c, sn);
+                    u[c] = _mm512_add_ps(u[c], _mm512_mul_ps(sn, kni));
+                }
+            }
+            memcpy(qs, qn, sizeof(float) * (size_t)dk);
+        } else {   /* the last token: update and output only */
+            for (int64_t i = 0; i < dk; i++) {
+                const __m512 ki = _mm512_set1_ps(kf[i]), qi = _mm512_set1_ps(qs[i]);
+                float *row = S + i * ls;
+                _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
+                    const __m512 si = _mm512_add_ps(_mm512_loadu_ps(row + 16 * c), _mm512_mul_ps(ki, delta[c]));
+                    _mm512_storeu_ps(row + 16 * c, si);
+                    o[c] = _mm512_add_ps(o[c], _mm512_mul_ps(si, qi));
+                }
             }
         }
         _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++)
