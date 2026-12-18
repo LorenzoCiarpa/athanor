@@ -17,8 +17,18 @@
  * path: with 7 workers that all saw the new run at once, taking it made them
  * queue on it one by one, and a prompt's many short runs ran slower than
  * with sleeping workers. The mutex is only for sleeping and waking.
+ *
+ * Every SPIN_YIELD pauses a waiting thread yields its core (step C5): with
+ * a core busy with another process, pure spinning kept the pool's threads
+ * fighting it, and a 512-token prompt ran a third slower than with sleeping
+ * workers; yielding keeps it as fast as sleeping under load, and as fast as
+ * spinning on an idle machine (A/B with `yes > /dev/null` on one core).
  */
 #include "core/threads.h"
+
+#include <sched.h>
+#include <string.h>
+#include <unistd.h>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -27,8 +37,7 @@
 #define CPU_PAUSE() ((void)0)
 #endif
 
-#include <string.h>
-#include <unistd.h>
+enum { SPIN_YIELD = 64 };   /* pauses between two yields of a waiting thread */
 
 struct ath_pool_worker {
     ath_pool *pool;
@@ -51,8 +60,11 @@ static uint64_t spin_for_change(_Atomic uint64_t *v, uint64_t old, int32_t us)
 {
     const double end = ath_clock_s() + 1e-6 * us;
     uint64_t g;
-    while ((g = atomic_load_explicit(v, memory_order_acquire)) == old && ath_clock_s() < end)
+    for (int n = 1; (g = atomic_load_explicit(v, memory_order_acquire)) == old && ath_clock_s() < end; n++) {
         CPU_PAUSE();
+        if (n % SPIN_YIELD == 0)
+            sched_yield();
+    }
     return g;
 }
 
@@ -60,8 +72,11 @@ static uint64_t spin_for_change(_Atomic uint64_t *v, uint64_t old, int32_t us)
 static void spin_for_zero(atomic_int *v, int32_t us)
 {
     const double end = ath_clock_s() + 1e-6 * us;
-    while (atomic_load_explicit(v, memory_order_acquire) > 0 && ath_clock_s() < end)
+    for (int n = 1; atomic_load_explicit(v, memory_order_acquire) > 0 && ath_clock_s() < end; n++) {
         CPU_PAUSE();
+        if (n % SPIN_YIELD == 0)
+            sched_yield();
+    }
 }
 
 /* Take tasks from the counter until none is left. */
