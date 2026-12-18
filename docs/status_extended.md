@@ -1083,6 +1083,23 @@ Commit `b41db2d`. The A/B is in `STATUS.md`, step C3.
 
 ---
 
+### Step C4: CPU prefill above vLLM
+
+Started on 2026-12-18 on branch `c4-cpu-prefill`. At the end of step C3 vLLM prefilled about 1.5 times as fast as athanor on the CPU; a per-op profile put most of the gap outside the matmuls (`STATUS.md`, report `docs/results/2026-12-18-cpu-suite/`).
+
+#### C4.1 The CPU suite
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `tools/dev/cpu_suite.sh` | New | athanor, llama.cpp and vLLM one at a time on Qwen3.5-0.8B, each for under a minute: pp128, pp512, pp4096, tg64@d0, tg64@d4096 |
+| `tools/dev/vllm_cpu_bench.py` | New | step C2's vLLM script (`docs/results/2026-12-17-c2-cpu-compare/scripts/vllm_bench.py`), with its start-up and measured time |
+| `docs/results/2026-12-18-cpu-suite/` | New | the suite's runs, and the per-op profile of the end of step C3 |
+
+What was implemented:
+
+- Each engine at its best known setting from steps C2 and C3: athanor 8 threads; llama.cpp 8 threads and `-ub 512` for prompts, 7 threads for decode; vLLM 8 threads for prompts and its default binding (7) for decode, in two processes.
+- vLLM's d0 is a 2-id prompt: a 1-id prompt fails in its CPU convolution (step C2).
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

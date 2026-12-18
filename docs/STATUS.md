@@ -6,11 +6,40 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C3: CPU decode at llama.cpp's speed** (the `cpu-only` line, `docs/PLAN.md` §11). Started and **done 2026-12-17** on branch `c3-cpu-decode`, from `c2-cpu-bench` (committed locally, not pushed).
+**Step C4: CPU prefill above vLLM** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c4-cpu-prefill`, from `c3-cpu-decode`.
+
+Goal: athanor's CPU prefill faster than vLLM's, the fastest of the engines on this machine, with the references' bits (the maintainer's goal, 2026-12-18; decode comes after). At the end of step C3, in the session of the suite (`docs/results/2026-12-18-cpu-suite/`, run1), athanor prefilled 1934 and 1791 tokens/s at 512 and 4096 tokens against vLLM's 2861 and 2496 and llama.cpp's 1691 and 1366. A per-op profile of the same commit put 35 % of a 512-token prefill and 50 % of a 4096-token one outside the matmuls: the Gated DeltaNet recurrence at about 0.36 TFLOP/s, attention at about 1 TFLOP/s, the convolution, norms and copies; and the matmul packs its weights on every call.
+
+### Tasks
+
+- [x] **C4.1 The CPU suite.** `tools/dev/cpu_suite.sh` measures athanor, llama.cpp and vLLM one at a time, each for under a minute; `tools/dev/vllm_cpu_bench.py` is step C2's vLLM script with its start-up time. Baseline: `docs/results/2026-12-18-cpu-suite/` (run1).
+- [ ] **C4.2 A profile per op.** `athanor bench --profile`: the time of each kind of op in the forward pass, for prompts and for decode steps, through the forward pass's hooks.
+- [ ] **C4.3 The Gated DeltaNet recurrence.** Several blocks of 16 state columns per task, their chains interleaved, so that the latency of the reference's ordered sums is hidden; q and k converted once per token.
+- [ ] **C4.4 Weights packed once.** The bf16 matmul weights packed at load into the layout of the tiles path, used by prompts and decode, instead of packing them on every call.
+- [ ] **C4.5 The matmul kernel.** A tile shape with fewer loads per VDPBF16PS.
+- [ ] **C4.6 The convolution by tokens.** Tasks of tokens instead of channels; q, k and v written without the copies on the calling thread.
+- [ ] **C4.7 Fused row-wise ops.** Norms, SwiGLU and adds fused into their neighbours where that saves a pass over memory.
+- [ ] **C4.8 Prompt attention.** More queries per key read, with the reference's order.
+- [ ] **C4.9 Report and documentation.** The suite at the end of the step; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+
+### Acceptance criteria
+
+1. Every new path gives its reference's bits (tests on the model's shapes and on edge cases), also with `ATH_NO_AVX512=1`.
+2. The forward pass gives the same bits as at the end of step C3: `test_golden` and `test_forward` with the same numbers (mean KL 1.907e-04), and `athanor chat -p <635-token prompt> --temp 0 --max-tokens 48` md5 `36b52865…` after each commit, with and without `ATH_NO_AVX512=1`.
+3. Prefill at 128, 512 and 4096 tokens measured with the suite against vLLM and llama.cpp in one session; the goal is above vLLM at 512 and 4096 tokens.
+4. Decode no slower than at the end of step C3, measured in the same session.
+5. `make test` green with zero warnings, also with `DEBUG=1`; the pool and op tests clean under ThreadSanitizer; `ldd` unchanged.
+6. Documentation listed in C4.9 updated.
+
+## Completed steps
+
+### Step C3
+
+**Step C3: CPU decode at llama.cpp's speed** (the `cpu-only` line, `docs/PLAN.md` §11). Started and **done 2026-12-17** on branch `c3-cpu-decode`, from `c2-cpu-bench` (committed locally, not pushed); step C4 followed.
 
 Goal: after step C2's prefill, the decode. At the end of C2 athanor decoded 32.4 tokens/s after a short prompt and 17.1 after 8192 tokens, against llama.cpp's 35.2 and 31.0 (report of C2). A profile showed why: at 8192 tokens of context attention took 27 ms per token, through the reference's function one score at a time; at a short context the matmuls took 27.8 of 29.3 ms. Report: `docs/results/2026-12-17-c3-cpu-decode/`.
 
-### Tasks
+#### Tasks
 
 - [x] **C3.1 Decode attention with 16 keys per register.** `src/ops/attn.c`: below 16 queries each (query, head) pair runs with 16 keys in the lanes of a register; each lane accumulates one score in order of i from 16 key rows transposed in registers (`ops_transpose16`, moved to `simd.h`); the softmax and the weighted values run key by key in `attend()`'s order.
 - [x] **C3.2 Decode attention in three runs.** The same path split so that a KV head's keys and values are read once for the 4 query heads of its group: scores in tasks of 256 keys of a KV head, the softmax per (query, head), the weighted values in tasks of a KV head and 16 dimensions.
@@ -18,7 +47,7 @@ Goal: after step C2's prefill, the decode. At the end of C2 athanor decoded 32.4
 - [x] **C3.4 16 matmul tasks per thread** instead of 4: a run ends more evenly.
 - [x] **C3.5 Report and documentation.** `docs/results/2026-12-17-c3-cpu-decode/`; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. Every new path gives its reference's bits: the keys path of attention on decode shapes (one query, a few queries, the first token, a partial tile of keys, the model's head sizes), `ath_matmul_fast_n` for each of its matmuls.
 2. The forward pass gives the same bits as at the end of step C2: the golden and forward tests with the same numbers, a greedy generation the same bytes, also with `ATH_NO_AVX512=1`.
@@ -46,13 +75,11 @@ Speed (report, tokens/s):
 | pp512 | 1821.6 | 2031.4 | | 1910.4 |
 | pp8192 | 1480.4 | 1533.4 | | 1345.2 |
 
-Possible later work (not scheduled):
+Possible later work (not scheduled; step C4 took up the short prompts):
 
 - **Decode matmul bandwidth.** About 27 ms of a 28 ms decode step read 1.5 GB at about 56 GB/s; the lm_head alone reaches 62 GB/s and the machine 62.7. llama.cpp with 7 threads is 5 % faster. The smaller matrices lose at the start and end of each run, and the memory is idle while the serial ops between runs execute (about 1.2 ms per token).
 - **Short prompts.** At 128 tokens athanor prefills 6 % slower than llama.cpp in this session: the packing of the weights per call (`docs/proposals/cpu-matmul-avx512.md`, decision 1).
 - **Larger models**, which on this line need a GGUF reader and quantized formats.
-
-## Completed steps
 
 ### Step C2
 
@@ -491,3 +518,5 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - `ath_matmul_fast_n` takes at most 8 matmuls of one input; outside a bf16 decode step it calls `ath_matmul_fast` once per matmul.
   - Tried and dropped, measured in A/B: workers spinning about 50 µs before they sleep (decode 1.5 ms per token slower), spinning 100 or 400 pauses (no difference), pinning the pool's threads to cores (no difference), prefetching each task's first block of weights (no difference). athanor decodes at the same speed with 6, 7 and 8 threads.
   - The branch `c2-cpu-bench` was moved back to the end of step C2 (`aaa31ee`) after the decode commits had been made on it; they are on `c3-cpu-decode`. Nothing was pushed.
+- 2026-12-18: the CPU suite (`tools/dev/cpu_suite.sh`) at the end of step C3, the three engines one at a time on Qwen3.5-0.8B: prefill 1934 and 1791 tokens/s at 512 and 4096 tokens against vLLM's 2861 and 2496 and llama.cpp's 1691 and 1366; decode 34.3 and 31.3 at 0 and 4096 tokens of context against llama.cpp's 36.5 and 35.3 and vLLM's 28.2 and 27.1. None of the three quantizes (bf16 weights, 16-bit KV) or decodes speculatively: llama-bench has no MTP, and vLLM's CPU runner for hybrid models rejects speculative decoding. A per-op profile with temporary timers is in the report (`docs/results/2026-12-18-cpu-suite/`).
+- 2026-12-18: step C4 started on branch `c4-cpu-prefill`, from `c3-cpu-decode`: the maintainer chose the prefill first, to pass vLLM, with the references' bits; attention with VDPBF16PS and a chunked Gated DeltaNet, which change the numerics, to be discussed after the step.
