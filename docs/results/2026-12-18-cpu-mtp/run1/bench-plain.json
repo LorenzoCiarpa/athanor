@@ -1,0 +1,14 @@
+{
+  "athanor_bench": 1,
+  "date": "2026-12-18T20:27:04Z",
+  "hardware": {"cpu": "AMD Ryzen 7 9800X3D 8-Core Processor", "cpu_threads": 8, "ram": "62267264 kB", "ram_speed": "not recorded (reading it needs root)"},
+  "software": {"athanor_commit": "v0.1-cpu-chat-50-g146d0a3cf11e-dirty", "compiler": "gcc 15.2.0", "threads": 8},
+  "model": {"dir": "models/Qwen3.5-0.8B", "family": "qwen35", "files": [{"name": "model.safetensors-00001-of-00001.safetensors", "bytes": 1746942600, "hf_revision": "2fc06364715b967f1860aea9cf38778875588b17"}]},
+  "workload": {"tokens": "pseudo-random ids (ath_rng, seed 1)", "batch": 1, "prompt_chunk": 0, "context": 4225, "activations": "bf16", "sampling": "greedy", "decode": "one forward call per token, ath_sample_ref", "device": "cpu"},
+  "method": {"warmup_runs": 1, "measured_runs": 3, "statistic": "median, with min and max", "timer": "CLOCK_MONOTONIC around whole calls", "tg_start": "each run from a copy of the state after the depth prompt"},
+  "results": [
+    {"test": "tg128@d0", "generated": 128, "depth": 0, "tokens_per_s": {"median": 37.96931349983914, "min": 37.51766243622012, "max": 37.98377555373734, "runs": [37.51766243622012, 37.96931349983914, 37.98377555373734]}, "ms_per_token": {"median": 26.337057687499055, "min": 26.3270300390559, "max": 26.65411262495354, "runs": [26.65411262495354, 26.337057687499055, 26.3270300390559]}},
+    {"test": "tg128@d4096", "generated": 128, "depth": 4096, "tokens_per_s": {"median": 35.23883315186614, "min": 35.22192753866864, "max": 35.49149882252454, "runs": [35.22192753866864, 35.23883315186614, 35.49149882252454]}, "ms_per_token": {"median": 28.377784124984373, "min": 28.17576132810018, "max": 28.39140472656254, "runs": [28.39140472656254, 28.377784124984373, 28.17576132810018]}}
+  ],
+  "memory": {"process_peak_rss_bytes": 2495008768}
+}

@@ -513,6 +513,23 @@ tools/dev/cpu_suite.sh /tmp/suite                                       # il con
 make gemm-bench && ./build/gemm_bench -n 512 --cold   # la matmul da sola, pesi freddi
 ```
 
+### Step C6: la decodifica speculativa con la testa MTP
+
+Obiettivo: superare il limite della decodifica a un token per lettura dei pesi. Un passo legge 1505 MB (26 ms a circa 58 GB/s); una passata di 2 token legge gli stessi pesi una volta sola. Qwen3.5-0.8B ha una piccola testa MTP (multi-token prediction, 41 MB): dall'uscita del modello in posizione p e dal token successivo indovina il token dopo ancora. La passata seguente verifica l'ipotesi insieme al token già scelto: se il modello sceglie proprio quel token, la passata ne produce due. I token restano quelli della decodifica normale, bit per bit.
+
+1. `src/model/model.h`: `ath_batch.hidden` (l'uscita di ogni token dopo la norma finale), `ath_draft`, `ath_model_draft`, `ATH_P_DRAFT`, `ATH_STATE_HIDDEN`.
+2. `src/models/qwen35/weights.c` (`bind_draft`) e `forward.c` (`ath_qwen35_draft`): fc di [norma(embedding); norma(h)], uno strato di attenzione con MLP, norma e la testa del modello principale.
+3. `src/infer/spec.c`: il cuore. `ath_spec_step` fa una passata, sceglie il token dalla prima riga come farebbe la decodifica normale e, se coincide con l'ipotesi, prende il successivo dalla seconda riga. Se l'ipotesi è sbagliata, ripristina lo stato ricorrente e della convoluzione da una copia (la cache KV non serve ripristinarla: le righe oltre `n_past` non vengono lette).
+4. Il numero casuale del secondo token si estrae solo quando la decodifica normale lo estrarrebbe (`next` in `ath_spec_step`): dopo una fine del testo non si estrae, e il turno successivo di una conversazione resta identico.
+5. La testa MTP legge per ogni ipotesi tutta la proiezione d'uscita (509 MB su 550): 8,9 ms su 36 per passata. `ath_spec_head` la limita ai primi 32768 id (le fusioni BPE più frequenti) più gli id già comparsi nella conversazione. Così un'ipotesi legge 66 MB, cioè 1,7 ms. `ath_matmul_rows_fast` calcola gli id extra con gli stessi bit della matmul.
+6. `docs/results/2026-12-18-cpu-mtp/README.md`: i numeri contro llama.cpp con il suo `--spec-type draft-mtp`.
+
+```
+./build/athanor chat models/Qwen3.5-0.8B -p "Scrivi una funzione Python che ..." --temp 0 --mtp --stats
+./build/athanor bench models/Qwen3.5-0.8B -p 0 -n 128 -d 0 --mtp        # passate, ipotesi tenute, ms per passata
+./build/test_spec                                                           # gli stessi token con e senza MTP
+```
+
 ---
 
 ## 9. Esperimenti utili

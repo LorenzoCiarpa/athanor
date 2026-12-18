@@ -1297,6 +1297,73 @@ What was implemented:
 | `docs/results/2026-12-18-cpu-suite/README.md`, `run4/`, `run5/` | Changed, new | the suite at the end of step C5 and the step's A/B table |
 | `docs/STATUS.md`, `docs/PLAN.md`, `README.md`, `docs/GUIDA-CPU.md`, module READMEs | Changed | step C5 |
 
+### Step C6: speculative decoding with the MTP head on the CPU
+
+Started on 2026-12-18 on branch `c6-cpu-mtp`, from `c5-cpu-fusion` (`STATUS.md`).
+
+#### C6.1 Contract
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/model/model.h` | Changed | `ATH_P_DRAFT`; `ATH_STATE_HIDDEN`; `ath_model.n_draft_layers` (`layers` holds the draft head's after the main ones); `ath_state.n_draft`; `ath_batch.hidden`; `ath_draft` (with `head_rows`, `extra`, `n_extra` from C6.5); the family's `draft`; `ath_model_draft` |
+| `src/model/state.c` | Changed | the name "hidden"; `n_draft` reset and copied; `check_hidden` (a `[n, hidden]` tensor in the state's dtype: `ATH_ERR_TYPE` otherwise); `ath_model_draft`: rows at positions the main model has run or the one after, tokens in the vocabulary, the guess's logits of the right width; the batch's hidden rows checked in `ath_model_forward` |
+| `src/model/registry.c` | Changed | a param's layer may be one of the draft head's |
+| `tools/inspect.c` | Changed | the flag `draft`; the draft head's params counted apart (table and JSON `draft`) |
+| `tests/test_model.c`, `tests/test_forward.c`, `tests/test_text.c`, `tools/chat.c` | Changed | the main path counted without the draft head; the states of the draft head; `ath_batch` initializers with `hidden` |
+
+What was implemented:
+
+- The contract of step 13 on `main`, without its GPU parts (device batches, positions on the device): the pass on the CPU, with the caller's pool.
+
+#### C6.2 The family
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/models/qwen35/qwen35.h` | Changed | `ath_qwen35_config.n_draft`; `ath_qwen35_model.n_draft`, `draft`, `d_fc`, `d_enorm`, `d_hnorm`, `d_norm`, `d_fc_mm`, `d_hidden`; `ath_qwen35_draft` |
+| `src/models/qwen35/config.c` | Changed | `mtp_num_hidden_layers` (optional) |
+| `src/models/qwen35/weights.c` | Changed | the binder's `prefix`, `l0` and `draft`; `bind_draft`: `mtp.fc`, the three norms and `mtp.layers.0.*` (attention and MLP) flagged `ATH_P_DRAFT`, layer 24; the group `mtp.` ignored only without the draft head |
+| `src/models/qwen35/family.c` | Changed | the draft head's layers in `m->layers`; its states (KV at layer 24, `ATH_STATE_HIDDEN`); its matmul weights listed and packed by `prepare`; `.draft` |
+| `src/models/qwen35/forward.c` | Changed | `layer_with` (a layer from its params); the final norm of every row into `ath_batch.hidden`, the logits from those rows; `ath_qwen35_draft` |
+| `tests/tiny.h` | Changed | `tiny.mtp`, `DRAFT`: `mtp_num_hidden_layers` 1 and the whole MTP head |
+
+What was implemented:
+
+- The draft head reads the main model's embedding (from the checkpoint) and its packed output head; its own layer runs through the same ops as the main model's attention layers.
+- The hidden rows: `ath_rmsnorm_fast` over every row of the residual stream, straight into the caller's tensor. Each row's statistic runs in its own lane in order (`inv_rms16`), so a row's bits do not depend on the rows around it: the logits keep their bits (chat md5 `9a39e093…`, mean KL 2.129e-04).
+
+#### C6.3 The speculative decoder
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/infer/spec.h`, `src/infer/spec.c` | New | `ath_spec`, `ath_spec_open`, `ath_spec_close`, `ath_spec_feed`, `ath_spec_begin`, `ath_spec_step` (and `ath_spec_head`, C6.5) |
+| `Makefile` | Changed | `src/infer/*.c` in the library; `test_spec` |
+| `tests/test_spec.c` | New | `draft_binding_tiny`, `spec_matches_plain_tiny`, `spec_stops_like_plain_tiny`, `draft_checks`, `spec_matches_plain_model` |
+
+What was implemented:
+
+- Step 13's decoder on the host: one pass of the pending tokens and the guess; the token after them chosen from the first row's logits as plain decoding would; when it is the guess, the next one from the second row. A rejection restores the fixed-size states (convolution, recurrent, the draft head's input) from copies taken before the pass; the KV caches need nothing.
+- `ath_spec_step` takes the second token's uniform number from a callback that receives the first token and may return a negative number: plain decoding stops after an end of text or at a token limit, and then draws no number. Without it a kept guess drew one number too many after an end of text, and a conversation's next turn sampled other tokens (found with `athanor chat --mtp` on three turns; `spec_stops_like_plain_tiny` covers it).
+
+#### C6.4 The tools
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `tools/bench.c` | Changed | `--mtp`, `--mtp-vocab`; `run_tg_spec`; per test the passes, guesses kept, reruns, tokens per pass and milliseconds per pass of the main model and of the draft head (table and JSON) |
+| `tools/chat.c` | Changed | `--mtp`, `--mtp-vocab`; `feed` through `ath_spec_feed`; `answer_spec` (the same uniform numbers as the plain loop, `second_u`); `--stats` with the passes and the guesses kept; `seen` cut to the tokens the state has run |
+
+#### C6.5 A cheaper guess
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/matmul.c`, `src/ops/ops.h` | Changed | `ath_matmul_rows_fast`: one row of x against chosen rows of a weight, each `ops_dot_pairs` (the matmul's bits), rows spread over the pool |
+| `src/models/qwen35/forward.c` | Changed | the guess over `head_rows` ids (a slice of the head with the same packed copy: its first panels) and `extra` ids |
+| `src/infer/spec.c`, `src/infer/spec.h` | Changed | `ath_spec_head`; `note` (the ids of the sequence from n up, once each); the guess's index mapped back to an id |
+| `tests/test_ops.c`, `tests/test_spec.c` | Changed | `matmul_rows_same_bits` (and a packed prefix of 16 rows); the model with the guess over 32768 ids |
+
+What was implemented:
+
+- A guess read 550 MB (the head's 509): 8.9 ms of a 36 ms pass. The first n ids of a byte-level BPE are its first merges, the frequent ones; on six chat answers ids below 32768 were 85.5 % of the tokens, 91.8 % with the ids of the prompt and of the answer so far. With n = 32768 a guess reads 66 MB: 1.7 ms. Chat prompts, greedy, 256 tokens: 37.9 → 54.5 tokens/s on average (45.0 with the whole vocabulary); the sweep in `docs/results/2026-12-18-cpu-mtp/`.
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

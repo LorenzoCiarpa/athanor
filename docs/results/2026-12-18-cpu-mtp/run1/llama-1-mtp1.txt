@@ -1,0 +1,72 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b1-5220a2d
+model      : models/Qwen3.5-0.8B-bf16.gguf
+ftype      : BF16
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Write a Python function that parses a CSV file and returns the average of each numeric column. Include type hints and a docstring.
+```python
+from typing import List, Optional, Union
+
+def calculate_column_average(csv_path: str) -> List[float]:
+    """
+    Parse a CSV file and return the average of each numeric column.
+
+    Parameters
+    ----------
+    csv_path : str
+        Path to the input CSV file.
+
+    Returns
+    -------
+    List[float]
+        A list of floating-point numbers, where each element is the average
+        of the corresponding numeric column in the CSV file.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the specified CSV file does not exist.
+    ValueError
+        If the CSV file has no numeric columns.
+    """
+    # Read the CSV file
+    with open(csv_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    # Skip header row
+    if lines:
+        header = lines[0].strip().split(",")
+        numeric_columns = []
+
+        for line in lines[1:]:
+            row = line.strip().split(",")
+            for col in header:
+                if col.lower() in ["numeric", "number", "float"]:
+                    try:
+                        numeric_columns.append(float(row
+
+[ Prompt: 148,7 t/s | Generation: 46,4 t/s ]
+
+
+Exiting...

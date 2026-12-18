@@ -20,7 +20,7 @@ tests/test_ops.c  ref vs golden data; GPU vs ref; fast vs ref
 | `par.h`, `par.c` (step C2) | private: `ops_par_rows`, an op's rows in ranges on the threads of a pool |
 | `simd.h`, `simd.c` (step C2) | private: the CPU checks (`ops_avx512`, `ops_avx512_bf16`, `ops_fma`), `ops_expf` and `ops_expf16`, 16-lane loads and stores of f32 and bf16 |
 | `embed.c` | `ath_embed_ref` |
-| `matmul.c` | `ath_matmul_ref`: `x · wᵀ` against a weight in checkpoint layout `[M, K]`, in the order of the bf16 dot product for bf16 × bf16 (step C2, below); `ath_matmul_fast` (step 4, below); `ath_mm_weight`, `ath_matmul_pack_bytes`, `ath_matmul_pack`, `ath_matmul_fast_w` (a weight packed once, step C4); `ath_matmul_swiglu_fast` (gate, up and SwiGLU in one pass in long bf16 prompts, step C5) |
+| `matmul.c` | `ath_matmul_ref`: `x · wᵀ` against a weight in checkpoint layout `[M, K]`, in the order of the bf16 dot product for bf16 × bf16 (step C2, below); `ath_matmul_fast` (step 4, below); `ath_mm_weight`, `ath_matmul_pack_bytes`, `ath_matmul_pack`, `ath_matmul_fast_w` (a weight packed once, step C4); `ath_matmul_swiglu_fast` (gate, up and SwiGLU in one pass in long bf16 prompts, step C5); `ath_matmul_rows_fast` (one row of x against chosen rows of a weight, each the contract's dot product in pairs: the draft head's guess over part of the vocabulary, step C6) |
 | `norm.c` | `ath_rmsnorm_ref` (plain or zero-centered: `w_offset` 0 or 1), `ath_rmsnorm_gated_ref` (SiLU gate), `ath_l2norm_ref` |
 | `rope.c` | `ath_rope_ref`: rotate-half on the first `rope_dim` dimensions of each head |
 | `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` |

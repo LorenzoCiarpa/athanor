@@ -1,0 +1,12 @@
+The primary difference between **TCP (Transmission Control Protocol)** and **UDP (User Datagram Protocol)** lies in their reliability, speed, and how they handle data transmission.
+
+Here is a detailed breakdown of the differences, followed by practical examples.
+
+### 1. Core Differences
+
+| Feature | TCP (Transmission Control Protocol) | UDP (User Datagram Protocol) |
+| :--- | :--- | :--- |
+| **Reliability** | **High.** It guarantees that data arrives exactly as it was sent. It uses acknowledgments and retransmissions to fix errors. | **Low.** It does not guarantee delivery. If a packet is lost, the sender simply sends the next one. |
+| **Speed** | **Slower.** It requires a connection to be established before sending data. It uses a "round-robin" algorithm to distribute packets across multiple connections. | **Faster.** It sends data immediately without waiting for acknowledgments or establishing a connection. |
+| **Connection** | Requires a **Connection** (Start, Send, Receive, End). | Does **not** require a connection. It works like a "one-way" stream. |
+| **Error Handling** | Automatically detects and fixes errors (e.g., re

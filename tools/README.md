@@ -41,18 +41,18 @@ athanor inspect <model_dir> [--roles] [--json] [--filter <substring>]
 
 Reads `config.json` and the safetensors headers (never the tensor data) and prints: a config summary (architectures, model type, layers, hidden size, vocabulary; keys are read at the top level or under `text_config`), the shard files, one row per tensor (name, dtype, shape, bytes) in natural name order, totals per dtype, and the check that the tensors cover the shards' data sections exactly. `--filter` restricts the table and the totals to names containing the substring; `--json` prints the same information as one JSON object (tensors also carry `shard` and absolute file `offset`). The exit code is 1 if the checkpoint cannot be opened or fails validation.
 
-With `--roles` the checkpoint is loaded through the model contract (`src/model/model.h`) by the family that recognizes its `config.json`, and the output is what pipelines see: family and dimensions, the layer schedule with per-layer totals, one row per param (name, role, layer, expert, flags, dtype, shape, bytes; a fused MoE tensor gives one row per expert; the tensors the text path does not use, such as the vision encoder, are params flagged `unused`), totals per role over the params the text path uses, the unused params apart, the ignored groups with their reason, count and size, and the coverage check (`N checkpoint tensors: B bound to P params (I in ignored groups, unused), 0 unbound`). Loading fails, with the offending tensor named on stderr, if any tensor is missing, unexpected, or has a dtype or shape that does not follow from the config. `--filter` restricts the param rows and totals; `--json` prints one JSON object (`layers`, `params` with `flags` as a list, `roles`, `unused`, `ignored`, counts).
+With `--roles` the checkpoint is loaded through the model contract (`src/model/model.h`) by the family that recognizes its `config.json`, and the output is what pipelines see: family and dimensions, the layer schedule with per-layer totals, one row per param (name, role, layer, expert, flags, dtype, shape, bytes; a fused MoE tensor gives one row per expert; the tensors the text path does not use, such as the vision encoder, are params flagged `unused`), totals per role over the params the text path uses, the draft head's params (flag `draft`, step C6) and the unused params apart, the ignored groups with their reason, count and size, and the coverage check (`N checkpoint tensors: B bound to P params (I in ignored groups, unused), 0 unbound`). Loading fails, with the offending tensor named on stderr, if any tensor is missing, unexpected, or has a dtype or shape that does not follow from the config. `--filter` restricts the param rows and totals; `--json` prints one JSON object (`layers`, `params` with `flags` as a list, `roles`, `unused`, `draft`, `ignored`, counts).
 
 ```
 $ athanor inspect models/Qwen3.5-0.8B --roles
 family   qwen35: 24 layers, hidden size 1024, vocab 248320, tied embeddings
 schedule 18 gated_deltanet + 6 attention; 24 mlp
 ...
-unused           168       242091520  230.88 MiB  (not in the totals above)
+draft             15        40905728  39.01 MiB  (the draft head, layers 24+; not in the totals above)
+unused           153       201185792  191.87 MiB  (not in the totals above)
 
 ignored  model.visual.      153 tensors  191.87 MiB  vision encoder: text path only (docs/MODELS.md)
-         mtp.                15 tensors   39.01 MiB  multi-token prediction head: speculative decoding, step 13
-check    488 checkpoint tensors (1.63 GiB): 488 bound to 488 params (168 in ignored groups, unused), 0 unbound
+check    488 checkpoint tensors (1.63 GiB): 488 bound to 488 params (153 in ignored groups, unused), 0 unbound
 ```
 
 ## `athanor chat` (step 5)
@@ -60,7 +60,7 @@ check    488 checkpoint tensors (1.63 GiB): 488 bound to 488 params (168 in igno
 ```
 athanor chat <model_dir> [-p <text>] [--system <text>] [--think] [--tools <file.json>]
              [--temp t] [--top-k k] [--top-p p] [--min-p p] [--seed n] [--max-tokens n]
-             [--ctx n] [--threads n] [--f32] [--stats]
+             [--ctx n] [--threads n] [--f32] [--stats] [--mtp] [--mtp-vocab n]
 ```
 
 A conversation on the CPU, through the contract only: the family's chat template renders the whole conversation, the tokenizer encodes it, the forward pass runs on a thread pool, `ath_sample_ref` picks each token, and the family's parser splits the output into text, thinking and tool calls as it streams. With `-p` it answers one message and exits; otherwise it reads one message per line from stdin (a line ending in `\` continues), with `/reset`, `/tool <text>` and `/exit`.
@@ -70,6 +70,7 @@ A conversation on the CPU, through the contract only: the family's chat template
 - Sampling defaults are the model card's for Qwen3.5 without the presence penalty: temperature 0.7, top-p 0.8, top-k 20, and 0.6, 0.95, 20 with `--think`. `--temp 0` is greedy. The seed defaults to the clock.
 - The state is reused across turns: only new tokens run when the prompt extends what the state has seen; otherwise a copy of the state taken at the end of the previous prompt's last message is restored (the template rewrites a past assistant turn), and only when that does not match either does the conversation run again.
 - `--ctx` bounds the conversation (default 8192 tokens); the KV cache and the copy are allocated for it. `--f32` runs with f32 activations. `--stats` prints, after each answer, how many prompt tokens ran and the speeds.
+- `--mtp` (step C6) decodes speculatively with the model's draft head (Qwen3.5's multi-token prediction head; `src/infer/spec.h`): the same tokens as without it, with the same seed, one or two per pass of the model; `--stats` adds the passes and the share of the guesses kept. `--mtp-vocab n` (default 32768; 0: the whole vocabulary) makes the guess score the ids [0, n) and those of the conversation: a guess then reads 66 MB instead of 550.
 
 ```
 $ athanor chat models/Qwen3.5-0.8B -p "What is the capital of Italy? Answer in one sentence." --temp 0
@@ -81,6 +82,7 @@ The capital of Italy is Rome.
 ```
 athanor bench <model_dir> [-p <list>] [-n <n>] [-d <list>] [-r <n>] [--warmup <n>]
               [--chunk <n>] [--threads <n>] [--f32] [--seed <n>] [--json <file>] [--profile]
+              [--mtp] [--mtp-vocab <n>]
 ```
 
 Prefill and decode speed on the CPU, with the tests named as llama-bench names them, so the two tables line up: `ppN` is a prompt of N tokens into an empty state (prefill tokens/s and the time to the first token), `tgN@dD` is N tokens decoded one by one, greedy, after a prompt of D tokens. The token ids are pseudo-random (seeded), which costs the model what text costs. Every test runs `--warmup` times unmeasured (default 1) and `--reps` times measured (default 5); the output gives the median with the minimum and the maximum. A tg test runs its depth prompt once and starts every run from a copy of that state.
@@ -88,6 +90,7 @@ Prefill and decode speed on the CPU, with the tests named as llama-bench names t
 - Defaults: `-p 512,4096 -n 128 -d 0,4096`, the whole prompt in one forward call (`--chunk 0`, as `athanor chat` runs a prompt), bf16 activations (`--f32` for f32), all online CPUs.
 - `--json` writes the report `docs/BENCHMARKS.md` asks for: hardware, software (commit, compiler, threads), the model files with their sizes and Hugging Face revision, workload, method, every measured run, and the peak RSS. The weight hashes are recorded beside the report.
 - `--profile` (step C4) prints, under each test, the milliseconds per forward call of each kind of op (`ath_profile`, through the forward pass's hooks: matmul, head, attention, recurrence, conv, norm, elementwise, and the rest), warm-up runs included and a tg test's depth prompt excluded; the JSON report gets the same numbers per test.
+- `--mtp` (step C6) decodes the tg tests speculatively with the draft head, `--mtp-vocab` as in `chat`; the depth prompt runs through the draft head too. The output adds the share of the guesses kept, the tokens per pass, the reruns and the milliseconds per pass of the main model and of the draft head (the JSON report: `mtp` per test and `mtp_vocab`). On pseudo-random ids the model often repeats itself and the guesses hold more often than on text: `athanor chat --mtp --stats` gives the share on a conversation.
 - `make test` runs it once on a tiny workload as a smoke test, with `--profile`.
 
 ```

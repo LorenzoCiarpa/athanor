@@ -1,0 +1,5 @@
+athanor bench: qwen35 on the CPU, 8 threads, bf16 activations, context 4227, 3 runs after 1 warm-up, decode speculative with the draft head (--mtp)
+the guess over ids [0, 32768) and those of the sequence
+tg128@d0             62.5 tok/s  (min 62.1, max 63.2)  16.010 ms/token; 87% of the guesses kept, 1.88 tokens per pass, 3 reruns; per pass: main 26.99 ms, draft 1.77 ms
+tg128@d4096          59.6 tok/s  (min 59.5, max 59.6)  16.785 ms/token; 95% of the guesses kept, 1.97 tokens per pass, 3 reruns; per pass: main 28.85 ms, draft 2.80 ms
+report: docs/results/2026-12-18-cpu-mtp/run1/bench-mtp.json

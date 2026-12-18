@@ -55,7 +55,7 @@ The header is 59,840 bytes (5 bytes of space padding), the data section starts a
 | Group | Prefix | Tensors | Bytes | In scope |
 | --- | --- | --- | --- | --- |
 | Language model | `model.language_model.` | 320 | 1,504,791,232 | yes (752,393,024 parameters) |
-| MTP head | `mtp.` | 15 | 40,905,728 | step 13 |
+| MTP head | `mtp.` | 15 | 40,905,728 | the draft head (step 13 on `main`, step C6 on the `cpu-only` line) |
 | Vision encoder | `model.visual.` | 153 | 201,185,792 | later milestone |
 
 There is no `lm_head` tensor: `tie_word_embeddings` is `true`, so the output projection reuses `embed_tokens.weight`.
@@ -122,7 +122,7 @@ The 36 f32 tensors of the checkpoint are exactly `A_log` and `linear_attn.norm.w
 | `layers.0.*` | bf16 | same 11 tensors and shapes as a full-attention layer | 36,705,280 |
 | `norm.weight` | bf16 | [1024] | 2,048 |
 
-`mtp_num_hidden_layers` is 1 and `mtp_use_dedicated_embeddings` is `false`.
+`mtp_num_hidden_layers` is 1 and `mtp_use_dedicated_embeddings` is `false`: the head uses the main model's embedding and output head. Since step C6 (the `cpu-only` line; step 13 on `main`) it is athanor's draft head (op contract below).
 
 ### Vision encoder (`model.visual.`, out of scope)
 
@@ -252,9 +252,24 @@ athanor's forward pass (`src/models/qwen35/forward.c`) composes the ops above in
 
 The chat prompt's first position (`<|im_start|>`) is ill-conditioned. In layer 15 (full attention) the attention output nearly cancels the residual stream (RMS 0.53 and 0.27 give a sum of RMS 0.13), so the relative error of one bf16 rounding at the layer input becomes about 10% at its output, and the KL at that position depends on which way the roundings fall. The reference itself goes from a KL of 2.7e-4 there to 5.5e-3 when `A_log` and `linear_attn.norm.weight` are rounded to bf16 as transformers does by default; athanor's is 7.3e-3. Without that position, athanor's mean KL on chat is 4.1e-4 against the reference's 4.5e-4.
 
-### MTP head
+### MTP head: the draft head (step C6 on the `cpu-only` line, step 13 on `main`)
 
-transformers 5.24.0 has no implementation of the MTP head: both `Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM` drop `mtp.*` on load (`_keys_to_ignore_on_load_unexpected`). The MTP **verify** item stays open until step 13, which must pin another reference (an inference engine that implements MTP speculative decoding).
+transformers 5.24.0 has no implementation of the MTP head: both `Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM` drop `mtp.*` on load (`_keys_to_ignore_on_load_unexpected`). The reference is vLLM 0.34.0 (`model_executor/models/qwen3_5_mtp.py`, `Qwen3_5MultiTokenPredictor`; the target's hidden states from `qwen3_next.py`, `Qwen3NextModel.forward`), as step 13 on `main` pinned it.
+
+For position p of the main model, with t the token after it and h the main model's output there **after the final norm** (the input of `lm_head`, which vLLM hands to the drafter):
+
+```
+e = rmsnorm(embed(t), pre_fc_norm_embedding)          zero-centered, as every norm here
+g = rmsnorm(h, pre_fc_norm_hidden)
+x = fc([e; g])                                         fc.weight [hidden, 2 hidden]: e first
+x = decoder_layer(x)                                   a full-attention layer with its MLP, its own
+                                                       KV cache, RoPE at position p
+logits = rmsnorm(x, norm) · lm_headᵀ                   the guess at the token after t
+```
+
+The head's cache holds one row per position of the sequence: athanor runs it over every prompt position (with the next prompt token) and over every position decoding keeps, as vLLM's drafter does. In athanor: `ath_model_draft` (model.h), `ath_qwen35_draft` (forward.c); the state adds the head's KV cache (`ATH_STATE_KV`, layer 24) and its input waiting for the next token (`ATH_STATE_HIDDEN`, `hidden_size` elements). On the `cpu-only` line the guess can score part of the vocabulary: the ids [0, n) and given ids from n up, each logit with the bits of the whole head's (step C6.5).
+
+The guess never decides a token, only how many tokens a pass keeps (`src/infer/spec.h`), so its arithmetic follows the main layers' code without a tolerance of its own. **Verified** by its effect: on a story prompt, greedy, the main model's next token equals the guess at 58 % of the passes, as on `main` (step 13); on chat prompts 53 % to 90 % (code and JSON highest); and speculative decoding gives plain decoding's tokens, bit for bit (`tests/test_spec.c`).
 
 ## Tokenizer (step 5)
 
@@ -340,4 +355,4 @@ Step 2 binds every language-model tensor to an `ath_param` (`src/model/model.h`)
 | `mlp.gate_proj.weight`, `mlp.up_proj.weight` | mlp_in | |
 | `mlp.down_proj.weight` | mlp_out | residual |
 
-The other 168 tensors are in two declared ignored groups, exactly the prefixes the reference text model drops: `model.visual.` (153 tensors, vision encoder, text path only) and `mtp.` (15 tensors, MTP head, step 13). Since CHANGE-001 (2026-11-24) each of them is bound as a whole-tensor param flagged `unused` (`ATH_P_UNUSED`, role other, layer −1, after all the other params), so `inspect --roles` lists them and reports their count and size, and an export can carry them; before, they were left unbound. Any other tensor, a missing tensor, or a shape that does not follow from `config.json` makes loading fail. MoE checkpoints add the roles router, expert_in and expert_out: see `docs/contract/qwen35-35b-a3b.md`.
+The other 168 tensors have the prefixes the reference text model drops: `model.visual.` (153 tensors, vision encoder, text path only), a declared ignored group, and `mtp.` (15 tensors, the MTP head): since step C6 on the `cpu-only` line (step 13 on `main`) the draft head, its params flagged `draft` with layer 24, and an ignored group only for a config without `mtp_num_hidden_layers`. Since CHANGE-001 (2026-11-24) each tensor of an ignored group is bound as a whole-tensor param flagged `unused` (`ATH_P_UNUSED`, role other, layer −1, after all the other params), so `inspect --roles` lists them and reports their count and size, and an export can carry them; before, they were left unbound. Any other tensor, a missing tensor, or a shape that does not follow from `config.json` makes loading fail. MoE checkpoints add the roles router, expert_in and expert_out: see `docs/contract/qwen35-35b-a3b.md`.

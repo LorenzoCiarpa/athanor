@@ -66,7 +66,9 @@ typedef struct { const char *prefix, *reason; uint32_t n_tensors; uint64_t bytes
 
 /* per-sequence state (step 4): sizes in elements; KV and CONV hold activations
  * (the state's activation dtype), RECURRENT is always fp32 */
-typedef enum { ATH_STATE_KV, ATH_STATE_CONV, ATH_STATE_RECURRENT, ATH_STATE_KIND_COUNT } ath_state_kind;
+typedef enum { ATH_STATE_KV, ATH_STATE_CONV, ATH_STATE_RECURRENT,
+               ATH_STATE_HIDDEN,   /* the draft head's input waiting for the next token (step C6) */
+               ATH_STATE_KIND_COUNT } ath_state_kind;
 typedef struct {
     ath_state_kind kind;
     int32_t        layer;
@@ -79,7 +81,8 @@ typedef struct {
     const ath_json   *config;
     ath_safetensors   ckpt;                    /* params view its memory               */
     ath_param        *params;   uint32_t n_params;   /* forward order                  */
-    ath_layer        *layers;   int32_t  n_layers;
+    ath_layer        *layers;   int32_t  n_layers;   /* [n_layers + n_draft_layers]   */
+    int32_t           n_draft_layers;          /* the draft head's, after the main ones (C6) */
     ath_ignored      *ignored;  uint32_t n_ignored;  /* tensors left unbound on purpose */
     uint32_t          n_bound;
     int32_t           hidden_size, vocab_size;
@@ -89,8 +92,16 @@ typedef struct {
     void             *family_data;             /* family-private, opaque to pipelines   */
 } ath_model;
 
-typedef struct { ath_dtype act; int32_t capacity, n_past; void **buf; } ath_state;   /* one sequence */
-typedef struct { const int32_t *tokens; int32_t n_tokens; ath_tensor *logits; } ath_batch;
+typedef struct { ath_dtype act; int32_t capacity, n_past, n_draft; void **buf; } ath_state;   /* one sequence */
+typedef struct {
+    const int32_t *tokens; int32_t n_tokens; ath_tensor *logits;
+    ath_tensor *hidden;   /* NULL, or every token's output after the final norm (step C6) */
+} ath_batch;
+typedef struct {          /* rows for the draft head (multi-token prediction, step C6) */
+    const int32_t *tokens; const ath_tensor *hidden; int32_t n_tokens, pos0;
+    ath_tensor *logits;   /* NULL, or the guess's logits of the last row */
+    int32_t head_rows; const int32_t *extra; int32_t n_extra;   /* the guess over part of the vocabulary */
+} ath_draft;
 typedef enum { ATH_PROF_MATMUL, ATH_PROF_HEAD, ATH_PROF_ATTENTION, ATH_PROF_RECURRENCE, ATH_PROF_CONV,
                ATH_PROF_NORM, ATH_PROF_ELEMENTWISE, ATH_PROF_KINDS } ath_prof_kind;   /* step C4 */
 typedef struct { double seconds[ATH_PROF_KINDS], total; int64_t calls, tokens; } ath_profile;
@@ -131,6 +142,8 @@ struct ath_family {
     ath_status  (*forward)(const ath_model *m, const ath_batch *b, ath_state *s,
                            const ath_hooks *h, ath_arena *scratch, ath_pool *pool);
     ath_status  (*prepare)(ath_model *m, ath_arena *a, ath_pool *pool);   /* optional (step C4) */
+    ath_status  (*draft)(const ath_model *m, const ath_draft *d, ath_state *s,   /* optional (step C6) */
+                         ath_arena *scratch, ath_pool *pool);
     const char  *pretokenize_regex;                          /* the tokenizer.json Split regex it implements */
     ath_status  (*pretokenize)(const char *text, size_t n, ath_spans *out);
     ath_status  (*chat) (const ath_msg *msgs, int32_t n_msgs, const ath_tool_def *tools, int32_t n_tools,
@@ -149,6 +162,8 @@ void       ath_state_reset(ath_state *s, const ath_model *m);
 ath_status ath_state_copy(ath_state *dst, const ath_state *src, const ath_model *m);
 ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *s,
                              const ath_hooks *h, ath_arena *scratch, ath_pool *pool);
+ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s,   /* step C6 */
+                           ath_arena *scratch, ath_pool *pool);
 ath_status ath_model_tokenizer(const ath_model *m, const char *dir, ath_tokenizer *t, ath_arena *a);
 ath_status ath_model_chat(const ath_model *m, const ath_msg *msgs, int32_t n_msgs,
                           const ath_tool_def *tools, int32_t n_tools, uint32_t opts, ath_buf *out);
@@ -170,7 +185,7 @@ typedef struct {
 
 `load` takes the open checkpoint (`ath_safetensors`) rather than the `ath_weights` abstraction of the first design: there is one weight source until the `.ath` container lands in phase 2, which will introduce the abstraction with its second user.
 
-Since CHANGE-001 (2026-11-24) every checkpoint tensor is a param. Tensors the text path does not use, the vision encoder of a vision-language checkpoint and, until step 13, the MTP head, are bound as whole-tensor params flagged `ATH_P_UNUSED` (role other, layer −1, after all the other params), and each belongs to an ignored group that the family declares with a prefix and a reason. Pipelines on the text path skip them; an export (quantized container, abliterated checkpoint) copies them unchanged, so the result keeps its vision encoder.
+Since CHANGE-001 (2026-11-24) every checkpoint tensor is a param. Tensors the text path does not use, the vision encoder of a vision-language checkpoint and the MTP head of a config without `mtp_num_hidden_layers` (on the `cpu-only` line since step C6, as on `main` since step 13, the MTP head of a config that has it is the draft head: params flagged `ATH_P_DRAFT`, layers from `n_layers` on), are bound as whole-tensor params flagged `ATH_P_UNUSED` (role other, layer −1, after all the other params), and each belongs to an ignored group that the family declares with a prefix and a reason. Pipelines on the text path skip them; an export (quantized container, abliterated checkpoint) copies them unchanged, so the result keeps its vision encoder.
 
 Step 4 departs from the first design of the state in three places. A spec counts elements, not bytes, because the element type depends on the activation dtype the state is created with (bf16, as the reference runs, or f32 for an exact forward pass); the kind fixes the rest (KV and conv state hold activations, the recurrent state is fp32). `forward` takes the model as `const` and a scratch arena for its working tensors, which the contract releases after every call. A batch is one sequence; batches of several sequences arrive with the engine (step 8). Since task 4.7, `forward` also takes the caller's thread pool (`ath_pool`, `src/core/threads.h`; NULL runs on the calling thread). It is passed explicitly because the code has no globals. The CPU matmuls spread over it with the same bits as on one thread, and since step C1 (the `cpu-only` line, `docs/PLAN.md` §11) attention and the Gated DeltaNet recurrence as well.
 
@@ -186,6 +201,10 @@ The text members joined the contract in step 5, as CHANGE-001 (2026-11-24) speci
 ### State and the forward pass
 
 A model lists the state one sequence needs as specs: for Qwen3.5, a KV cache per attention layer and a conv state plus a recurrent state per Gated DeltaNet layer. `ath_state_init` allocates one buffer per spec in host memory and `ath_state_reset` starts a new sequence; a pipeline never needs to know which layer types produced the specs. `ath_model_forward` is the only way into a family's `forward`: it checks the batch (token ids in the vocabulary, room in the state, logits f32 `[n_tokens, vocab]` or `[1, vocab]`), runs the family's forward at positions `n_past …`, releases the scratch memory and advances `n_past`. Prefill, a prompt in pieces and decode take the same path, and give the same logits and state bit for bit (`tests/test_forward.c`). `on_residual` sees the residual stream entering every layer and the final norm; abliteration will capture it, and the forward tests compare it with the reference. `profile` (step C4) collects the time of each kind of op, for `athanor bench --profile`; the kinds name ops, not models. `ath_model_prepare` (step C4, the family's optional `prepare`) gets a loaded model ready for fast forward passes on this machine: Qwen3.5 packs its matmul weights for the CPU's vector paths (`ath_mm_weight`, `src/ops/ops.h`) and releases the checkpoint's pages of them. It never changes a result; tools that run the model call it after `ath_model_open`, tools that only read it (`inspect`) do not, so opening a model stays a mapping of the file.
+
+### The draft head (step C6 on the `cpu-only` line)
+
+As step 13 did on `main`, the contract carries a draft head for speculative decoding: a family whose checkpoint has one (Qwen3.5's multi-token prediction head) binds its params flagged `ATH_P_DRAFT`, with layer indices after the main ones (`n_draft_layers`), declares its state (its layers' KV caches and `ATH_STATE_HIDDEN`, its input waiting for the next token) and implements `draft`. A batch can ask for every token's output after the final norm (`ath_batch.hidden`), the draft head's input. `ath_model_draft` runs the head's rows: position p's output and the token after it give a guess at the token after that. The guess decides how many tokens a pass of the main model keeps, never which (`src/infer/spec.h`), so its arithmetic is the family's choice; on the CPU line it can score part of the vocabulary (`head_rows` and `extra`). The speculative decoder is a pipeline over the contract (`src/infer/spec.c`): it knows no family.
 
 ### Loading and the coverage rule
 

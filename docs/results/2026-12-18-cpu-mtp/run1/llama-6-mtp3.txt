@@ -1,0 +1,43 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b1-5220a2d
+model      : models/Qwen3.5-0.8B-bf16.gguf
+ftype      : BF16
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Explain the difference between TCP and UDP with examples.
+TCP (Transmission Control Protocol) and UDP (User Datagram Protocol) are both transport layer protocols used for sending data between computers, but they differ fundamentally in how they handle reliability, speed, and overhead.
+
+Here is a detailed breakdown of the differences, followed by practical examples.
+
+### 1. Core Differences
+
+| Feature | TCP (Transmission Control Protocol) | UDP (User Datagram Protocol) |
+| :--- | :--- | :--- |
+| **Reliability** | **High.** It guarantees that data arrives exactly as it was sent. It uses acknowledgments (ACKs) to ensure delivery. | **Low.** It does not guarantee delivery. Data may be lost, delayed, or duplicated. |
+| **Speed** | **Fast.** It uses a connection-oriented model, allowing for efficient batching and retransmission. | **Slower.** It is a "connectionless" model. Data is sent as individual packets, which can cause delays. |
+| **Overhead** | **Higher.** It requires a connection to be established before sending data. It also uses a "windowing" mechanism to manage multiple connections. | **Lower.** It has no connection overhead. It is designed for streaming or real-time applications where speed is the priority
+
+[ Prompt: 373,7 t/s | Generation: 42,2 t/s ]
+
+
+Exiting...

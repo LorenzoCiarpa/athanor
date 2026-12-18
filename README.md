@@ -9,7 +9,7 @@ It follows the thesis of [DwarfStar](https://github.com/antirez/ds4), [Strata](h
 
 ## Status
 
-Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md). On this branch, `cpu-only`, steps C1 to C5 are done too: every op runs on every core, with AVX-512 where the CPU has it and the references' bits. On a Ryzen 7 9800X3D Qwen3.5-0.8B prefills at about 2200, 3200 and 3050 tokens/s at 128, 512 and 4096 tokens, about twice llama.cpp, level with vLLM at 512 tokens and 16 % ahead at 4096, and decodes at about 38 tokens/s, level with llama.cpp (reports under `docs/results/`, the latest `docs/results/2026-12-18-cpu-suite/`; section below).
+Pre-alpha. Steps 1 to 5 done: the core library and `athanor inspect` read a checkpoint without copying it, the model contract binds every tensor, the whole Qwen3.5-0.8B forward pass runs on the CPU, checked against the reference implementation, and `athanor chat` talks to it on the CPU, with the reference's tokenizer and chat template reproduced exactly, thinking and tool calls included. Live status: [docs/STATUS.md](docs/STATUS.md). On this branch, `cpu-only`, steps C1 to C6 are done too: every op runs on every core, with AVX-512 where the CPU has it and the references' bits. On a Ryzen 7 9800X3D Qwen3.5-0.8B prefills at about 2200, 3200 and 3050 tokens/s at 128, 512 and 4096 tokens, about twice llama.cpp, level with vLLM at 512 tokens and 16 % ahead at 4096. It decodes at about 38 tokens/s, level with llama.cpp, and with the model's MTP head (`--mtp`, step C6) at 54 tokens/s on average on chat prompts, 62 on code, with the same tokens: llama.cpp with its MTP decodes at 42. Reports are under `docs/results/`: the latest `docs/results/2026-12-18-cpu-suite/` and `docs/results/2026-12-18-cpu-mtp/`; section below.
 
 ## What it does
 
@@ -64,11 +64,12 @@ This branch started as a copy of the project at the end of step 5 (commit `44498
 What works:
 
 ```
-make && make test                                  # 79 tests; the model tests need models/Qwen3.5-0.8B
+make && make test                                  # 86 tests; the model tests need models/Qwen3.5-0.8B
 ./build/athanor inspect models/Qwen3.5-0.8B --roles
 ./build/athanor bench models/Qwen3.5-0.8B -p 512,8192 -d 0  # prefill and decode speed
 ./build/athanor chat models/Qwen3.5-0.8B --stats   # interactive chat on the CPU
 ./build/athanor chat models/Qwen3.5-0.8B -p "Hello" --temp 0
+./build/athanor chat models/Qwen3.5-0.8B --mtp --stats   # decoding with the MTP head: the same tokens, faster
 ```
 
 The tests that need a checkpoint or golden data read them from `ATH_MODEL_DIR` and `ATH_GOLDEN_DIR` (defaults `models/Qwen3.5-0.8B` and `tests/golden/data/qwen35-0.8b`) and are skipped when they are absent.
@@ -89,6 +90,7 @@ Reading order, one step at a time (`git log --oneline cpu-only` shows the commit
 | C3 | decode at llama.cpp's speed: decode attention with 16 keys per register in three runs, the matmuls of one input in one run | `src/ops/attn.c` (the keys path), `src/ops/matmul.c` (`ath_matmul_fast_n`), `docs/results/2026-12-17-c3-cpu-decode/` |
 | C4 | prefill toward vLLM: the CPU suite, `bench --profile`, Gated DeltaNet in column blocks on a private copy, weights packed once (`ath_model_prepare`), convolution by tokens, attention 4 queries at a time, norms 16 rows at a time, q/k/v without copies | `tools/dev/cpu_suite.sh`, `src/ops/{gdn,matmul,conv,attn,norm}.c`, `src/models/qwen35/family.c`, `docs/results/2026-12-18-cpu-suite/` |
 | C5 | the last quarter of the prefill: the recurrence in one pass and its gates on the pool, a prompt's matmuls of one input in one run, a spinning pool that yields, gate/up/SwiGLU and convolution/L2 norm fused | `src/ops/{gdn,matmul,conv}.c`, `src/core/threads.c`, `docs/results/2026-12-18-cpu-suite/` |
+| C6 | speculative decoding with the MTP head, as step 13 on `main`: the draft head in the contract, `src/infer/spec.c` (plain decoding's tokens, any sampler), `bench --mtp` and `chat --mtp`; the guess over the ids [0, 32768) and those of the sequence (66 MB read per guess instead of 550): decode 37 → 54 tokens/s on chat prompts | `src/model/{model.h,state.c}`, `src/models/qwen35/{weights,family,forward}.c`, `src/infer/spec.c`, `tools/{bench,chat}.c`, `docs/results/2026-12-18-cpu-mtp/` |
 
 ## Documentation map
 

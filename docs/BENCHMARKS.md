@@ -21,6 +21,7 @@ Every performance or quality claim in athanor, in an issue, a pull request, an a
 | Decode tok/s | generated tokens / decode time, at batch 1 and 4, at context 0, 4k and 32k |
 | Peak VRAM, peak RAM | from the driver and the process, not from athanor's own accounting |
 | Disk read | bytes read per token for MoE streaming |
+| Speculative decode | decode tok/s with a draft (the MTP head, step C6), with the share of guesses kept and the tokens per pass, on text prompts (on pseudo-random ids the guesses hold more often than on text), next to plain decode on the same prompts; the output checked identical to plain decoding's |
 
 ## Quality metrics
 

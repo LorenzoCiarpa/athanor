@@ -2,6 +2,14 @@
 
 The inference engine. Decode at batch 1 is limited by memory bandwidth, so the goal is to read every byte of weights once per token and nothing else. Introduced in step 8.
 
+**On the `cpu-only` line** (`docs/PLAN.md` §11) only `spec.c` exists (step C6, from step 13 on `main`): speculative decoding with the model's draft head on the CPU, over the contract alone (`ath_model_forward` with `ath_batch.hidden`, `ath_model_draft`).
+
+- `ath_spec_open` (a decoder for a state, a pool and a sampler), `ath_spec_head` (the guess over the ids [0, n) and those of the sequence; `athanor chat` and `bench` use n = 32768), `ath_spec_feed` (a prompt through the main model and the draft head), `ath_spec_begin` (the first token of an answer and its guess), `ath_spec_step` (one pass: the pending tokens and the guess; one or two tokens out), `ath_spec_close`.
+- The tokens are those of plain decoding with the same sampler and uniform numbers: a pass of two or three tokens gives each row the bits of a pass of one, and `ath_spec_step`'s `next` gives the second token its number only when plain decoding would choose one (an end of text or a token limit stop it). A rejected guess restores the convolution and recurrent states and the draft head's input from copies; the chosen token runs with the next pass (three tokens; two pending tokens and a second rejection run the two at once).
+- Counts: passes, guesses, guesses kept, reruns, and the seconds in the main model's passes and in the draft head.
+
+The table below is the plan for `main`.
+
 | File | Content | Step |
 | --- | --- | --- |
 | `engine.c` | load → placement → warm-up (graph capture) → prefill/decode loop | 8–10 |
