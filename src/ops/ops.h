@@ -363,7 +363,7 @@ ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const 
 /* n FP8 matmuls out[i] = x[i] · dequant(w8[i])ᵀ (each as ath_matmul_fp8_fast,
  * the same bits), in one run of the pool when every one is a decode shape
  * (x of at most 8 bf16 rows; M a multiple of 16; K and block of 32): a MoE
- * layer's experts at once. At most 64. */
+ * layer's experts at once. Its list of jobs lives in scratch. */
 ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_tensor *const *w8,
                                const ath_tensor *const *scale, int64_t block, ath_tensor *const *out, ath_pool *pool,
                                ath_arena *scratch);

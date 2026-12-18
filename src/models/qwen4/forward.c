@@ -487,45 +487,55 @@ static ath_status moe(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath
     ATH_CHECK(tmp(f, &d_all, act, 2, nr, H, 0));
     for (int64_t i = 0; i < nr; i++)
         memcpy((char *)xs_all.data + (size_t)i * rb, (const char *)h->data + (size_t)rows[i] * rb, rb);
-    enum { MAX_E = 32 };
-    ath_tensor xs[MAX_E], gs[MAX_E], us[MAX_E], hs[MAX_E], ds[MAX_E];
-    const ath_tensor *xp[2 * MAX_E], *wp[2 * MAX_E], *sp[2 * MAX_E];
-    ath_tensor *op[2 * MAX_E];
-    bool fp8 = ne <= MAX_E;
-    for (int32_t u = 0; u < ne && fp8; u++)
-        fp8 = L->gate_proj[used[u]].scale && L->up_proj[used[u]].scale && L->down_proj[used[u]].scale;
+    /* gate and up: the FP8 experts with at most 8 rows (decode, a speculative
+     * pass, most of a short prompt's) in one run of the pool, the others one
+     * by one; SwiGLU over all the rows; down the same way */
+    const size_t ne1 = (size_t)(ne ? ne : 1);
+    ath_tensor *xs = ath_arena_alloc(f->a, 5 * ne1 * sizeof *xs, _Alignof(ath_tensor));
+    const ath_tensor **xp = ath_arena_alloc(f->a, 6 * ne1 * sizeof *xp, _Alignof(void *));
+    const ath_tensor **wp = ath_arena_alloc(f->a, 2 * ne1 * sizeof *wp, _Alignof(void *));
+    ath_tensor **op = ath_arena_alloc(f->a, 2 * ne1 * sizeof *op, _Alignof(void *));
+    bool *batch = ath_arena_alloc(f->a, ne1 * sizeof *batch, _Alignof(bool));
+    if (!xs || !xp || !wp || !op || !batch)
+        return ATH_ERR_NOMEM;
+    ath_tensor *gs = xs + ne1, *us = gs + ne1, *hs = us + ne1, *ds = hs + ne1;
+    const ath_tensor **sp = xp + 2 * ne1;
+    int32_t nb = 0;
     for (int32_t u = 0; u < ne; u++) {
         const int64_t r0 = first[u], n = first[u + 1] - first[u];
-        ath_tensor xu, gu, uu, hu, du;
-        ATH_CHECK(ath_tensor_slice(&xs_all, 0, r0, n, &xu));
-        ATH_CHECK(ath_tensor_slice(&g_all, 0, r0, n, &gu));
-        ATH_CHECK(ath_tensor_slice(&u_all, 0, r0, n, &uu));
-        ATH_CHECK(ath_tensor_slice(&h_all, 0, r0, n, &hu));
-        ATH_CHECK(ath_tensor_slice(&d_all, 0, r0, n, &du));
-        if (!fp8) {   /* bf16 experts, or more experts than one call takes */
-            ATH_CHECK(mm_w(f, &xu, &L->gate_proj[used[u]], &gu));
-            ATH_CHECK(mm_w(f, &xu, &L->up_proj[used[u]], &uu));
-            OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&gu, &uu, &hu, f->pool));
-            ATH_CHECK(mm_w(f, &hu, &L->down_proj[used[u]], &du));
+        ATH_CHECK(ath_tensor_slice(&xs_all, 0, r0, n, &xs[u]));
+        ATH_CHECK(ath_tensor_slice(&g_all, 0, r0, n, &gs[u]));
+        ATH_CHECK(ath_tensor_slice(&u_all, 0, r0, n, &us[u]));
+        ATH_CHECK(ath_tensor_slice(&h_all, 0, r0, n, &hs[u]));
+        ATH_CHECK(ath_tensor_slice(&d_all, 0, r0, n, &ds[u]));
+        const ath_qwen4_w *g = &L->gate_proj[used[u]], *up = &L->up_proj[used[u]];
+        batch[u] = g->scale && up->scale && L->down_proj[used[u]].scale && n <= 8;
+        if (!batch[u]) {
+            ATH_CHECK(mm_w(f, &xs[u], g, &gs[u]));
+            ATH_CHECK(mm_w(f, &xs[u], up, &us[u]));
             continue;
         }
-        xs[u] = xu, gs[u] = gu, us[u] = uu, hs[u] = hu, ds[u] = du;
+        xp[2 * nb] = xp[2 * nb + 1] = &xs[u];
+        wp[2 * nb] = &g->w->t, sp[2 * nb] = &g->scale->t, op[2 * nb] = &gs[u];
+        wp[2 * nb + 1] = &up->w->t, sp[2 * nb + 1] = &up->scale->t, op[2 * nb + 1] = &us[u];
+        nb++;
     }
-    if (fp8 && ne) {
-        for (int32_t u = 0; u < ne; u++) {
-            xp[2 * u] = xp[2 * u + 1] = &xs[u];
-            wp[2 * u] = &L->gate_proj[used[u]].w->t, sp[2 * u] = &L->gate_proj[used[u]].scale->t, op[2 * u] = &gs[u];
-            wp[2 * u + 1] = &L->up_proj[used[u]].w->t, sp[2 * u + 1] = &L->up_proj[used[u]].scale->t;
-            op[2 * u + 1] = &us[u];
-        }
-        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(2 * ne, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
+    if (nb)
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(2 * nb, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
+    if (nr)
         OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&g_all, &u_all, &h_all, f->pool));
-        for (int32_t u = 0; u < ne; u++) {
-            xp[u] = &hs[u];
-            wp[u] = &L->down_proj[used[u]].w->t, sp[u] = &L->down_proj[used[u]].scale->t, op[u] = &ds[u];
+    nb = 0;
+    for (int32_t u = 0; u < ne; u++) {
+        const ath_qwen4_w *d = &L->down_proj[used[u]];
+        if (!batch[u]) {
+            ATH_CHECK(mm_w(f, &hs[u], d, &ds[u]));
+            continue;
         }
-        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(ne, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
+        xp[nb] = &hs[u], wp[nb] = &d->w->t, sp[nb] = &d->scale->t, op[nb] = &ds[u];
+        nb++;
     }
+    if (nb)
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(nb, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
     /* each expert's rows times their weights into out, in increasing expert id */
     ath_tensor acc, w;
     ATH_CHECK(tmp(f, &acc, act, 2, nr > 0 ? nr : 1, H, 0));

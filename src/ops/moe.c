@@ -405,10 +405,12 @@ ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_
         fused = x[i]->dtype == ATH_DTYPE_BF16 && x[i]->ndim == 2 && w8[i]->ndim == 2 && x[i]->shape[0] <= 8 &&
                 w8[i]->shape[0] % 16 == 0 && w8[i]->shape[1] % 32 == 0 && x[i]->shape[1] == w8[i]->shape[1];
     if (fused && n > 0) {
-        enum { MAX_JOBS = 64 };
-        if (n > MAX_JOBS)
-            return ops_fail(ATH_ERR_UNSUPPORTED, "matmul_fp8", "at most %d matmuls in one run", MAX_JOBS);
-        fp8j jobs[MAX_JOBS];
+        if (!scratch)
+            return ops_fail(ATH_ERR_INVALID_ARG, "matmul_fp8", "several matmuls need a scratch arena");
+        const ath_arena_pos mark = ath_arena_mark(scratch);
+        fp8j *jobs = ath_arena_alloc(scratch, (size_t)n * sizeof *jobs, _Alignof(fp8j));
+        if (!jobs)
+            return ATH_ERR_NOMEM;
         int64_t blocks = 0;
         double work = 0;
         for (int32_t i = 0; i < n; i++) {
@@ -427,6 +429,7 @@ ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_
         }
         const fp8many mj = {jobs, n, blocks};
         ops_par_rows(pool, blocks, work, fp8_many_rows, &mj);
+        ath_arena_reset(scratch, mark);
         return ATH_OK;
     }
 #endif
