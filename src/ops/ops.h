@@ -360,6 +360,15 @@ ath_status ath_matmul_fp8_ref(const ath_tensor *x, const ath_tensor *w8, const a
 ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const ath_tensor *scale, int64_t block,
                                ath_tensor *out, ath_pool *pool, ath_arena *scratch);
 
+/* The indexer of Qwen4's sparse attention, for one query (step C9):
+ * scores[g] = Σ_h relu(q_h · k_g) / √D in fp32 for the n_groups complete
+ * groups (q [heads, D], k [groups, D]), then the budget groups of the
+ * highest scores (all if fewer; the lowest id first among equal scores),
+ * their ids into out in ascending order, their count into *n_out. scores
+ * holds 2 n_groups floats (the second half is work space). */
+ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t n_groups, int64_t budget,
+                              int32_t *out, int64_t *n_out, float *scores);
+
 /* ---- sample.c (step 5) ----------------------------------------------------- */
 
 /* How the next token is chosen from the logits. The filters apply in the

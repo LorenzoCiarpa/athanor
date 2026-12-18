@@ -1314,6 +1314,44 @@ ATH_TEST(qwen4_moe_ops)
     }
     ath_tensor bad = F(SHAPE(2, 2), NULL);
     ATH_EXPECT_STATUS(ath_fp8_dequant_ref(&w8, &bad, 128, &dq), ATH_ERR_INVALID_ARG);
+
+    /* the indexer: scores relu(q · k) / √2 = 0.71, 1.41, 0, 1.41; the best 2 are groups 1 and 3 */
+    ath_tensor iq = F(SHAPE(1, 2), VALS(1, 0)), ik = F(SHAPE(4, 2), VALS(1, 5, 2, 5, -1, 5, 2, 5));
+    int32_t sel[4];
+    int64_t ns = 0;
+    float isc[8];
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 4, 2, sel, &ns, isc));
+    ATH_EXPECT(ns == 2 && sel[0] == 1 && sel[1] == 3);
+    ATH_EXPECT_NEAR(isc[0], 1.0 / sqrt(2.0), 1e-6);
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 4, 3, sel, &ns, isc));
+    ATH_EXPECT(ns == 3 && sel[0] == 0 && sel[1] == 1 && sel[2] == 3);
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 2, 3, sel, &ns, isc));   /* fewer groups than the budget: all */
+    ATH_EXPECT(ns == 2 && sel[0] == 0 && sel[1] == 1);
+    /* ties: the lowest ids among equals */
+    ath_tensor tk = F(SHAPE(4, 2), VALS(1, 0, 1, 0, 1, 0, 1, 0));
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &tk, 4, 2, sel, &ns, isc));
+    ATH_EXPECT(ns == 2 && sel[0] == 0 && sel[1] == 1);
+    /* random: against a full sort */
+    enum { RG = 300, RB = 37 };
+    ath_tensor rq = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){4, 16});
+    ath_tensor rk = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){RG, 16});
+    int32_t rsel[RB];
+    float rsc[2 * RG];
+    ATH_REQUIRE_OK(ath_index_topk_ref(&rq, &rk, RG, RB, rsel, &ns, rsc));
+    ATH_EXPECT_EQ_INT(ns, RB);
+    bool ok = true;
+    for (int64_t g = 0; g < RG; g++) {   /* a group is chosen iff fewer than RB groups beat it (no ties here) */
+        int64_t better = 0;
+        for (int64_t h = 0; h < RG; h++)
+            better += rsc[h] > rsc[g];
+        bool chosen = false;
+        for (int64_t i = 0; i < ns; i++)
+            chosen = chosen || rsel[i] == g;
+        ok = ok && chosen == (better < RB);
+    }
+    for (int64_t i = 1; i < ns; i++)
+        ok = ok && rsel[i] > rsel[i - 1];
+    ATH_EXPECT(ok);
 }
 
 static const ath_test_case tests[] = {

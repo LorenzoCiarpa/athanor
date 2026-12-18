@@ -18,6 +18,7 @@
 #include "ops/simd.h"
 #include "ops/par.h"
 
+#include <math.h>
 #include <string.h>
 
 /* ---- the router -------------------------------------------------------------------- */
@@ -217,4 +218,78 @@ ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const 
     if (scratch)
         ath_arena_reset(scratch, mark);
     return st;
+}
+
+/* ---- the indexer of sparse attention (step C9; Qwen4MoeTextIndexerSelector) -------- */
+
+/* The k-th largest of v[0 … n) (k from 1), reordering v: quickselect with a
+ * middle pivot, linear on average. */
+static float kth_largest(float *v, int64_t n, int64_t k)
+{
+    int64_t lo = 0, hi = n - 1, want = k - 1;   /* index in descending order */
+    while (lo < hi) {
+        const float pivot = v[lo + (hi - lo) / 2];
+        int64_t i = lo, j = hi;
+        while (i <= j) {
+            while (v[i] > pivot)
+                i++;
+            while (v[j] < pivot)
+                j--;
+            if (i <= j) {
+                const float t = v[i];
+                v[i++] = v[j];
+                v[j--] = t;
+            }
+        }
+        if (want <= j)
+            hi = j;
+        else if (want >= i)
+            lo = i;
+        else
+            return v[want];
+    }
+    return v[want];
+}
+
+ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t n_groups, int64_t budget,
+                              int32_t *out, int64_t *n_out, float *scores)
+{
+    static const char op[] = "index_topk";
+    ATH_CHECK(ops_float(q, op, "q"));
+    ATH_CHECK(ops_float(k, op, "k"));
+    if (q->ndim != 2 || k->ndim != 2 || q->shape[1] != k->shape[1] || n_groups < 0 || n_groups > k->shape[0] ||
+        budget < 1 || !out || !n_out || !scores)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "q [heads, D], k [groups, D], n_groups ≤ groups, out and scores");
+    const int64_t H = q->shape[0], D = q->shape[1];
+    const float root = sqrtf((float)D);
+    for (int64_t g = 0; g < n_groups; g++) {   /* Σ over heads of relu(q_h · k_g), fp32, / √D */
+        float s = 0.0f;
+        for (int64_t h = 0; h < H; h++) {
+            float d = 0.0f;
+            for (int64_t i = 0; i < D; i++)
+                d += ld(q, h * D + i) * ld(k, g * D + i);
+            s += d > 0.0f ? d : 0.0f;
+        }
+        scores[g] = s / root;
+    }
+    int64_t m = 0;
+    if (n_groups <= budget) {
+        for (int64_t g = 0; g < n_groups; g++)
+            out[m++] = (int32_t)g;
+    } else {
+        /* every group above the budget-th largest score, then the ones equal
+         * to it in order of ids until the budget */
+        float *work = scores + n_groups;
+        memcpy(work, scores, (size_t)n_groups * sizeof *work);
+        const float th = kth_largest(work, n_groups, budget);
+        int64_t above = 0;
+        for (int64_t g = 0; g < n_groups; g++)
+            above += scores[g] > th;
+        int64_t equal = budget - above;
+        for (int64_t g = 0; g < n_groups; g++)
+            if (scores[g] > th || (scores[g] == th && equal-- > 0))
+                out[m++] = (int32_t)g;
+    }
+    *n_out = m;
+    return ATH_OK;
 }

@@ -7,12 +7,14 @@
  * injects the mixer's output into every branch, and does the same around
  * the MoE. After the last layer a final mix gives the output head's input.
  *
- * Attention is dense: it equals the reference's sparse attention while
- * every query has at most indexer_budget complete tokens before its
- * unfinished group of indexer_compress_ratio (2051 tokens of context for
- * Qwen4-35B-A3B); longer sequences fail with ATH_ERR_UNSUPPORTED until the
- * indexer's selection lands. The indexer's state (each token's key, each
- * complete group's compressed key) is kept from the start.
+ * Attention is sparse as the reference's: a query with at most
+ * indexer_budget complete tokens before its unfinished group of
+ * indexer_compress_ratio attends to every token up to itself (up to 2051
+ * tokens of context for Qwen4-35B-A3B), and a later one to the tokens of
+ * the groups the indexer scores best and of its unfinished group
+ * (ath_index_topk_ref, then one query of attention over the gathered keys).
+ * The indexer's state is each token's key and each complete group's
+ * compressed key.
  */
 #include "qwen4.h"
 
@@ -219,17 +221,17 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen4_layer *L, const ath_ten
 /* The indexer's keys of this call's tokens into the state, then the
  * compressed key of every group they complete: k_layernorm(mean of its keys
  * in fp32, rounded) with RoPE at the group's first position. */
-static ath_status indexer_state(fwd *f, const ath_qwen4_layer *L, const ath_tensor *xn)
+static ath_status indexer_state(fwd *f, const ath_qwen4_layer *L, const ath_tensor *xn, ath_tensor *qk)
 {
     const ath_qwen4_config *c = f->c;
     const int64_t T = f->T, P = f->P, D = c->ix_dim, R = c->ix_ratio;
     const int64_t width = (int64_t)(c->ix_heads + c->ix_kv_heads) * D;
-    ath_tensor qk, keys, newk;
-    ATH_CHECK(tmp(f, &qk, f->act, 2, T, width, 0));
-    ATH_CHECK(mm(f, xn, L->ix_qk, &qk));
+    ath_tensor keys, newk;
+    ATH_CHECK(tmp(f, qk, f->act, 2, T, width, 0));
+    ATH_CHECK(mm(f, xn, L->ix_qk, qk));
     ATH_CHECK(wrap(&keys, f->act, f->s->buf[L->ix_keys], 2, f->s->capacity, D, 0));
     ATH_CHECK(ath_tensor_slice(&keys, 0, P, T, &newk));
-    copy_cols(&qk, (int64_t)c->ix_heads * D, &newk);
+    copy_cols(qk, (int64_t)c->ix_heads * D, &newk);
     const int64_t g0 = P / R, g1 = (P + T) / R;   /* groups completed now: [g0, g1) */
     if (g1 <= g0)
         return ATH_OK;
@@ -256,21 +258,88 @@ static ath_status indexer_state(fwd *f, const ath_qwen4_layer *L, const ath_tens
     return ATH_OK;
 }
 
+/* The attention of the queries from row i0 on, each over the tokens the
+ * indexer picks for it (contract, Sparse attention): its best ix_budget /
+ * ix_ratio complete groups and its unfinished group, in order of position;
+ * the gathered keys and values, then one query of attention. */
+static ath_status sparse_rows(fwd *f, const ath_qwen4_layer *L, const ath_tensor *qk, const ath_tensor *qr,
+                              const ath_tensor *kc, const ath_tensor *vc, int64_t i0, float scale, ath_tensor *o)
+{
+    const ath_qwen4_config *c = f->c;
+    const int64_t T = f->T, P = f->P, D = c->ix_dim, R = c->ix_ratio, GB = c->ix_budget / R;
+    const int64_t nh = c->n_heads, nkv = c->n_kv_heads, hd = c->head_dim, ixh = c->ix_heads;
+    const ath_dtype act = f->act;
+    /* the indexer's queries: QK-norm per head, then RoPE */
+    ath_tensor qi, qi_rows, qn, qn3, qrot;
+    ATH_CHECK(tmp(f, &qi, act, 2, T * ixh, D, 0));
+    {
+        ath_tensor src;
+        ATH_CHECK(view(qk, &src, 2, T, (ixh + c->ix_kv_heads) * D, 0));
+        ath_tensor dst;
+        ATH_CHECK(view(&qi, &dst, 2, T, ixh * D, 0));
+        copy_cols(&src, 0, &dst);
+    }
+    ATH_CHECK(view(&qi, &qi_rows, 2, T * ixh, D, 0));
+    ATH_CHECK(tmp(f, &qn, act, 2, T * ixh, D, 0));
+    OP(f, ATH_PROF_NORM, ath_rmsnorm_fast(&qi_rows, &L->ix_q_norm->t, 1.0f, f->eps, &qn, f->pool));
+    ATH_CHECK(view(&qn, &qn3, 3, T, ixh, D));
+    ATH_CHECK(tmp(f, &qrot, act, 3, T, ixh, D));
+    OP(f, ATH_PROF_ELEMENTWISE, ath_rope_fast(&qn3, &f->pos, c->rope_dim, (float)c->rope_theta, &qrot, f->pool));
+    ath_tensor comp;
+    ATH_CHECK(wrap(&comp, act, f->s->buf[L->ix_tail], 2, f->s->capacity / R, D, 0));
+    const int64_t max_groups = (P + T) / R;
+    int32_t *groups = ath_arena_alloc(f->a, (size_t)(GB + 1) * sizeof *groups, 64);
+    float *scores = ath_arena_alloc(f->a, (size_t)(2 * max_groups + 1) * sizeof *scores, 64);
+    int64_t *tokens = ath_arena_alloc(f->a, (size_t)(GB * R + R) * sizeof *tokens, 64);
+    if (!groups || !scores || !tokens)
+        return ATH_ERR_NOMEM;
+    const size_t rb = (size_t)(nkv * hd) * ath_dtype_size(act);
+    for (int64_t i = i0; i < T; i++) {
+        const int64_t p = P + i, cg = (p + 1) / R;
+        ath_tensor q1, k1;
+        ATH_CHECK(ath_tensor_slice(&qrot, 0, i, 1, &q1));
+        ATH_CHECK(view(&q1, &k1, 2, ixh, D, 0));
+        int64_t ng = 0;
+        OP(f, ATH_PROF_ATTENTION, ath_index_topk_ref(&k1, &comp, cg, GB, groups, &ng, scores));
+        int64_t n = 0;
+        for (int64_t g = 0; g < ng; g++)
+            for (int64_t r = 0; r < R; r++)
+                tokens[n++] = (int64_t)groups[g] * R + r;
+        for (int64_t t = cg * R; t <= p; t++)   /* the unfinished group up to the query */
+            tokens[n++] = t;
+        const ath_arena_pos mark = ath_arena_mark(f->a);
+        ath_tensor kg, vg, qrow, orow;
+        ATH_CHECK(tmp(f, &kg, act, 3, n, nkv, hd));
+        ATH_CHECK(tmp(f, &vg, act, 3, n, nkv, hd));
+        for (int64_t j = 0; j < n; j++) {
+            memcpy((char *)kg.data + (size_t)j * rb, (const char *)kc->data + (size_t)tokens[j] * rb, rb);
+            memcpy((char *)vg.data + (size_t)j * rb, (const char *)vc->data + (size_t)tokens[j] * rb, rb);
+        }
+        ATH_CHECK(ath_tensor_slice(qr, 0, i, 1, &qrow));
+        ATH_CHECK(ath_tensor_slice(o, 0, i, 1, &orow));
+        OP(f, ATH_PROF_ATTENTION, ath_attn_fast(&qrow, &kg, &vg, scale, &orow, f->pool, f->a));
+        ath_arena_reset(f->a, mark);
+        (void)nh;
+    }
+    return ATH_OK;
+}
+
 /* Full attention (as Qwen3.5: query and output gate interleaved per head,
  * QK-norm, RoPE, the KV cache, the output gated by sigmoid(gate), o_proj),
- * dense: every query attends to every key up to itself. */
+ * sparse: the queries whose complete groups fit the indexer's budget attend
+ * to every key up to themselves (they are the first of the call), the
+ * others to the keys the indexer picks. */
 static ath_status attention(fwd *f, const ath_qwen4_layer *L, const ath_tensor *xn, ath_tensor *out)
 {
     const ath_qwen4_config *c = f->c;
     const int64_t T = f->T, P = f->P, S = P + T, cap = f->s->capacity;
     const int64_t nh = c->n_heads, nkv = c->n_kv_heads, hd = c->head_dim;
     const ath_dtype act = f->act;
-    if (S > (int64_t)c->ix_budget + c->ix_ratio - 1) {
-        ath_log(ATH_LOG_ERROR, "qwen4: %lld tokens of context; sparse attention beyond %d is not implemented yet",
-                (long long)S, c->ix_budget + c->ix_ratio - 1);
-        return ATH_ERR_UNSUPPORTED;
-    }
-    ATH_CHECK(indexer_state(f, L, xn));
+    ath_tensor qk;
+    ATH_CHECK(indexer_state(f, L, xn, &qk));
+    int64_t Td = 0;   /* the dense queries: at most ix_budget / ix_ratio complete groups up to them */
+    while (Td < T && (P + Td + 1) / c->ix_ratio <= c->ix_budget / c->ix_ratio)
+        Td++;
 
     char *kv = f->s->buf[L->kv];
     ath_tensor kc, vc, k_new, v_new, k_all, v_all;
@@ -311,8 +380,22 @@ static ath_status attention(fwd *f, const ath_qwen4_layer *L, const ath_tensor *
     OP(f, ATH_PROF_ELEMENTWISE, ath_rope_fast(&kn3, &f->pos, c->rope_dim, (float)c->rope_theta, &k_new, f->pool));
 
     ath_tensor o, o_flat, gate_flat, og;
+    const float scale = (float)(1.0 / sqrt((double)hd));
     ATH_CHECK(tmp(f, &o, act, 3, T, nh, hd));
-    OP(f, ATH_PROF_ATTENTION, ath_attn_fast(&qr, &k_all, &v_all, (float)(1.0 / sqrt((double)hd)), &o, f->pool, f->a));
+    if (Td == T) {
+        OP(f, ATH_PROF_ATTENTION, ath_attn_fast(&qr, &k_all, &v_all, scale, &o, f->pool, f->a));
+    } else {
+        if (Td > 0) {
+            ath_tensor qd, od, kd, vd;
+            ATH_CHECK(ath_tensor_slice(&qr, 0, 0, Td, &qd));
+            ATH_CHECK(ath_tensor_slice(&o, 0, 0, Td, &od));
+            ATH_CHECK(ath_tensor_slice(&kc, 0, 0, P + Td, &kd));
+            ATH_CHECK(ath_tensor_slice(&vc, 0, 0, P + Td, &vd));
+            OP(f, ATH_PROF_ATTENTION, ath_attn_fast(&qd, &kd, &vd, scale, &od, f->pool, f->a));
+        }
+        ATH_CHECK(sparse_rows(f, L, &qk, &qr, &kc, &vc, Td, scale, &o));
+    }
+    (void)S;
     ATH_CHECK(view(&o, &o_flat, 2, T, nh * hd, 0));
     ATH_CHECK(view(&gate, &gate_flat, 2, T, nh * hd, 0));
     ATH_CHECK(tmp(f, &og, act, 2, T, nh * hd, 0));
@@ -433,7 +516,11 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
     /* the rows of the 16 heads, each dh values of its table */
     ath_tensor e;
     ATH_CHECK(tmp(f, &e, act, 2, T, D, 0));
-    const float scale = p->table_scale ? ath_load_f32(p->table_scale->t.data, p->table_scale->t.dtype, 0) : 1.0f;
+    /* FP8Embedding: row → the scale's dtype, times the scale; in a bf16 model
+     * the scale is a bf16 parameter (contract, Tensors) */
+    const float scale = p->table_scale
+                            ? ath_round_to(act, ath_load_f32(p->table_scale->t.data, p->table_scale->t.dtype, 0))
+                            : 1.0f;
     for (int64_t t = 0; t < T; t++) {
         int32_t tok[8];
         ngram_tokens(c, hist, t, tok);

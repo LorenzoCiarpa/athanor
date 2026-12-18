@@ -261,7 +261,7 @@ static inline void q4_fill(const q4_ckpt *k, unsigned char *data, uint64_t seed)
         }
 }
 
-static inline void q4_config(char *out, size_t cap)
+static inline void q4_config(char *out, size_t cap, int budget)
 {
     snprintf(out, cap,
              "{\"architectures\": [\"Tiny\"], \"model_type\": \"qwen4_moe\", \"tie_word_embeddings\": false, "
@@ -281,13 +281,15 @@ static inline void q4_config(char *out, size_t cap)
              "\"make_ngram_vocab_size_divisible_by\": %d, \"split_ngram_parts\": %d, \"mtp_num_hidden_layers\": 1, "
              "\"layer_types\": [\"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\"]}}",
              Q4_BLOCK, Q4_BLOCK, Q4_LAYERS, Q4_H, Q4_V, Q4_EOS, Q4_HC, Q4_RANK, Q4_NH, Q4_NKV, Q4_HD, Q4_IXH, Q4_IXD,
-             Q4_IXR, Q4_IXB, Q4_LK, Q4_LV, Q4_DK, Q4_DV, Q4_K, Q4_E, Q4_TOPK, Q4_IE, Q4_IS, Q4_PLE_LAYER + 1, Q4_PLE_DIM,
+             Q4_IXR, budget, Q4_LK, Q4_LV, Q4_DK, Q4_DV, Q4_K, Q4_E, Q4_TOPK, Q4_IE, Q4_IS, Q4_PLE_LAYER + 1, Q4_PLE_DIM,
              Q4_PLE_CONV, Q4_NGRAM, Q4_HPN, Q4_NG_BASE, Q4_NG_DIV, Q4_NG_PARTS);
 }
 
 /* Write the tiny Qwen4 into d and open it; with bad_constants, one of the
- * hash's multipliers off by one (the constants check). */
-static inline ath_status open_tiny_qwen4(ath_arena *a, ath_model *m, tmpdir *d, uint64_t seed, bool bad_constants)
+ * hash's multipliers off by one (the constants check); budget: the
+ * indexer's (Q4_IXB: dense for every test). */
+static inline ath_status open_tiny_qwen4_budget(ath_arena *a, ath_model *m, tmpdir *d, uint64_t seed,
+                                                bool bad_constants, int budget)
 {
     static q4_ckpt k;   /* 64 KiB of header: not on the stack */
     memset(&k, 0, sizeof k);
@@ -309,10 +311,15 @@ static inline ath_status open_tiny_qwen4(ath_arena *a, ath_model *m, tmpdir *d, 
     memset(file + 8 + k.hlen, ' ', padded - k.hlen);
     q4_fill(&k, file + 8 + padded, seed);
     char cfg[4096];
-    q4_config(cfg, sizeof cfg);
+    q4_config(cfg, sizeof cfg, budget);
     const bool ok = tmpdir_write(d, "model.safetensors", file, total) && tmpdir_write(d, "config.json", cfg, strlen(cfg));
     free(file);
     return ok ? ath_model_open(m, a, d->path) : ATH_ERR_IO;
+}
+
+static inline ath_status open_tiny_qwen4(ath_arena *a, ath_model *m, tmpdir *d, uint64_t seed, bool bad_constants)
+{
+    return open_tiny_qwen4_budget(a, m, d, seed, bad_constants, Q4_IXB);
 }
 
 #endif /* ATH_TEST_TINY_QWEN4_H */
