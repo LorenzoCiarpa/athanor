@@ -6,11 +6,33 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C6: speculative decoding with the MTP head on the CPU** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c6-cpu-mtp`, from `c5-cpu-fusion`, at the maintainer's request (the prefill is good enough for now; decode next, with MTP). **Done 2026-12-18** (committed locally, not pushed).
+**Step C7: more tokens per pass** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c7-cpu-mtp-chain`, from `c6-cpu-mtp`, at the maintainer's request (C7.1 and C7.2 of the preview).
+
+Goal: more of the tokens of a pass kept, with plain decoding's tokens. At the end of step C6 a pass of the main model costs about 27 ms and yields 1.5 tokens on prose and 1.9 on code; after a second rejection in a row a pass yields nothing new (a rerun), and a pass verifies one guess only.
+
+### Tasks
+
+- [ ] **C7.1 No reruns.** A pass of a few tokens can leave the convolution and recurrent states after each of its tokens (`ath_batch.steps`); a rejection restores the state after the last token kept, so one token is always pending and a pass never runs only tokens already chosen.
+- [ ] **C7.2 Chained guesses, of adaptive length.** The draft head runs again on its own output (its row after its final norm, as vLLM feeds it back) for up to k guesses, verified in one pass of k + 1 tokens; the chain stops when the head's own probability of its guess falls below a threshold. Measured on the chat prompts of step C6 against one guess.
+- [ ] **C7.3 Report and documentation.** The chat prompts and the bench before and after; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+
+### Acceptance criteria
+
+1. Speculative decoding gives plain decoding's tokens, bit for bit, greedy and sampled, on the tiny model and on Qwen3.5-0.8B, with chains of every length used; a short pass's states after each token equal a pass of those tokens alone.
+2. Plain decoding and the forward pass unchanged: `test_golden`, `test_forward` (mean KL 2.129e-04), chat md5 `9a39e093…`, with and without `ATH_NO_AVX512=1`.
+3. Tokens/s and tokens per pass on the six chat prompts of step C6, before and after, against llama.cpp's settings.
+4. `make test` green with zero warnings, also with `DEBUG=1`; ThreadSanitizer clean on the pool, op and spec tests; `ldd` unchanged.
+5. Documentation listed in C7.3 updated.
+
+## Completed steps
+
+### Step C6
+
+**Step C6: speculative decoding with the MTP head on the CPU** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c6-cpu-mtp`, from `c5-cpu-fusion`, at the maintainer's request (the prefill is good enough for now; decode next, with MTP). **Done 2026-12-18** (committed locally, not pushed); step C7 followed.
 
 Goal: decode faster than the memory bound of one token per read of the weights, with the tokens of plain decoding. A decode step reads 1505 MB (about 26 ms per token at the measured 57–59 GB/s, 38 tokens/s); a pass of 2 tokens reads the same weights once. Qwen3.5-0.8B carries a multi-token prediction head (`mtp.*`, 41 MB, one full-attention layer); on `main`, step 13 made it the draft head (`src/infer/spec.c`) and measured 58 % of the guesses kept on a story.
 
-### Tasks
+#### Tasks
 
 - [x] **C6.1 Contract.** From step 13 on `main`, without its GPU parts: `ath_batch.hidden` (every token's output after the final norm), `ath_draft` and the family's `draft`, `ath_model_draft`, `ATH_P_DRAFT`, `ATH_STATE_HIDDEN`, `ath_state.n_draft`, `ath_model.n_draft_layers`; `inspect --roles` counts the draft head apart.
 - [x] **C6.2 The family.** The MTP tensors bound as the draft head when the config has `mtp_num_hidden_layers` (15 params, layer 24; an ignored group otherwise); its state (the layer's KV cache and the input waiting for the next token); the hidden rows from the final norm of every row (each row's bits independent of the others: the logits unchanged); `ath_qwen35_draft`; `prepare` packs the head's weights.
@@ -19,7 +41,7 @@ Goal: decode faster than the memory bound of one token per read of the weights, 
 - [x] **C6.5 A cheaper guess.** A guess read the whole output head, 509 of its 550 MB: 8.9 ms of a 36 ms pass. `--mtp-vocab n` (default 32768) scores the ids [0, n) (the first panels of the packed head) and the ids of the sequence from n up (`ath_matmul_rows_fast`), each logit with the whole head's bits: a guess reads 108 MB, 1.7 ms. On six chat prompts the guesses kept fell by 1 to 6 points and decode rose 20 % (44.5 → 53.6 tokens/s on average).
 - [x] **C6.6 Report and documentation.** `docs/results/2026-12-18-cpu-mtp/`; `docs/PLAN.md` §11; this file, `status_extended.md`, the contract (MTP head), `ARCHITECTURE.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. With MTP, greedy decoding gives plain decoding's tokens, bit for bit (a test on the real model and on a tiny one).
 2. Plain decoding and the forward pass unchanged: `test_golden`, `test_forward` (mean KL 2.129e-04), chat md5 `9a39e093…`, with and without `ATH_NO_AVX512=1`.
@@ -38,8 +60,6 @@ Result (2026-12-18, report `docs/results/2026-12-18-cpu-mtp/`):
 | 5 | documentation | as listed |
 
 Not a criterion, recorded: with `ATH_NO_AVX512=1` speculation gives the same tokens but runs slower than plain decoding (the scalar matmul path is bound by compute, so a pass of two rows costs about two of one).
-
-## Completed steps
 
 ### Step C5
 
@@ -493,7 +513,7 @@ Result (2026-11-23, Qwen3.5-0.8B revision `2fc0636`, gcc 15.2, glibc 2.43):
 
 ## Next step (preview)
 
-**Next step on the `cpu-only` line: not chosen yet.** A proposal for the decode, from step C6's measurements (`docs/results/2026-12-18-cpu-mtp/`):
+**Next step on the `cpu-only` line: not chosen yet.** Superseded preview (written in step C6; step C7 took up C7.1 and C7.2): a proposal for the decode, from step C6's measurements (`docs/results/2026-12-18-cpu-mtp/`):
 
 - **C7.1 No reruns.** A rejected guess now restores the state from before the pass and runs the chosen token with the next pass. After a second rejection in a row, two tokens run in a pass of their own, which yields nothing new: about one pass in ten on prose. Instead, the recurrence and the convolution could keep the state after each token of a short pass (about 18 MB per token for Qwen3.5-0.8B's 18 recurrent states, written once). A rejection would then restore the state after the kept token, and the next pass would hold two tokens. Estimate: prose +5 to 10 %.
 - **C7.2 Chained guesses, of adaptive length.** The head would run again on its own output for 2 or 3 guesses (vLLM's and llama.cpp's speculative tokens), verified in one pass of 3 or 4 tokens; the weights are still read once. The chain would stop when the head's top probability is low (llama.cpp's `--spec-draft-p-min`), so that prose loses nothing: llama.cpp's fixed chain of 3 gained 6 to 11 % on code and JSON and lost 19 to 24 % on prose. It needs C7.1. Estimate: code and JSON 60 → 70–80 tokens/s.
