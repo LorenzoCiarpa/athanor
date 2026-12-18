@@ -1243,6 +1243,16 @@ ATH_TEST(qwen4_hc_ops)
         ATH_EXPECT_OK(ath_act_ref(&a, ATH_ACT_SIGMOID, 0.25f, 2.0f, &ra));
         ATH_EXPECT_OK(ath_act_fast(&a, ATH_ACT_SIGMOID, 0.25f, 2.0f, &fa, &pool));
         ATH_EXPECT(same_bits(&ra, &fa));
+        /* SiLU and none, and a length that leaves a remainder of 16 */
+        ath_tensor o = random_tensor(dt, 1, (const int64_t[]){7 * 37}), ro = mk(dt, 1, (const int64_t[]){7 * 37}, NULL);
+        ath_tensor fo = mk(dt, 1, (const int64_t[]){7 * 37}, NULL);
+        for (ath_act act = ATH_ACT_NONE; act <= ATH_ACT_SIGMOID; act++) {
+            if (act != ATH_ACT_NONE && act != ATH_ACT_SILU && act != ATH_ACT_SIGMOID)
+                continue;
+            ATH_EXPECT_OK(ath_act_ref(&o, act, 0.5f, 3.0f, &ro));
+            ATH_EXPECT_OK(ath_act_fast(&o, act, 0.5f, 3.0f, &fo, &pool));
+            ATH_EXPECT(same_bits(&ro, &fo));
+        }
     }
 }
 

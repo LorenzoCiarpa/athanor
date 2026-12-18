@@ -6,7 +6,10 @@
  * two activations, then a sum or mean in fp32 (torch's CPU reductions of
  * bf16 accumulate in fp32 and round once). Every output element depends on
  * its own row only: the _fast versions run the reference's loop over ranges
- * of rows on the threads of a pool (par.h), the same bits.
+ * of rows on the threads of a pool (par.h), the same bits; with AVX-512 the
+ * activation, the mix and the injection take 16 elements per register, the
+ * scalar loop's operations in its order (simd.h: ops_expf16, ops_round_bf16),
+ * the same bits (step C9: a decoded token runs them 200 times).
  */
 #include "ops/check.h"
 #include "ops/ops.h"
@@ -37,6 +40,30 @@ static void act_rows(const void *ctx, int64_t i0, int64_t i1)
     }
 }
 
+#ifdef OPS_HAVE_AVX512
+__attribute__((target("avx512f")))
+static void act_rows16(const void *ctx, int64_t i0, int64_t i1)
+{
+    const actj *j = ctx;
+    const __m512 one = _mm512_set1_ps(1.0f), sc = _mm512_set1_ps(j->scale), mu = _mm512_set1_ps(j->mult);
+    const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    int64_t i = i0;
+    for (; i + 16 <= i1; i += 16) {
+        const __m512 v = _mm512_mul_ps(ops_load16(j->x, i), sc);
+        __m512 y = v;
+        if (j->act != ATH_ACT_NONE) {
+            const __m512 e = ops_expf16(_mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(v), sign)));
+            y = _mm512_div_ps(j->act == ATH_ACT_SILU ? v : one, _mm512_add_ps(one, e));
+        }
+        ops_store16(j->out, i, _mm512_mul_ps(y, mu));
+    }
+    act_rows(ctx, i, i1);
+}
+#define ACT_ROWS (ops_avx512() ? act_rows16 : act_rows)
+#else
+#define ACT_ROWS act_rows
+#endif
+
 static ath_status check_act(const ath_tensor *x, ath_act act, const ath_tensor *out, actj *j, float scale, float mult)
 {
     static const char op[] = "act";
@@ -62,7 +89,7 @@ ath_status ath_act_fast(const ath_tensor *x, ath_act act, float scale, float mul
 {
     actj j;
     ATH_CHECK(check_act(x, act, out, &j, scale, mult));
-    ops_par_rows(pool, ath_tensor_numel(x), 20.0 * (double)ath_tensor_numel(x), act_rows, &j);
+    ops_par_rows(pool, ath_tensor_numel(x), 20.0 * (double)ath_tensor_numel(x), ACT_ROWS, &j);
     return ATH_OK;
 }
 
@@ -88,6 +115,33 @@ static void mix_rows(const void *ctx, int64_t r0, int64_t r1)
             st(j->out, r * j->D + i, s / (float)j->G);
         }
 }
+
+#ifdef OPS_HAVE_AVX512
+__attribute__((target("avx512f")))
+static void mix_rows16(const void *ctx, int64_t r0, int64_t r1)
+{
+    const hcj *j = ctx;
+    const bool bf = j->a->dtype == ATH_DTYPE_BF16 || j->b->dtype == ATH_DTYPE_BF16;
+    const __m512 gs = _mm512_set1_ps((float)j->G);
+    if (j->D % 16) {
+        mix_rows(ctx, r0, r1);
+        return;
+    }
+    for (int64_t r = r0; r < r1; r++)
+        for (int64_t i = 0; i < j->D; i += 16) {
+            __m512 s = _mm512_setzero_ps();
+            for (int64_t g = 0; g < j->G; g++) {
+                const int64_t e = (r * j->G + g) * j->D + i;
+                const __m512 p = _mm512_mul_ps(ops_load16(j->a, e), ops_load16(j->b, e));
+                s = _mm512_add_ps(s, bf ? ops_round_bf16(p) : p);
+            }
+            ops_store16(j->out, r * j->D + i, _mm512_div_ps(s, gs));
+        }
+}
+#define MIX_ROWS (ops_avx512() ? mix_rows16 : mix_rows)
+#else
+#define MIX_ROWS mix_rows
+#endif
 
 static ath_status check_mix(const ath_tensor *m, const ath_tensor *n, int64_t groups, const ath_tensor *out, hcj *j)
 {
@@ -115,7 +169,7 @@ ath_status ath_hc_mix_fast(const ath_tensor *m, const ath_tensor *n, int64_t gro
 {
     hcj j;
     ATH_CHECK(check_mix(m, n, groups, out, &j));
-    ops_par_rows(pool, ops_rows(out), 2.0 * (double)ath_tensor_numel(m), mix_rows, &j);
+    ops_par_rows(pool, ops_rows(out), 2.0 * (double)ath_tensor_numel(m), MIX_ROWS, &j);
     return ATH_OK;
 }
 
@@ -135,6 +189,31 @@ static void inject_rows(const void *ctx, int64_t r0, int64_t r1)
             }
         }
 }
+
+#ifdef OPS_HAVE_AVX512
+__attribute__((target("avx512f")))
+static void inject_rows16(const void *ctx, int64_t r0, int64_t r1)
+{
+    const hcj *j = ctx;
+    const bool bf = j->b->dtype == ATH_DTYPE_BF16 || j->c->dtype == ATH_DTYPE_BF16;
+    if (j->D % 16) {
+        inject_rows(ctx, r0, r1);
+        return;
+    }
+    for (int64_t r = r0; r < r1; r++)
+        for (int64_t g = 0; g < j->G; g++) {
+            const __m512 wg = _mm512_set1_ps(ld(j->c, r * j->G + g));
+            for (int64_t i = 0; i < j->D; i += 16) {
+                const int64_t e = (r * j->G + g) * j->D + i;
+                const __m512 p = _mm512_mul_ps(ops_load16(j->b, r * j->D + i), wg);
+                ops_store16(j->out, e, _mm512_add_ps(ops_load16(j->a, e), bf ? ops_round_bf16(p) : p));
+            }
+        }
+}
+#define INJECT_ROWS (ops_avx512() ? inject_rows16 : inject_rows)
+#else
+#define INJECT_ROWS inject_rows
+#endif
 
 static ath_status check_inject(const ath_tensor *x, const ath_tensor *y, const ath_tensor *w, int64_t groups,
                                const ath_tensor *out, hcj *j)
@@ -165,7 +244,7 @@ ath_status ath_hc_inject_fast(const ath_tensor *x, const ath_tensor *y, const at
 {
     hcj j;
     ATH_CHECK(check_inject(x, y, w, groups, out, &j));
-    ops_par_rows(pool, ops_rows(x), 2.0 * (double)ath_tensor_numel(x), inject_rows, &j);
+    ops_par_rows(pool, ops_rows(x), 2.0 * (double)ath_tensor_numel(x), INJECT_ROWS, &j);
     return ATH_OK;
 }
 

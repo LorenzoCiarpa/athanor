@@ -220,6 +220,8 @@ typedef struct {
 } fp8j;
 
 #ifdef OPS_HAVE_AVX512
+enum { PF = 256 };   /* prefetch distance along a weight row, bytes */
+
 __attribute__((target("avx512f,avx512bf16")))
 static void fp8_rows(const void *ctx, int64_t b0, int64_t b1)
 {
@@ -229,15 +231,20 @@ static void fp8_rows(const void *ctx, int64_t b0, int64_t b1)
     const uint8_t *wall = j->w8->data;
     for (int64_t b = b0; b < b1; b++) {
         const int64_t m0 = b * 16;
-        __m512 acc[8];
+        /* the block's 16 rows share one row of scales (block % 16 == 0) */
+        const int64_t srow = (m0 / B) * SK;
+        __m512 acc[8], s = _mm512_setzero_ps();
         for (int64_t r = 0; r < N; r++)
             acc[r] = _mm512_setzero_ps();
         for (int64_t k0 = 0; k0 < K; k0 += 32) {
+            if (k0 % B == 0)
+                s = _mm512_set1_ps(ld(j->scale, srow + k0 / B));
             __m512 v[16];
-            for (int i = 0; i < 16; i++) {
-                const int64_t row = m0 + i;
-                const __m512 s = _mm512_set1_ps(ld(j->scale, (row / B) * SK + k0 / B));
-                const uint8_t *w = wall + row * K + k0;
+            const uint8_t *w = wall + m0 * K + k0;
+            for (int i = 0; i < 16; i++, w += K) {
+                /* 16 rows K bytes apart: each row's line PF bytes ahead */
+                if ((k0 & 63) == 0 && k0 + PF < K)
+                    _mm_prefetch((const char *)w + PF, _MM_HINT_T0);
                 const __m512 lo = _mm512_mul_ps(f8x16(w), s), hi = _mm512_mul_ps(f8x16(w + 16), s);
                 v[i] = _mm512_castsi512_ps((__m512i)_mm512_cvtne2ps_pbh(hi, lo));
             }
