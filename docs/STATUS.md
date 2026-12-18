@@ -19,7 +19,7 @@ Goal: athanor's CPU prefill faster than vLLM's, the fastest of the engines on th
 - [ ] **C4.5 The matmul kernel.** A tile shape with fewer loads per VDPBF16PS.
 - [x] **C4.6 The convolution by tokens.** A prompt's convolution in tasks of tokens over whole rows instead of tasks of 16 channels over every token; the copies of q, k, v (and of the query and gate of attention) on the pool. A/B at 4096 tokens: convolution 90 → 54 ms, the rest 62 → 56 ms; at 512, 12 → 8 ms together.
 - [ ] **C4.7 Fused row-wise ops.** Norms, SwiGLU and adds fused into their neighbours where that saves a pass over memory.
-- [ ] **C4.8 Prompt attention.** More queries per key read, with the reference's order.
+- [x] **C4.8 Prompt attention.** A cycle count per pass showed the weighted values at 70 % of a prompt's attention: each of 16 queries read the chunk's values from L2 on its own. They now run 4 queries × 64 dimensions per block of registers over the keys all 4 see, then the causal diagonal per query, each query's keys still in order. At 4096 tokens attention 417 → 250 ms.
 - [ ] **C4.9 Report and documentation.** The suite at the end of the step; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
 ### Acceptance criteria

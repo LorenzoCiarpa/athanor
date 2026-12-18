@@ -152,6 +152,13 @@ static void task(void *ctx, int32_t i, int32_t n)
  * 64-byte line, so a register multiplies by a broadcast of each), the
  * values as rows per kv head. A call with fewer than 16 queries (decode)
  * takes the path above: its conversion would cost more than its scores.
+ *
+ * The weighted values run 4 queries at a time (step C4, pv_block4) over the
+ * keys all 4 see, 4 registers of values each, then each query's keys of the
+ * causal diagonal alone: every query still adds its keys in order. One query
+ * at a time read a chunk's values from L2 once per query (16 × 256 KiB per
+ * chunk of 256 keys at dv = 256), twice what L2 delivers in the time of the
+ * arithmetic; at 4096 tokens attention went from 417 to 250 ms.
  */
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
@@ -221,6 +228,49 @@ static inline void pv_lane(float *acc_l, const float *e, int64_t l, const float 
         _mm512_store_ps(acc_l + vi * 16, a[vi]);
 }
 
+/* The same sums for 4 queries at once (step C4): the accumulators of
+ * queries l0 … l0 + 3 for dimensions vi … vi + 16 nvec − 1, over keys
+ * k0 .. k1 (inclusive), which all 4 queries see. Each value read serves the
+ * 4 queries: one query at a time (pv_lane) read the chunk's values from L2
+ * once per query, and that traffic, not the arithmetic, set the time. */
+__attribute__((target("avx512f"), always_inline))
+static inline void pv_block4(float *acc, int64_t dv, const float *e, int64_t l0, const float *v, int64_t k0,
+                             int64_t k1, int64_t key0, int64_t vi, const int nvec)
+{
+    __m512 a[4][4];
+    _Pragma("GCC unroll 4") for (int qq = 0; qq < 4; qq++)
+        _Pragma("GCC unroll 4") for (int c = 0; c < nvec; c++)
+            a[qq][c] = _mm512_load_ps(acc + qq * dv + vi + 16 * c);
+    for (int64_t key = k0; key <= k1; key++) {
+        const float *er = e + (key - key0) * QBLOCK + l0;
+        const float *vr = v + key * dv + vi;
+        __m512 vv[4];
+        _Pragma("GCC unroll 4") for (int c = 0; c < nvec; c++)
+            vv[c] = _mm512_loadu_ps(vr + 16 * c);
+        _Pragma("GCC unroll 4") for (int qq = 0; qq < 4; qq++) {
+            const __m512 ev = _mm512_set1_ps(er[qq]);
+            _Pragma("GCC unroll 4") for (int c = 0; c < nvec; c++)
+                a[qq][c] = _mm512_add_ps(a[qq][c], _mm512_mul_ps(ev, vv[c]));
+        }
+    }
+    _Pragma("GCC unroll 4") for (int qq = 0; qq < 4; qq++)
+        _Pragma("GCC unroll 4") for (int c = 0; c < nvec; c++)
+            _mm512_store_ps(acc + qq * dv + vi + 16 * c, a[qq][c]);
+}
+
+/* acc += e · v for one query over keys k0 .. k1, with nvec a constant. */
+__attribute__((target("avx512f"), always_inline))
+static inline void pv_query(float *acc_l, const float *e, int64_t l, const float *v, int64_t dv, int64_t k0,
+                            int64_t k1, int64_t key0)
+{
+    if (dv == 256)
+        pv_lane(acc_l, e, l, v, dv, k0, k1, key0, 16);
+    else if (dv == 128)
+        pv_lane(acc_l, e, l, v, dv, k0, k1, key0, 8);
+    else
+        pv_lane(acc_l, e, l, v, dv, k0, k1, key0, (int)(dv / 16));
+}
+
 __attribute__((target("avx512f")))
 static void attend_tiles(const job *j, int64_t b, int64_t h)
 {
@@ -268,18 +318,30 @@ static void attend_tiles(const job *j, int64_t b, int64_t h)
             sumv = _mm512_mask_add_ps(sumv, m, sumv, ev);
             _mm512_store_ps(sb + key * QBLOCK, ev);
         }
-        for (int64_t l = 0; l < nq; l++) {
+        /* groups of 4 queries: the keys all 4 see together, then each
+         * query's keys past them (the causal diagonal), in order of keys */
+        const float *e = sb + key0 * QBLOCK;
+        int64_t l = 0;
+        for (; l + 4 <= nq; l += 4) {
+            const int64_t kc = first + l < kend ? first + l : kend;   /* query l sees the fewest */
+            if (kc >= key0) {
+                int64_t vi = 0;
+                for (; vi + 64 <= dv; vi += 64)
+                    pv_block4(acc + l * dv, dv, e, l, v, key0, kc, key0, vi, 4);
+                for (; vi < dv; vi += 16)
+                    pv_block4(acc + l * dv, dv, e, l, v, key0, kc, key0, vi, 1);
+            }
+            for (int64_t qq = 1; qq < 4; qq++) {
+                const int64_t k0 = kc + 1 > key0 ? kc + 1 : key0;
+                const int64_t k1 = first + l + qq < kend ? first + l + qq : kend;
+                if (k1 >= k0)
+                    pv_query(acc + (l + qq) * dv, e, l + qq, v, dv, k0, k1, key0);
+            }
+        }
+        for (; l < nq; l++) {
             const int64_t k1 = first + l < kend ? first + l : kend;
-            if (k1 < key0)
-                continue;
-            float *acc_l = acc + l * dv;
-            const float *e = sb + key0 * QBLOCK;
-            if (dv == 256)
-                pv_lane(acc_l, e, l, v, dv, key0, k1, key0, 16);
-            else if (dv == 128)
-                pv_lane(acc_l, e, l, v, dv, key0, k1, key0, 8);
-            else
-                pv_lane(acc_l, e, l, v, dv, key0, k1, key0, (int)(dv / 16));
+            if (k1 >= key0)
+                pv_query(acc + l * dv, e, l, v, dv, key0, k1, key0);
         }
     }
     _mm512_store_ps(sum, sumv);

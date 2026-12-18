@@ -1163,6 +1163,18 @@ What was implemented:
 - The weights are converted to fp32 `[K][C]` once per call on the caller's stack (at most 32768 values: 128 KiB); a larger weight, or fewer than 16 tokens, keeps the tasks of channels.
 - The copies out of the convolution's output (q, k, v) and out of `q_proj` (query and gate) run on the pool above 256 KiB.
 
+#### C4.8 Prompt attention
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/attn.c` | Changed | `pv_block4`: the weighted values of 4 queries × 16 nvec dimensions over keys all 4 see; `pv_query`; `attend_tiles` runs the groups of 4, then the diagonal and the queries past the last group one by one |
+
+What was implemented:
+
+- Measured with a temporary cycle count per pass (removed): of a 4096-token prompt's attention tiles, the weighted values took 70 % of the cycles, the scores 25 %, exp 4 %; packing keys and values to fp32 7 ms in all.
+- One query at a time read the chunk's 256 values of 1 KiB from L2 once per query; with 4 queries per block each value read serves 4 accumulators. The loops over queries and registers are unrolled by pragma: without it GCC kept the 16 accumulators in memory and the block ran slower than before (481 ms).
+- Query l of a group sees the fewest keys; the keys up to its last run as a block for the 4, then queries l + 1 … l + 3 add their next keys alone. Every accumulator adds its keys in order, so the bits are the reference's (`attn_fast_same_bits`: partial query blocks, dv of 16, 48, 64, 128, 256, several chunks of keys).
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).
