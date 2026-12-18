@@ -36,10 +36,15 @@ typedef struct {
     int32_t       i, n;
 } draws;
 
-static double draw(void *p)
+static double next_u(draws *d)
 {
-    draws *d = p;
     return d->i < d->n ? d->u[d->i++] : 0.5;
+}
+
+static double draw(void *p, int32_t first)
+{
+    (void)first;
+    return next_u(p);
 }
 
 /* Plain decoding: the prompt, then one token per pass; token i chosen with
@@ -79,11 +84,11 @@ static bool speculative(ath_test *t_, const ath_model *m, ath_state *s, ath_pool
     ok = ok && ath_spec_open(sp, m, s, pool, p, chunk, a) == ATH_OK;
     draws d = {.u = u, .n = ng};
     ok = ok && ath_spec_feed(sp, ids, n, lg) == ATH_OK;
-    ok = ok && ath_sample_ref(&l, p, draw(&d), &sp->scratch, &out[0]) == ATH_OK;
+    ok = ok && ath_sample_ref(&l, p, next_u(&d), &sp->scratch, &out[0]) == ATH_OK;
     ok = ok && ath_spec_begin(sp, out[0]) == ATH_OK;
     for (int32_t i = 1; ok && i < ng;) {
         int32_t got[2], k = 0;
-        ok = ath_spec_step(sp, draw(&d), draw, &d, got, &k) == ATH_OK;
+        ok = ath_spec_step(sp, next_u(&d), draw, &d, got, &k) == ATH_OK;
         for (int32_t j = 0; ok && j < k && i < ng; j++)
             out[i++] = got[j];
     }
@@ -218,6 +223,148 @@ ATH_TEST(spec_matches_plain_tiny)
     ath_arena_free(&t.a);
 }
 
+/* An answer that ends at a stop token (an end of text), then a second turn:
+ * the stop token and a few more tokens, from where the state is, and a
+ * second answer. Speculative decoding draws a uniform number only when
+ * plain decoding would (ath_spec_step's next), and its state, which may
+ * have run the stop token already, continues as plain decoding's: the same
+ * tokens in both answers. */
+typedef struct {
+    draws  *d;
+    int32_t stop;
+    bool    room;   /* the answer may take a token after first */
+} stopper;
+
+static double draw_unless_stop(void *p, int32_t first)
+{
+    const stopper *c = p;
+    return first == c->stop || !c->room ? -1 : next_u(c->d);
+}
+
+enum { TURN_MAX = 30 };   /* tokens of the first answer at most, as chat's --max-tokens */
+
+/* Plain: one answer (up to the stop token, not run), then the rest of seq
+ * from the state's n_past and a second answer of n2 tokens. */
+static int32_t plain_turns(const ath_model *m, ath_state *s, ath_pool *pool, int32_t *seq, int32_t n, int32_t stop,
+                           const int32_t *more, int32_t n_more, const ath_sampler *p, draws *d, int32_t *ans2,
+                           int32_t n2)
+{
+    ath_arena w;
+    ath_arena_init(&w, 0);
+    float *lg = ath_arena_alloc(&w, (size_t)m->vocab_size * sizeof(float), 64);
+    ath_tensor l;
+    ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, m->vocab_size}, lg, ATH_TIER_RAM);
+    ath_state_reset(s, m);
+    ath_model_forward(m, &(ath_batch){.tokens = seq, .n_tokens = n, .logits = &l}, s, NULL, &w, pool);
+    for (int32_t i = 0; i < TURN_MAX; i++) {
+        int32_t t;
+        ath_sample_ref(&l, p, next_u(d), &w, &t);
+        seq[n++] = t;
+        if (t == stop)
+            break;
+        if (i + 1 < TURN_MAX)   /* as chat: the last token of a full answer is not run */
+            ath_model_forward(m, &(ath_batch){.tokens = &t, .n_tokens = 1, .logits = &l}, s, NULL, &w, pool);
+    }
+    memcpy(seq + n, more, (size_t)n_more * sizeof *seq);
+    n += n_more;
+    ath_model_forward(m, &(ath_batch){.tokens = seq + s->n_past, .n_tokens = n - s->n_past, .logits = &l}, s, NULL,
+                      &w, pool);
+    for (int32_t i = 0; i < n2; i++) {
+        ath_sample_ref(&l, p, next_u(d), &w, &ans2[i]);
+        ath_model_forward(m, &(ath_batch){.tokens = &ans2[i], .n_tokens = 1, .logits = &l}, s, NULL, &w, pool);
+    }
+    ath_arena_free(&w);
+    return n;
+}
+
+static int32_t spec_turns(const ath_model *m, ath_state *s, ath_pool *pool, int32_t *seq, int32_t n, int32_t stop,
+                          const int32_t *more, int32_t n_more, const ath_sampler *p, draws *d, int32_t *ans2,
+                          int32_t n2, ath_arena *a)
+{
+    ath_spec sp;
+    float *lg = ath_arena_alloc(a, (size_t)m->vocab_size * sizeof(float), 64);
+    ath_tensor l;
+    ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, m->vocab_size}, lg, ATH_TIER_RAM);
+    ath_state_reset(s, m);
+    if (ath_spec_open(&sp, m, s, pool, p, 0, a) != ATH_OK || ath_spec_feed(&sp, seq, n, lg) != ATH_OK)
+        return -1;
+    stopper c = {.d = d, .stop = stop};
+    int32_t out[2] = {0}, k = 1, got = 0;
+    ath_sample_ref(&l, p, next_u(d), &sp.scratch, &out[0]);
+    for (bool done = false, begun = false; !done;) {
+        for (int32_t j = 0; j < k && !done; j++) {
+            seq[n++] = out[j];
+            done = out[j] == stop || ++got >= TURN_MAX;
+        }
+        if (done)
+            break;
+        c.room = got + 1 < TURN_MAX;
+        if (!begun && ath_spec_begin(&sp, out[0]) != ATH_OK)
+            return -1;
+        begun = true;
+        if (ath_spec_step(&sp, next_u(d), draw_unless_stop, &c, out, &k) != ATH_OK)
+            return -1;
+    }
+    memcpy(seq + n, more, (size_t)n_more * sizeof *seq);
+    n += n_more;
+    if (ath_spec_feed(&sp, seq + s->n_past, n - s->n_past, lg) != ATH_OK)
+        return -1;
+    ath_sample_ref(&l, p, next_u(d), &sp.scratch, &ans2[0]);
+    if (ath_spec_begin(&sp, ans2[0]) != ATH_OK)
+        return -1;
+    c.stop = -1;
+    for (int32_t i = 1; i < n2;) {
+        c.room = i + 1 < n2;
+        if (ath_spec_step(&sp, next_u(d), draw_unless_stop, &c, out, &k) != ATH_OK)
+            return -1;
+        for (int32_t j = 0; j < k && i < n2; j++)
+            ans2[i++] = out[j];
+    }
+    ath_spec_close(&sp);
+    return n;
+}
+
+ATH_TEST(spec_stops_like_plain_tiny)
+{
+    enum { NP = 9, N2 = 24, CAP = 128, U = 256 };
+    static const int32_t prompt[NP] = {3, 1, 4, 1, 5, 9, 2, 6, 5}, more[3] = {7, 2, 8};
+    tiny_model t;
+    ath_arena_init(&t.a, 0);
+    ATH_REQUIRE_OK(open_tiny(&t.a, &t.m, &t.d, &DRAFT, (ckpt){.seed = 6, .real_dtypes = true}, NULL));
+    ath_pool pool;
+    ATH_REQUIRE_OK(ath_pool_init(&pool, 3, &t.a));
+    ATH_REQUIRE_OK(ath_model_prepare(&t.m, &t.a, &pool));
+    ath_state s;
+    ATH_REQUIRE_OK(ath_state_init(&s, &t.m, ATH_DTYPE_BF16, CAP, &t.a));
+    double u[U];
+    ath_rng rng;
+    ath_rng_init(&rng, 11);
+    for (int32_t i = 0; i < U; i++)
+        u[i] = ath_rng_uniform(&rng);
+    static const ath_sampler ps[] = {{0, 0, 1, 0}, {0.7f, 20, 0.8f, 0}};
+    int32_t stopped = 0;
+    for (size_t k = 0; k < ATH_ARRAY_LEN(ps); k++)
+        for (int32_t stop = 0; stop < V; stop++) {
+            int32_t seq1[CAP], seq2[CAP], a1[N2], a2[N2];
+            memcpy(seq1, prompt, sizeof prompt);
+            memcpy(seq2, prompt, sizeof prompt);
+            draws d1 = {.u = u, .n = U}, d2 = {.u = u, .n = U};
+            const int32_t n1 = plain_turns(&t.m, &s, &pool, seq1, NP, stop, more, 3, &ps[k], &d1, a1, N2);
+            const int32_t n2 = spec_turns(&t.m, &s, &pool, seq2, NP, stop, more, 3, &ps[k], &d2, a2, N2, &t.a);
+            ATH_EXPECT_EQ_INT(n2, n1);
+            ATH_EXPECT(n1 == n2 && memcmp(seq1, seq2, (size_t)n1 * sizeof *seq1) == 0);
+            ATH_EXPECT(memcmp(a1, a2, sizeof a1) == 0);
+            ATH_EXPECT_EQ_INT(d2.i, d1.i);   /* the same uniform numbers drawn */
+            stopped += n1 - 3 - NP < TURN_MAX;
+        }
+    printf("    %d of %d first answers ended on their stop token\n", stopped, (int)(2 * V));
+    ATH_EXPECT(stopped > 0);
+    ath_pool_free(&pool);
+    ath_model_close(&t.m);
+    tmpdir_remove(&t.d);
+    ath_arena_free(&t.a);
+}
+
 /* ---- the real checkpoint ------------------------------------------------------- */
 
 #ifdef ATH_DEBUG
@@ -311,6 +458,7 @@ ATH_TEST(draft_checks)
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(draft_binding_tiny),
     ATH_TEST_ENTRY(spec_matches_plain_tiny),
+    ATH_TEST_ENTRY(spec_stops_like_plain_tiny),
     ATH_TEST_ENTRY(draft_checks),
     ATH_TEST_ENTRY(spec_matches_plain_model),
 };

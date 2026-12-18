@@ -80,11 +80,14 @@ ath_status ath_spec_feed(ath_spec *sp, const int32_t *ids, int32_t n, float *log
 ath_status ath_spec_begin(ath_spec *sp, int32_t first);
 
 /* One pass: the next tokens, one or two, into out (*n_out). The first is
- * chosen with u0; the second, when the guess holds, with next(u), called
- * once then (uniform in [0, 1); NULL for greedy): the caller's generator
- * gives each token the number plain decoding would. ATH_ERR_RANGE when the
+ * chosen with u0. When the guess holds, next(u, first) gives the number of
+ * the second (uniform in [0, 1)), so that the caller's generator gives each
+ * token the number plain decoding would; or a negative number when plain
+ * decoding would stop after first (an end of text, a token limit): then
+ * one token, and the answer ends there (the next call is ath_spec_feed).
+ * next NULL: 0 for every second token (greedy). ATH_ERR_RANGE when the
  * state has no room for the pass. */
-ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u), void *u, int32_t out[2],
+ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u, int32_t first), void *u, int32_t out[2],
                          int32_t *n_out);
 
 #endif /* ATH_INFER_SPEC_H */

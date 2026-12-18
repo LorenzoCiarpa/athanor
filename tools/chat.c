@@ -15,6 +15,11 @@
  * instead, and when even that does not match, the conversation runs again
  * from the start. A recurrent state cannot be rolled back, hence the copy.
  *
+ * --mtp (step C6) decodes speculatively with the model's draft head
+ * (src/infer/spec.h): the same tokens as without it, with the same seed,
+ * one or two per pass of the model. The prompt runs through the draft head
+ * too, and the state keeps the draft head's part across turns.
+ *
  * athanor never runs a tool (AGENTS.md, invariant 10). With --tools the
  * model sees the definitions and may call them; the call is printed, and
  * the user can answer with /tool <result>, acting as the harness.
@@ -25,6 +30,7 @@
 #include "core/file.h"
 #include "core/json.h"
 #include "core/rng.h"
+#include "infer/spec.h"
 #include "model/model.h"
 #include "ops/ops.h"
 
@@ -55,12 +61,14 @@ void ath_cmd_chat_usage(FILE *out)
             "  --ctx <n>            context length in tokens (default 8192)\n"
             "  --threads <n>        CPU threads (default: all)\n"
             "  --f32                f32 activations instead of bf16 (slower)\n"
-            "  --stats              print prompt and decode speed after each answer (stderr)\n");
+            "  --stats              print prompt and decode speed after each answer (stderr)\n"
+            "  --mtp                decode speculatively with the model's draft head (multi-token\n"
+            "                       prediction): the same tokens, faster\n");
 }
 
 typedef struct {
     const char  *dir, *prompt, *system, *tools_file;
-    bool         think, f32, stats;
+    bool         think, f32, stats, mtp;
     ath_sampler  sampler;
     bool         temp_set, top_p_set;
     uint64_t     seed;
@@ -145,6 +153,8 @@ typedef struct {
     ath_tool_def    *tools;
     int32_t          n_tools;
     bool             tty;
+    ath_spec         sp;            /* --mtp: the speculative decoder of state       */
+    bool             spec;
 } session;
 
 static double now_s(void)
@@ -161,6 +171,8 @@ static ath_status feed(session *s, const int32_t *ids, size_t from, size_t to, b
         ATH_CHECK(ath_tokens_push(&s->seen, ids[i]));
     if (from == to)
         return ATH_OK;
+    if (s->spec)
+        return ath_spec_feed(&s->sp, ids + from, (int32_t)(to - from), want ? s->logits.data : NULL);
     ath_batch b = {ids + from, (int32_t)(to - from), want ? &s->logits : NULL, NULL};
     return ath_model_forward(&s->m, &b, &s->state, NULL, s->scratch, &s->pool);
 }
@@ -253,6 +265,62 @@ static void show(session *s, answer *ans, const ath_out_event *ev, int32_t n, at
     fflush(stderr);
 }
 
+/* The number of the second token of a pass: drawn only when the plain loop
+ * would choose a token after first. */
+typedef struct {
+    session *s;
+    bool     room;   /* the answer may take a token after first */
+} second;
+
+static double second_u(void *p, int32_t first)
+{
+    const second *c = p;
+    if (!c->room || first == c->s->eos[0] || first == c->s->eos[1])
+        return -1;
+    return ath_rng_uniform(&c->s->rng);
+}
+
+/* --mtp: the answer's tokens through the speculative decoder, the prompt's
+ * logits in s->logits: the tokens of the plain loop with the same uniform
+ * numbers (one per token, drawn when the token is chosen), up to an end of
+ * text or limit tokens. Every token chosen goes into seen, then seen keeps
+ * the ones the state has run, as the plain loop leaves it. */
+static ath_status answer_spec(session *s, ath_parse_state *ps, answer *ans, ath_arena *ha, int32_t limit,
+                              int32_t *n_gen)
+{
+    ath_out_event ev[64];
+    int32_t out[2], k = 1, ne;
+    ATH_CHECK(ath_sample_ref(&s->logits, &s->opt->sampler, ath_rng_uniform(&s->rng), s->scratch, &out[0]));
+    /* a pass may hold two tokens more than the answer keeps */
+    const int32_t room = s->state.capacity - s->state.n_past - 2;
+    limit = limit < room ? limit : room;
+    bool begun = false, done = false;
+    while (!done) {
+        for (int32_t j = 0; j < k; j++)
+            ATH_CHECK(ath_tokens_push(&s->seen, out[j]));
+        for (int32_t j = 0; j < k && !done; j++) {
+            if (out[j] == s->eos[0] || out[j] == s->eos[1] || *n_gen >= limit) {
+                done = true;
+                break;
+            }
+            size_t len;
+            const char *piece = ath_tokenizer_token(&s->tok, out[j], &len);
+            ATH_CHECK(ath_model_parse(&s->m, ps, piece, len, ev, 64, &ne));
+            show(s, ans, ev, ne, ha);
+            ++*n_gen;
+        }
+        if (done || *n_gen >= limit)
+            break;
+        if (!begun)
+            ATH_CHECK(ath_spec_begin(&s->sp, out[0]));
+        begun = true;
+        second c = {.s = s, .room = *n_gen + 1 < limit};
+        ATH_CHECK(ath_spec_step(&s->sp, ath_rng_uniform(&s->rng), second_u, &c, out, &k));
+    }
+    s->seen.n = (size_t)s->state.n_past;
+    return ATH_OK;
+}
+
 /* One assistant turn: render, prefill, generate, show. The answer is added
  * to the history. */
 static ath_status turn(session *s, history *h, ath_arena *tmp)
@@ -295,7 +363,10 @@ static ath_status turn(session *s, history *h, ath_arena *tmp)
     int32_t ne, n_gen = 0;
     int32_t room = o->ctx - (int32_t)s->seen.n;
     int32_t limit = o->max_tokens < room ? o->max_tokens : room;
-    for (; n_gen < limit; n_gen++) {
+    const uint64_t passes0 = s->sp.passes, kept0 = s->sp.accepted;
+    if (s->spec)
+        ATH_CHECK(answer_spec(s, &ps, &ans, h->a, limit, &n_gen));
+    for (; !s->spec && n_gen < limit; n_gen++) {
         int32_t next;
         ATH_CHECK(ath_sample_ref(&s->logits, &o->sampler, ath_rng_uniform(&s->rng), s->scratch, &next));
         if (next == s->eos[0] || next == s->eos[1])
@@ -316,9 +387,17 @@ static ath_status turn(session *s, history *h, ath_arena *tmp)
     double t2 = now_s();
     if (n_gen == limit)
         fprintf(stderr, "athanor chat: stopped after %d tokens (--max-tokens or --ctx)\n", n_gen);
-    if (o->stats)
+    if (o->stats && s->spec) {
+        const uint64_t np = s->sp.passes - passes0, kept = s->sp.accepted - kept0;
+        fprintf(stderr,
+                "[prompt %zu tokens, %zu run, %.2f s; answer %d tokens, %.2f s, %.1f tokens/s; %llu passes, %.0f%% "
+                "of the guesses kept]\n",
+                ids.n, ran, t1 - t0, n_gen, t2 - t1, n_gen / (t2 - t1 > 0 ? t2 - t1 : 1), (unsigned long long)np,
+                np ? 100.0 * (double)kept / (double)np : 0.0);
+    } else if (o->stats) {
         fprintf(stderr, "[prompt %zu tokens, %zu run, %.2f s; answer %d tokens, %.2f s, %.1f tokens/s]\n", ids.n,
                 ran, t1 - t0, n_gen, t2 - t1, n_gen / (t2 - t1 > 0 ? t2 - t1 : 1));
+    }
 
     return history_add(h, (ath_msg){.role = ATH_MSG_ASSISTANT,
                                     .content = ath_buf_str(&ans.text),
@@ -392,6 +471,7 @@ static int parse_options(options *o, int argc, char **argv)
         if (!strcmp(a, "--think")) { o->think = true; continue; }
         if (!strcmp(a, "--f32")) { o->f32 = true; continue; }
         if (!strcmp(a, "--stats")) { o->stats = true; continue; }
+        if (!strcmp(a, "--mtp")) { o->mtp = true; continue; }
         if (a[0] == '-' && !v)
             return usage_error("missing value for", a);
         if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) o->prompt = v;
@@ -515,11 +595,20 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
         st = ath_pool_init(&s->pool, o.threads, a);
     if (st == ATH_OK && (st = ath_model_prepare(&s->m, a, &s->pool)) != ATH_OK)
         ath_pool_free(&s->pool);
+    if (st == ATH_OK && o.mtp) {
+        if ((st = ath_spec_open(&s->sp, &s->m, &s->state, &s->pool, &o.sampler, 0, a)) == ATH_ERR_UNSUPPORTED)
+            fprintf(stderr, "athanor chat: --mtp: the model has no draft head\n");
+        s->spec = st == ATH_OK;
+        if (st != ATH_OK)
+            ath_pool_free(&s->pool);
+    }
     if (st == ATH_OK) {
         ath_tokens_init(&s->seen, a);
         s->eos[0] = ath_tokenizer_added(&s->tok, "<|im_end|>");
         s->eos[1] = ath_tokenizer_added(&s->tok, "<|endoftext|>");
         rc = run(s, a);
+        if (s->spec)
+            ath_spec_close(&s->sp);
         ath_pool_free(&s->pool);
     } else {
         fprintf(stderr, "athanor chat: %s\n", ath_status_str(st));

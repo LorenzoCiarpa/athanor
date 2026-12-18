@@ -184,7 +184,7 @@ static void save_fixed(ath_spec *sp, bool back)
         }
 }
 
-ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u), void *u, int32_t out[2],
+ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u, int32_t first), void *u, int32_t out[2],
                          int32_t *n_out)
 {
     ath_state *s = sp->s;
@@ -217,8 +217,22 @@ ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u), void 
         /* the guess holds: the next token from the last row, then the draft
          * head on the k positions this pass ran */
         sp->accepted++;
+        const double u1 = next ? next(u, x) : 0.0;
+        if (u1 < 0) {
+            /* the answer ends with x: the draft head runs the k − 1 rows whose
+             * next token is known; the last waits in the state */
+            if (k > 1) {
+                memcpy(sp->dhid.data, sp->hid.data, (size_t)(k - 1) * rb);
+                const ath_tensor rows = first_rows(&sp->dhid, k - 1);
+                ATH_CHECK(draft(sp, toks + 1, k - 1, n, &rows, NULL));
+            }
+            memcpy(s->buf[sp->hid_state], row(sp, &sp->hid, k - 1), rb);
+            s->n_draft = n + k - 1;
+            sp->n_pend = 0;
+            return ATH_OK;
+        }
         int32_t y;
-        ATH_CHECK(choose(sp, k - 1, next ? next(u) : 0.0, &y));
+        ATH_CHECK(choose(sp, k - 1, u1, &y));
         out[1] = y;
         *n_out = 2;
         for (int32_t i = 1; i < k; i++)
