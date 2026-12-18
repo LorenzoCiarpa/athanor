@@ -1,6 +1,7 @@
 /* spec.c: speculative decoding with the draft head on the CPU. See spec.h. */
 #include "infer/spec.h"
 
+#include <math.h>
 #include <string.h>
 
 static size_t buf_bytes(const ath_model *m, const ath_state *s, uint32_t i)
@@ -10,9 +11,10 @@ static size_t buf_bytes(const ath_model *m, const ath_state *s, uint32_t i)
     return (size_t)(sp->fixed + sp->per_token * s->capacity) * es;
 }
 
-static bool fixed_size(ath_state_kind k)
+/* The buffers a pass changes and leaves after each token (ath_batch.steps). */
+static bool stepped(ath_state_kind k)
 {
-    return k == ATH_STATE_CONV || k == ATH_STATE_RECURRENT || k == ATH_STATE_HIDDEN;
+    return k == ATH_STATE_CONV || k == ATH_STATE_RECURRENT;
 }
 
 static size_t row_bytes(const ath_spec *sp)
@@ -43,27 +45,33 @@ ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, ath_poo
         return ATH_ERR_UNSUPPORTED;
     sp->m = m, sp->s = s, sp->pool = pool, sp->p = *p;
     sp->chunk = chunk > 0 ? chunk : 4096;
+    sp->max_guesses = 1;
     sp->hid_state = -1;
     for (uint32_t i = 0; i < m->n_states; i++)
         if (m->states[i].kind == ATH_STATE_HIDDEN)
             sp->hid_state = (int32_t)i;
     if (sp->hid_state < 0)
         return ATH_ERR_INVALID_ARG;
-    const int64_t V = m->vocab_size;
-    const int64_t shape[2] = {ATH_SPEC_ROWS, m->hidden_size};
-    ATH_CHECK(ath_tensor_init(&sp->hid, s->act, 2, shape, ath_arena_alloc(a, ATH_SPEC_ROWS * row_bytes(sp), 64),
-                              ATH_TIER_RAM));
-    ATH_CHECK(ath_tensor_init(&sp->dhid, s->act, 2, shape, ath_arena_alloc(a, ATH_SPEC_ROWS * row_bytes(sp), 64),
-                              ATH_TIER_RAM));
-    sp->saved = ath_arena_zalloc(a, (m->n_states ? m->n_states : 1) * sizeof *sp->saved, _Alignof(void *));
+    const int64_t V = m->vocab_size, H = m->hidden_size;
+    const size_t rb = row_bytes(sp);
+    ATH_CHECK(ath_tensor_init(&sp->hid, s->act, 2, (int64_t[]){ATH_SPEC_ROWS, H},
+                              ath_arena_alloc(a, ATH_SPEC_ROWS * rb, 64), ATH_TIER_RAM));
+    ATH_CHECK(ath_tensor_init(&sp->dhid, s->act, 2, (int64_t[]){ATH_SPEC_ROWS, H},
+                              ath_arena_alloc(a, ATH_SPEC_ROWS * rb, 64), ATH_TIER_RAM));
+    for (int i = 0; i < 2; i++)
+        ATH_CHECK(ath_tensor_init(&sp->dout[i], s->act, 2, (int64_t[]){1, H}, ath_arena_alloc(a, rb, 64),
+                                  ATH_TIER_RAM));
+    sp->steps = ath_arena_zalloc(a, (m->n_states ? m->n_states : 1) * sizeof *sp->steps, _Alignof(void *));
     sp->logits = ath_arena_alloc(a, (size_t)(ATH_SPEC_ROWS * V) * sizeof(float), 64);
     sp->dlogits = ath_arena_alloc(a, (size_t)V * sizeof(float), 64);
     sp->in_extra = ath_arena_zalloc(a, (size_t)V, 1);
     sp->extra = ath_arena_alloc(a, (size_t)V * sizeof *sp->extra, 64);
-    if (!sp->hid.data || !sp->dhid.data || !sp->saved || !sp->logits || !sp->dlogits || !sp->in_extra || !sp->extra)
+    if (!sp->hid.data || !sp->dhid.data || !sp->dout[0].data || !sp->dout[1].data || !sp->steps || !sp->logits ||
+        !sp->dlogits || !sp->in_extra || !sp->extra)
         return ATH_ERR_NOMEM;
     for (uint32_t i = 0; i < m->n_states; i++)
-        if (fixed_size(m->states[i].kind) && !(sp->saved[i] = ath_arena_alloc(a, buf_bytes(m, s, i), 64)))
+        if (stepped(m->states[i].kind) &&
+            !(sp->steps[i] = ath_arena_alloc(a, (ATH_SPEC_ROWS - 1) * buf_bytes(m, s, i), 64)))
             return ATH_ERR_NOMEM;
     ath_arena_init(&sp->scratch, 0);
     return ATH_OK;
@@ -87,6 +95,12 @@ void ath_spec_head(ath_spec *sp, int32_t rows)
     sp->n_extra = 0;
 }
 
+void ath_spec_chain(ath_spec *sp, int32_t max_guesses, float p_min)
+{
+    sp->max_guesses = max_guesses < 1 ? 1 : max_guesses > ATH_SPEC_MAX_GUESSES ? ATH_SPEC_MAX_GUESSES : max_guesses;
+    sp->p_min = p_min;
+}
+
 /* Note ids of the sequence for the guess over part of the vocabulary. */
 static void note(ath_spec *sp, const int32_t *ids, int32_t n)
 {
@@ -106,33 +120,65 @@ static ath_status forward(ath_spec *sp, const ath_batch *b)
 }
 
 /* Rows for the draft head: positions pos0 … pos0 + n − 1, the tokens after
- * them, the main model's outputs there (rows); with guess, the guess of the
- * last row (greedy). */
+ * them, the hidden rows there (rows). With guess: the guess of the last row
+ * (greedy), with prob its probability under the head (NULL: not wanted),
+ * and with out the last row's output, a guess further ahead's input. */
 static ath_status draft(ath_spec *sp, const int32_t *tokens, int32_t n, int32_t pos0, const ath_tensor *rows,
-                        int32_t *guess)
+                        int32_t *guess, float *prob, ath_tensor *out)
 {
     const double t0 = ath_clock_s();
     ath_tensor l;
     const int64_t cols = sp->head_rows ? (int64_t)sp->head_rows + sp->n_extra : sp->m->vocab_size;
     ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, cols}, sp->dlogits, ATH_TIER_RAM));
     const ath_draft d = {.tokens = tokens, .hidden = rows, .n_tokens = n, .pos0 = pos0, .logits = guess ? &l : NULL,
-                         .head_rows = sp->head_rows, .extra = sp->extra, .n_extra = sp->head_rows ? sp->n_extra : 0};
+                         .head_rows = sp->head_rows, .extra = sp->extra, .n_extra = sp->head_rows ? sp->n_extra : 0,
+                         .hidden_out = guess ? out : NULL};
     ath_status st = ath_model_draft(sp->m, &d, sp->s, &sp->scratch, sp->pool);
     if (st == ATH_OK && guess) {
-        sp->guesses++;
         static const ath_sampler greedy = {0, 0, 1, 0};
-        st = ath_sample_ref(&l, &greedy, 0, &sp->scratch, guess);
-        if (st == ATH_OK && *guess >= sp->head_rows && sp->head_rows)
-            *guess = sp->extra[*guess - sp->head_rows];
+        int32_t i;
+        st = ath_sample_ref(&l, &greedy, 0, &sp->scratch, &i);
+        if (st == ATH_OK && prob) {   /* 1 / Σ exp(l − l_max) over the ids scored */
+            const float *z = sp->dlogits;
+            double sum = 0;
+            for (int64_t c = 0; c < cols; c++)
+                sum += expf(z[c] - z[i]);
+            *prob = (float)(1.0 / sum);
+        }
+        *guess = sp->head_rows && i >= sp->head_rows ? sp->extra[i - sp->head_rows] : i;
     }
     sp->t_draft += ath_clock_s() - t0;
     return st;
+}
+
+/* The draft head's rows (as draft()), the last one at n_past − 1 with the
+ * token pending, then the chain of guesses: the first from the last row,
+ * each next one from a row one position further with the guess before it
+ * and the head's own output, while the chain so far is likely enough (the
+ * product of the head's probabilities of its guesses) and the next pass
+ * has room. */
+static ath_status chain(ath_spec *sp, const int32_t *tokens, int32_t n, int32_t pos0, const ath_tensor *rows)
+{
+    const bool more = sp->max_guesses > 1;
+    const int32_t room = sp->s->capacity - sp->s->n_past - 1;   /* guesses the next pass can hold */
+    float p = 1.0f;
+    ATH_CHECK(draft(sp, tokens, n, pos0, rows, &sp->guess[0], more ? &p : NULL, more ? &sp->dout[0] : NULL));
+    int32_t c = 1;
+    float cum = p;
+    for (; c < sp->max_guesses && c < room && cum >= sp->p_min; c++) {
+        ATH_CHECK(draft(sp, &sp->guess[c - 1], 1, pos0 + n - 1 + c, &sp->dout[(c - 1) & 1], &sp->guess[c],
+                        c + 1 < sp->max_guesses ? &p : NULL, &sp->dout[c & 1]));
+        cum *= p;
+    }
+    sp->n_guess = c < room ? c : room > 0 ? room : 0;
+    return ATH_OK;
 }
 
 ath_status ath_spec_feed(ath_spec *sp, const int32_t *ids, int32_t n, float *logits)
 {
     ath_state *s = sp->s;
     sp->n_pend = 0;
+    sp->n_guess = 0;
     note(sp, ids, n);
     const size_t rb = row_bytes(sp);
     for (int32_t a = 0; a < n;) {
@@ -162,7 +208,7 @@ ath_status ath_spec_feed(ath_spec *sp, const int32_t *ids, int32_t n, float *log
                 memcpy(dh.data, s->buf[sp->hid_state], rb);
             if (T > 1)
                 memcpy(row(sp, &dh, r0), h.data, (size_t)(T - 1) * rb);
-            st = draft(sp, ids + a + (r0 ? 0 : 1), nr, r0 ? P - 1 : 0, &dh, NULL);
+            st = draft(sp, ids + a + (r0 ? 0 : 1), nr, r0 ? P - 1 : 0, &dh, NULL, NULL, NULL);
         }
         if (st == ATH_OK)
             memcpy(s->buf[sp->hid_state], row(sp, &h, T - 1), rb);
@@ -183,9 +229,9 @@ ath_status ath_spec_begin(ath_spec *sp, int32_t first)
     const int32_t n = s->n_past;
     memcpy(sp->dhid.data, s->buf[sp->hid_state], row_bytes(sp));
     const ath_tensor rows = first_rows(&sp->dhid, 1);
-    ATH_CHECK(draft(sp, &first, 1, n - 1, &rows, &sp->guess));
+    ATH_CHECK(chain(sp, &first, 1, n - 1, &rows));
     s->n_draft = n;
-    sp->pend[0] = first;
+    sp->pend = first;
     sp->n_pend = 1;
     return ATH_OK;
 }
@@ -197,114 +243,75 @@ static ath_status choose(ath_spec *sp, int32_t i, double u, int32_t *tok)
     ath_tensor l;
     ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, sp->m->vocab_size},
                               sp->logits + (size_t)i * (size_t)sp->m->vocab_size, ATH_TIER_RAM));
-    return ath_sample_ref(&l, &sp->p, u, &sp->scratch, tok);
+    ATH_CHECK(ath_sample_ref(&l, &sp->p, u, &sp->scratch, tok));
+    note(sp, tok, 1);
+    return ATH_OK;
 }
 
-static void save_fixed(ath_spec *sp, bool back)
-{
-    for (uint32_t i = 0; i < sp->m->n_states; i++)
-        if (sp->saved[i]) {
-            const size_t b = buf_bytes(sp->m, sp->s, i);
-            if (back)
-                memcpy(sp->s->buf[i], sp->saved[i], b);
-            else
-                memcpy(sp->saved[i], sp->s->buf[i], b);
-        }
-}
-
-ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u, int32_t first), void *u, int32_t out[2],
-                         int32_t *n_out)
+ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u, int32_t last), void *u,
+                         int32_t out[ATH_SPEC_ROWS], int32_t *n_out)
 {
     ath_state *s = sp->s;
-    if (sp->n_pend < 1)
+    if (sp->n_pend != 1)
         return ATH_ERR_INVALID_ARG;
-    const int32_t n = s->n_past, k = sp->n_pend + 1;
+    const int32_t n = s->n_past, m = sp->n_guess, k = m + 1;
     if (n + k > s->capacity)
         return ATH_ERR_RANGE;
     const size_t rb = row_bytes(sp);
     int32_t toks[ATH_SPEC_ROWS];
-    for (int32_t i = 0; i < sp->n_pend; i++)
-        toks[i] = sp->pend[i];
-    toks[k - 1] = sp->guess;
+    toks[0] = sp->pend;
+    for (int32_t i = 0; i < m; i++)
+        toks[i + 1] = sp->guess[i];
 
-    /* the pending tokens and the guess in one pass, the fixed-size state
-     * copied first */
-    save_fixed(sp, false);
+    /* the pending token and the chain in one pass, the states after each
+     * of its tokens kept */
     ath_tensor l, h = first_rows(&sp->hid, k);
     ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){k, sp->m->vocab_size}, sp->logits, ATH_TIER_RAM));
-    const ath_batch b = {.tokens = toks, .n_tokens = k, .logits = &l, .hidden = &h};
+    const ath_batch b = {.tokens = toks, .n_tokens = k, .logits = &l, .hidden = &h, .steps = k > 1 ? sp->steps : NULL};
     ATH_CHECK(forward(sp, &b));
     sp->passes++;
+    sp->guesses += (uint64_t)m;
 
-    int32_t x;
-    ATH_CHECK(choose(sp, k - 2, u0, &x));
-    note(sp, &x, 1);
-    out[0] = x;
-    *n_out = 1;
-    int32_t rows_tok[ATH_SPEC_ROWS];
-    if (x == sp->guess) {
-        /* the guess holds: the next token from the last row, then the draft
-         * head on the k positions this pass ran */
+    /* row r's token, while row r − 1's was the guess */
+    int32_t r = 0, nout = 0, x;
+    bool stop = false;
+    ATH_CHECK(choose(sp, 0, u0, &x));
+    out[nout++] = x;
+    while (r < m && x == sp->guess[r]) {
         sp->accepted++;
-        const double u1 = next ? next(u, x) : 0.0;
-        if (u1 < 0) {
-            /* the answer ends with x: the draft head runs the k − 1 rows whose
-             * next token is known; the last waits in the state */
-            if (k > 1) {
-                memcpy(sp->dhid.data, sp->hid.data, (size_t)(k - 1) * rb);
-                const ath_tensor rows = first_rows(&sp->dhid, k - 1);
-                ATH_CHECK(draft(sp, toks + 1, k - 1, n, &rows, NULL));
-            }
-            memcpy(s->buf[sp->hid_state], row(sp, &sp->hid, k - 1), rb);
-            s->n_draft = n + k - 1;
-            sp->n_pend = 0;
-            return ATH_OK;
+        const double ur = next ? next(u, x) : 0.0;
+        if (ur < 0) {   /* plain decoding stops after x, which ran as guess r */
+            stop = true;
+            break;
         }
-        int32_t y;
-        ATH_CHECK(choose(sp, k - 1, u1, &y));
-        note(sp, &y, 1);
-        out[1] = y;
-        *n_out = 2;
-        for (int32_t i = 1; i < k; i++)
-            rows_tok[i - 1] = toks[i];
-        rows_tok[k - 1] = y;
-        memcpy(sp->dhid.data, sp->hid.data, (size_t)k * rb);
-        const ath_tensor rows = first_rows(&sp->dhid, k);
-        ATH_CHECK(draft(sp, rows_tok, k, n, &rows, &sp->guess));
-        memcpy(s->buf[sp->hid_state], row(sp, &sp->hid, k - 1), rb);
-        s->n_draft = n + k;
-        sp->pend[0] = y;
-        sp->n_pend = 1;
-        return ATH_OK;
+        ATH_CHECK(choose(sp, ++r, ur, &x));
+        out[nout++] = x;
     }
-    /* the guess fails: the pass undone */
-    save_fixed(sp, true);
-    s->n_past = n;
-    if (sp->n_pend == 1) {
-        /* the pending token and x wait for the next pass; the draft head
-         * guesses from the output at n, which the undone pass computed */
-        memcpy(sp->dhid.data, sp->hid.data, rb);
-        const ath_tensor rows = first_rows(&sp->dhid, 1);
-        ATH_CHECK(draft(sp, &x, 1, n, &rows, &sp->guess));
-        s->n_draft = n + 1;
-        sp->pend[1] = x;
-        sp->n_pend = 2;
-        return ATH_OK;
+    *n_out = nout;
+    sp->tokens += (uint64_t)nout;
+
+    /* the pass's tokens kept: the pending one and the guesses kept (and,
+     * when the answer stops, the guess it stops on); the states after the
+     * last of them */
+    const int32_t kept = stop ? r + 2 : r + 1;
+    if (kept < k)
+        for (uint32_t i = 0; i < sp->m->n_states; i++)
+            if (sp->steps[i]) {
+                const size_t bb = buf_bytes(sp->m, s, i);
+                memcpy(s->buf[i], (const char *)sp->steps[i] + (size_t)(kept - 1) * bb, bb);
+            }
+    s->n_past = n + kept;
+    memcpy(s->buf[sp->hid_state], row(sp, &sp->hid, kept - 1), rb);
+
+    /* the draft head on positions n … n + r, whose next tokens are out[0 … r] */
+    memcpy(sp->dhid.data, sp->hid.data, (size_t)(r + 1) * rb);
+    const ath_tensor rows = first_rows(&sp->dhid, r + 1);
+    s->n_draft = n + r + 1;
+    if (stop) {   /* the answer ends: the row at n + r + 1 waits in the state */
+        sp->n_pend = 0;
+        sp->n_guess = 0;
+        return draft(sp, out, r + 1, n, &rows, NULL, NULL, NULL);
     }
-    /* two pending tokens and x: run the two now, so that a pass never
-     * holds more than three tokens */
-    sp->reruns++;
-    ath_tensor h2 = first_rows(&sp->hid, 2);
-    const ath_batch b2 = {.tokens = sp->pend, .n_tokens = 2, .hidden = &h2};
-    ATH_CHECK(forward(sp, &b2));
-    rows_tok[0] = sp->pend[1];
-    rows_tok[1] = x;
-    memcpy(sp->dhid.data, sp->hid.data, 2 * rb);
-    const ath_tensor rows = first_rows(&sp->dhid, 2);
-    ATH_CHECK(draft(sp, rows_tok, 2, n, &rows, &sp->guess));
-    memcpy(s->buf[sp->hid_state], row(sp, &sp->hid, 1), rb);
-    s->n_draft = n + 2;
-    sp->pend[0] = x;
-    sp->n_pend = 1;
-    return ATH_OK;
+    sp->pend = x;
+    return chain(sp, out, r + 1, n, &rows);
 }

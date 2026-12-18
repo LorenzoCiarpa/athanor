@@ -246,6 +246,11 @@ typedef struct {
                              * dtype: every token's output after the final norm, the input
                              * of the output projection, which the draft head reads
                              * (step C6)                                                 */
+    void *const   *steps;   /* NULL, or [n_states]: for a state buffer of fixed size
+                             * (CONV, RECURRENT) NULL or room for n_tokens − 1 copies of
+                             * it; copy i is the buffer after token i, the state a pass
+                             * of tokens 0 .. i would leave, bit for bit (step C7: a
+                             * speculative pass that keeps only its first tokens)        */
 } ath_batch;
 
 /* Rows for the draft head (multi-token prediction, step C6, from step 13 on
@@ -254,7 +259,10 @@ typedef struct {
  * (ath_batch.hidden), and guesses the token after tokens[i]. It writes its
  * own cache at pos0 + i (the state's draft layers) and reads it at earlier
  * positions, so the rows of a sequence must have been run in order, each
- * position once (or again, to replace it with another next token). */
+ * position once (or again, to replace it with another next token). A row
+ * may be at a position the main model has not run, with the head's own
+ * output as its hidden row (hidden_out): a guess further ahead (step C7);
+ * the row is replaced when the position is run. */
 typedef struct {
     const int32_t    *tokens;  /* [n_tokens]: the token after each row's position          */
     const ath_tensor *hidden;  /* [n_tokens, hidden_size], activation dtype                */
@@ -268,6 +276,10 @@ typedef struct {
     int32_t           head_rows;
     const int32_t    *extra;
     int32_t           n_extra;
+    /* NULL, or [1, hidden_size] in the activation dtype: the last row after the
+     * head's final norm, the input of its output projection, which a guess one
+     * token further takes as its hidden row (step C7; vLLM feeds it back so) */
+    ath_tensor       *hidden_out;
 } ath_draft;
 
 /* Kinds of work in a forward pass, for a profile. */

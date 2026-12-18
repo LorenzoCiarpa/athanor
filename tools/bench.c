@@ -77,6 +77,9 @@ void ath_cmd_bench_usage(FILE *out)
             "                        prediction): guesses kept, main and draft time per pass\n"
             "  --mtp-vocab <n>       the guess over the ids [0, n) and those of the sequence\n"
             "                        (default 32768; 0: the whole vocabulary)\n"
+            "  --mtp-guesses <k>     up to k guesses per pass (default 6, at most 6)\n"
+            "  --mtp-pmin <p>        a chain goes on while the head gives it probability p of\n"
+            "                        being right (default 0.3)\n"
             "  --json <file>         write the report there\n",
             MAX_REPS);
 }
@@ -85,7 +88,8 @@ typedef struct {
     const char *model, *json;
     int64_t     prompts[MAX_LIST], depths[MAX_LIST];
     int32_t     n_prompts, n_depths;
-    int32_t     gen, reps, warmup, chunk, threads, mtp_vocab;
+    int32_t     gen, reps, warmup, chunk, threads, mtp_vocab, mtp_guesses;
+    double      mtp_pmin;
     uint64_t    seed;
     bool        f32, profile, mtp;
 } options;
@@ -100,7 +104,7 @@ typedef struct {
     int32_t runs;
     ath_profile prof;    /* --profile: every forward call of the test's runs           */
     /* --mtp, over the measured runs of a tg test */
-    uint64_t passes, accepted, reruns;
+    uint64_t passes, guesses, accepted;
     double   t_main, t_draft;
 } result;
 
@@ -203,7 +207,7 @@ static ath_status run_tg_spec(bench *b, const options *o, int64_t depth, result 
     ATH_CHECK(ath_sample_ref(&b->logits, &b->greedy, 0.0, b->scratch, &tok));
     ATH_CHECK(ath_spec_begin(&b->sp, tok));
     for (int32_t i = 1; i < o->gen;) {
-        int32_t out[2], k;
+        int32_t out[ATH_SPEC_ROWS], k;
         ATH_CHECK(ath_spec_step(&b->sp, 0.0, NULL, NULL, out, &k));
         i += k;
     }
@@ -211,7 +215,7 @@ static ath_status run_tg_spec(bench *b, const options *o, int64_t depth, result 
     if (measured) {
         r->passes += b->sp.passes - c0.passes;
         r->accepted += b->sp.accepted - c0.accepted;
-        r->reruns += b->sp.reruns - c0.reruns;
+        r->guesses += b->sp.guesses - c0.guesses;
         r->t_main += b->sp.t_main - c0.t_main;
         r->t_draft += b->sp.t_draft - c0.t_draft;
     }
@@ -301,10 +305,10 @@ static ath_status run_test(bench *b, const options *o, result *r)
     printf("%-16s %8.1f tok/s  (min %.1f, max %.1f)", r->name, med, lo, hi);
     if (r->decode && b->spec) {
         const double np = r->passes ? (double)r->passes : 1.0;
-        printf("  %.3f ms/token; %.0f%% of the guesses kept, %.2f tokens per pass, %llu reruns; per pass: main "
+        printf("  %.3f ms/token; %.0f%% of %.2f guesses per pass kept, %.2f tokens per pass; per pass: main "
                "%.2f ms, draft %.2f ms\n",
-               1e3 / med, 100.0 * (double)r->accepted / np, (double)(r->n * r->runs) / np,
-               (unsigned long long)r->reruns, 1e3 * r->t_main / np, 1e3 * r->t_draft / np);
+               1e3 / med, 100.0 * (double)r->accepted / (r->guesses ? (double)r->guesses : 1.0),
+               (double)r->guesses / np, (double)(r->n * r->runs) / np, 1e3 * r->t_main / np, 1e3 * r->t_draft / np);
     } else if (r->decode) {
         printf("  %.3f ms/token\n", 1e3 / med);
     } else {
@@ -460,8 +464,10 @@ static ath_status write_report(const bench *b, const options *o, const result *r
             const double np = r->passes ? (double)r->passes : 1.0;
             ATH_CHECK(ath_buf_printf(j, ", \"mtp\": {\"passes\": %llu, \"guesses_kept\": ",
                                      (unsigned long long)r->passes));
-            ATH_CHECK(ath_json_write_double(j, (double)r->accepted / np));
-            ATH_CHECK(ath_buf_printf(j, ", \"reruns\": %llu, \"tokens_per_pass\": ", (unsigned long long)r->reruns));
+            ATH_CHECK(ath_json_write_double(j, (double)r->accepted / (r->guesses ? (double)r->guesses : 1.0)));
+            ATH_CHECK(ath_buf_puts(j, ", \"guesses_per_pass\": "));
+            ATH_CHECK(ath_json_write_double(j, (double)r->guesses / np));
+            ATH_CHECK(ath_buf_puts(j, ", \"tokens_per_pass\": "));
             ATH_CHECK(ath_json_write_double(j, (double)(r->n * r->runs) / np));
             ATH_CHECK(ath_buf_puts(j, ", \"main_ms_per_pass\": "));
             ATH_CHECK(ath_json_write_double(j, 1e3 * r->t_main / np));
@@ -500,7 +506,8 @@ static ath_status write_report(const bench *b, const options *o, const result *r
 
 static int parse(int argc, char **argv, options *o)
 {
-    *o = (options){.gen = 128, .reps = 5, .warmup = 1, .seed = 1, .mtp_vocab = 32768};
+    *o = (options){.gen = 128, .reps = 5, .warmup = 1, .seed = 1, .mtp_vocab = 32768, .mtp_guesses = 6,
+                   .mtp_pmin = 0.3};
     parse_list("512,4096", false, o->prompts, &o->n_prompts);
     parse_list("0,4096", true, o->depths, &o->n_depths);
     for (int i = 1; i < argc; i++) {
@@ -537,6 +544,10 @@ static int parse(int argc, char **argv, options *o)
             o->mtp = true, takes = false;
         else if (!strcmp(a, "--mtp-vocab") && v && parse_int(v, 0, INT32_MAX, &x))
             o->mtp_vocab = (int32_t)x;
+        else if (!strcmp(a, "--mtp-guesses") && v && parse_int(v, 1, ATH_SPEC_MAX_GUESSES, &x))
+            o->mtp_guesses = (int32_t)x;
+        else if (!strcmp(a, "--mtp-pmin") && v && (o->mtp_pmin = strtod(v, NULL)) >= 0 && o->mtp_pmin <= 1)
+            ;
         else if (a[0] != '-' && !o->model)
             o->model = a, takes = false;
         else
@@ -592,7 +603,7 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
             fprintf(stderr, "athanor bench: --mtp: the model has no draft head\n");
         b.spec = st == ATH_OK;
         if (b.spec)
-            ath_spec_head(&b.sp, o.mtp_vocab);
+            ath_spec_head(&b.sp, o.mtp_vocab), ath_spec_chain(&b.sp, o.mtp_guesses, (float)o.mtp_pmin);
     }
     if (st == ATH_OK) {
         float *lg = ath_arena_alloc(a, (size_t)b.m.vocab_size * sizeof(float), 64);

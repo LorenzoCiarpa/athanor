@@ -71,11 +71,26 @@ static bool plain(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *pool
     return ok;
 }
 
+/* How a speculative run went: its passes, the guesses they verified and
+ * kept, and the passes that kept all, some (not none) and none of their
+ * guesses. */
+typedef struct {
+    uint64_t passes, guesses, accepted, all, some, none;
+} counts;
+
+/* The guess over head_rows ids (0: all), chains of up to max_guesses
+ * guesses cut below p_min. */
+typedef struct {
+    int32_t head_rows, max_guesses;
+    float   p_min;
+} setting;
+
 /* Speculative decoding of the same prompt, the prompt in passes of chunk
- * tokens: the tokens, and the counts in *sp (closed by the caller). */
+ * tokens: the tokens, the counts in *c and the decoder's in *sp (closed by
+ * the caller). */
 static bool speculative(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *pool, const int32_t *ids,
                         int32_t n, int32_t chunk, const ath_sampler *p, const double *u, int32_t ng, int32_t *out,
-                        ath_spec *sp, ath_arena *a, int32_t head_rows)
+                        ath_spec *sp, ath_arena *a, const setting *set, counts *c)
 {
     float *lg = ath_arena_alloc(a, (size_t)m->vocab_size * sizeof(float), 64);
     ath_tensor l;
@@ -83,29 +98,28 @@ static bool speculative(ath_test *t_, const ath_model *m, ath_state *s, ath_pool
     ath_state_reset(s, m);
     ok = ok && ath_spec_open(sp, m, s, pool, p, chunk, a) == ATH_OK;
     if (ok)
-        ath_spec_head(sp, head_rows);
+        ath_spec_head(sp, set->head_rows), ath_spec_chain(sp, set->max_guesses, set->p_min);
     draws d = {.u = u, .n = ng};
     ok = ok && ath_spec_feed(sp, ids, n, lg) == ATH_OK;
     ok = ok && ath_sample_ref(&l, p, next_u(&d), &sp->scratch, &out[0]) == ATH_OK;
     ok = ok && ath_spec_begin(sp, out[0]) == ATH_OK;
     for (int32_t i = 1; ok && i < ng;) {
-        int32_t got[2], k = 0;
+        int32_t got[ATH_SPEC_ROWS], k = 0;
+        const int32_t m_guess = sp->n_guess;
         ok = ath_spec_step(sp, next_u(&d), draw, &d, got, &k) == ATH_OK;
+        c->all += ok && k == m_guess + 1, c->some += ok && k > 1 && k < m_guess + 1, c->none += ok && k == 1;
         for (int32_t j = 0; ok && j < k && i < ng; j++)
             out[i++] = got[j];
     }
+    c->passes += sp->passes, c->guesses += sp->guesses, c->accepted += sp->accepted;
     ATH_EXPECT(ok);
     return ok;
 }
 
-typedef struct {
-    uint64_t passes, accepted, reruns;
-} counts;
-
 /* Plain and speculative decoding of ids, greedy then sampled: the same
  * tokens; the counts summed over the two. */
 static void compare(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *pool, const int32_t *ids, int32_t n,
-                    int32_t chunk, int32_t ng, const char *where, counts *sum, int32_t head_rows)
+                    int32_t chunk, int32_t ng, const char *where, counts *sum, const setting *set)
 {
     ath_arena a;
     ath_arena_init(&a, 0);
@@ -126,24 +140,26 @@ static void compare(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *po
             break;
         const double t1 = now_s();
         ath_spec sp;
-        const bool ok = speculative(t_, m, s, pool, ids, n, chunk, &ps[k], u, ng, got, &sp, &a, head_rows);
+        counts c = {0};
+        const bool ok = speculative(t_, m, s, pool, ids, n, chunk, &ps[k], u, ng, got, &sp, &a, set, &c);
         const double t2 = now_s();
         int32_t same = 0;
         while (ok && same < ng && got[same] == want[same])
             same++;
         if (ok)
-            printf("    %s, %-24s %3d of %d tokens as plain decoding; %llu passes, %llu guesses kept (%.0f%%), "
-                   "%llu reruns; %.2f s plain, %.2f s speculative\n",
-                   where, names[k], same, ng, (unsigned long long)sp.passes, (unsigned long long)sp.accepted,
-                   sp.passes ? 100.0 * (double)sp.accepted / (double)sp.passes : 0.0, (unsigned long long)sp.reruns,
-                   t1 - t0, t2 - t1);
+            printf("    %s, %-24s %3d of %d tokens as plain decoding; %llu passes, %llu of %llu guesses kept; "
+                   "passes keeping all %llu, some %llu, none %llu; %.2f s plain, %.2f s speculative\n",
+                   where, names[k], same, ng, (unsigned long long)c.passes, (unsigned long long)c.accepted,
+                   (unsigned long long)c.guesses, (unsigned long long)c.all, (unsigned long long)c.some,
+                   (unsigned long long)c.none, t1 - t0, t2 - t1);
         ATH_EXPECT_EQ_INT(same, ng);
         if (getenv("ATH_SPEC_SHOW")) {
             for (int32_t i = 0; i < ng && i < 32; i++)
                 printf(" %d", want[i]);
             printf("\n");
         }
-        sum->passes += sp.passes, sum->accepted += sp.accepted, sum->reruns += sp.reruns;
+        sum->passes += c.passes, sum->guesses += c.guesses, sum->accepted += c.accepted;
+        sum->all += c.all, sum->some += c.some, sum->none += c.none;
         ath_spec_close(&sp);
         if (!ok)
             break;
@@ -212,13 +228,15 @@ ATH_TEST(spec_matches_plain_tiny)
     ATH_REQUIRE_OK(ath_pool_init(&pool, 3, &t.a));
     ath_state s;
     ATH_REQUIRE_OK(ath_state_init(&s, &t.m, ATH_DTYPE_BF16, CAP, &t.a));
-    counts c1, c2;
-    compare(t_, &t.m, &s, NULL, prompt, NP, 4, NG, "tiny, 1 thread ", &c1, 0);
+    counts c1, c2, c3;
+    compare(t_, &t.m, &s, NULL, prompt, NP, 4, NG, "tiny, 1 thread ", &c1, &(setting){0, 1, 0});
     ATH_EXPECT_OK(ath_model_prepare(&t.m, &t.a, &pool));
-    compare(t_, &t.m, &s, &pool, prompt, NP, 64, NG, "tiny, 3 threads", &c2, 0);
+    compare(t_, &t.m, &s, &pool, prompt, NP, 64, NG, "tiny, 3 threads", &c2, &(setting){0, 1, 0});
+    compare(t_, &t.m, &s, &pool, prompt, NP, 64, NG, "tiny, chains of 4", &c3, &(setting){0, 4, 0});
     /* every path of a step ran */
-    ATH_EXPECT(c1.accepted > 0 && c1.accepted < c1.passes && c1.reruns > 0);
-    ATH_EXPECT(c2.accepted > 0 && c2.accepted < c2.passes && c2.reruns > 0);
+    ATH_EXPECT(c1.all > 0 && c1.none > 0);
+    ATH_EXPECT(c2.all > 0 && c2.none > 0);
+    ATH_EXPECT(c3.all > 0 && c3.some > 0 && c3.none > 0);
     ath_pool_free(&pool);
     ath_model_close(&t.m);
     tmpdir_remove(&t.d);
@@ -234,13 +252,16 @@ ATH_TEST(spec_matches_plain_tiny)
 typedef struct {
     draws  *d;
     int32_t stop;
-    bool    room;   /* the answer may take a token after first */
+    int32_t left;   /* tokens the answer may take after the pass's first */
 } stopper;
 
 static double draw_unless_stop(void *p, int32_t first)
 {
-    const stopper *c = p;
-    return first == c->stop || !c->room ? -1 : next_u(c->d);
+    stopper *c = p;
+    if (first == c->stop || c->left <= 0)
+        return -1;
+    c->left--;
+    return next_u(c->d);
 }
 
 enum { TURN_MAX = 30 };   /* tokens of the first answer at most, as chat's --max-tokens */
@@ -281,17 +302,20 @@ static int32_t plain_turns(const ath_model *m, ath_state *s, ath_pool *pool, int
 
 static int32_t spec_turns(const ath_model *m, ath_state *s, ath_pool *pool, int32_t *seq, int32_t n, int32_t stop,
                           const int32_t *more, int32_t n_more, const ath_sampler *p, draws *d, int32_t *ans2,
-                          int32_t n2, ath_arena *a)
+                          int32_t n2, int32_t guesses, ath_arena *a)
 {
     ath_spec sp;
     float *lg = ath_arena_alloc(a, (size_t)m->vocab_size * sizeof(float), 64);
     ath_tensor l;
     ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, m->vocab_size}, lg, ATH_TIER_RAM);
     ath_state_reset(s, m);
-    if (ath_spec_open(&sp, m, s, pool, p, 0, a) != ATH_OK || ath_spec_feed(&sp, seq, n, lg) != ATH_OK)
+    if (ath_spec_open(&sp, m, s, pool, p, 0, a) != ATH_OK)
+        return -1;
+    ath_spec_chain(&sp, guesses, 0);
+    if (ath_spec_feed(&sp, seq, n, lg) != ATH_OK)
         return -1;
     stopper c = {.d = d, .stop = stop};
-    int32_t out[2] = {0}, k = 1, got = 0;
+    int32_t out[ATH_SPEC_ROWS] = {0}, k = 1, got = 0;
     ath_sample_ref(&l, p, next_u(d), &sp.scratch, &out[0]);
     for (bool done = false, begun = false; !done;) {
         for (int32_t j = 0; j < k && !done; j++) {
@@ -300,7 +324,7 @@ static int32_t spec_turns(const ath_model *m, ath_state *s, ath_pool *pool, int3
         }
         if (done)
             break;
-        c.room = got + 1 < TURN_MAX;
+        c.left = TURN_MAX - got - 1;
         if (!begun && ath_spec_begin(&sp, out[0]) != ATH_OK)
             return -1;
         begun = true;
@@ -316,7 +340,7 @@ static int32_t spec_turns(const ath_model *m, ath_state *s, ath_pool *pool, int3
         return -1;
     c.stop = -1;
     for (int32_t i = 1; i < n2;) {
-        c.room = i + 1 < n2;
+        c.left = n2 - i - 1;
         if (ath_spec_step(&sp, next_u(d), draw_unless_stop, &c, out, &k) != ATH_OK)
             return -1;
         for (int32_t j = 0; j < k && i < n2; j++)
@@ -345,6 +369,7 @@ ATH_TEST(spec_stops_like_plain_tiny)
         u[i] = ath_rng_uniform(&rng);
     static const ath_sampler ps[] = {{0, 0, 1, 0}, {0.7f, 20, 0.8f, 0}};
     int32_t stopped = 0;
+    for (int32_t guesses = 1; guesses <= 3; guesses += 2)   /* one guess per pass, chains of 3 */
     for (size_t k = 0; k < ATH_ARRAY_LEN(ps); k++)
         for (int32_t stop = 0; stop < V; stop++) {
             int32_t seq1[CAP], seq2[CAP], a1[N2], a2[N2];
@@ -352,14 +377,14 @@ ATH_TEST(spec_stops_like_plain_tiny)
             memcpy(seq2, prompt, sizeof prompt);
             draws d1 = {.u = u, .n = U}, d2 = {.u = u, .n = U};
             const int32_t n1 = plain_turns(&t.m, &s, &pool, seq1, NP, stop, more, 3, &ps[k], &d1, a1, N2);
-            const int32_t n2 = spec_turns(&t.m, &s, &pool, seq2, NP, stop, more, 3, &ps[k], &d2, a2, N2, &t.a);
+            const int32_t n2 = spec_turns(&t.m, &s, &pool, seq2, NP, stop, more, 3, &ps[k], &d2, a2, N2, guesses, &t.a);
             ATH_EXPECT_EQ_INT(n2, n1);
             ATH_EXPECT(n1 == n2 && memcmp(seq1, seq2, (size_t)n1 * sizeof *seq1) == 0);
             ATH_EXPECT(memcmp(a1, a2, sizeof a1) == 0);
             ATH_EXPECT_EQ_INT(d2.i, d1.i);   /* the same uniform numbers drawn */
             stopped += n1 - 3 - NP < TURN_MAX;
         }
-    printf("    %d of %d first answers ended on their stop token\n", stopped, (int)(2 * V));
+    printf("    %d of %d first answers ended on their stop token\n", stopped, (int)(4 * V));
     ATH_EXPECT(stopped > 0);
     ath_pool_free(&pool);
     ath_model_close(&t.m);
@@ -406,11 +431,17 @@ ATH_TEST(spec_matches_plain_model)
     ath_state s;
     ATH_REQUIRE_OK(ath_state_init(&s, &m, ATH_DTYPE_BF16, MODEL_CAP, &a));
     counts c;
-    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model", &c, 0);
+    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model", &c, &(setting){0, 1, 0});
     ATH_EXPECT(c.accepted > c.passes / 2);   /* step 13 on main: 58 % on a story */
     /* the guess over the ids [0, 32768) and those of the sequence (C6.5) */
-    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model, 32k", &c, 32768);
+    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model, 32k", &c, &(setting){32768, 1, 0});
     ATH_EXPECT(c.accepted > c.passes / 2);
+    /* chains of up to 3 guesses (C7), cut below 0.5 or not */
+    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model, 32k, chains of 3", &c,
+            &(setting){32768, 3, 0});
+    ATH_EXPECT(c.all > 0 && c.some > 0 && c.none > 0);
+    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model, 32k, chains of 3 above 0.5", &c,
+            &(setting){32768, 3, 0.5f});
     ath_arena_free(&work);
     ath_pool_free(&pool);
     ath_model_close(&m);
@@ -439,8 +470,8 @@ ATH_TEST(draft_checks)
     ath_tensor h;
     ATH_REQUIRE_OK(ath_tensor_init(&h, ATH_DTYPE_BF16, 2, (int64_t[]){2, m.hidden_size}, hb, ATH_TIER_RAM));
     const int32_t toks[2] = {1, 2};
-    /* rows past the position after the ones the main model has run */
-    ATH_EXPECT_STATUS(ath_model_draft(&m, &(ath_draft){.tokens = toks, .hidden = &h, .n_tokens = 2, .pos0 = 0}, &s,
+    /* rows past the state's capacity (rows past n_past are guesses ahead, C7) */
+    ATH_EXPECT_STATUS(ath_model_draft(&m, &(ath_draft){.tokens = toks, .hidden = &h, .n_tokens = 2, .pos0 = 15}, &s,
                                       &scratch, NULL),
                       ATH_ERR_RANGE);
     s.n_past = 2;

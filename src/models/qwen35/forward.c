@@ -54,6 +54,7 @@ typedef struct {
     float                    eps;   /* rms_norm_eps                   */
     ath_tensor               pos;   /* i32 [T]: P, P + 1, ...         */
     ath_profile             *prof;  /* the caller's profile, or NULL  */
+    void *const             *steps; /* ath_batch.steps, or NULL       */
 } fwd;
 
 /* Run call (an ath_status expression) and return its status on failure;
@@ -241,6 +242,27 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
      * ath_conv_l2norm_fast, the bits of the convolution's rounded outputs
      * normalized), fp32 from there, as in the reference */
     ath_tensor qn, kn, v, v2, g, beta, rec, o;
+    /* the conv state after each token but the last (step C7), before the
+     * convolution moves it on: its last K − 1 inputs then, from the state's
+     * rows and the projections' */
+    if (f->steps && f->steps[L->conv_state] && T > 1) {
+        const int64_t K1 = c->conv_kernel - 1, es = (int64_t)ath_dtype_size(act);
+        const ath_tensor *part_in[3] = {&qp, &kp, &vp};
+        const int64_t width[3] = {key_dim, key_dim, value_dim};
+        const int64_t state_bytes = K1 * (2 * key_dim + value_dim) * es;
+        const char *pre = f->s->buf[L->conv_state];
+        char *dst = f->steps[L->conv_state];
+        for (int p = 0, off = 0; p < 3; off += (int)(K1 * width[p] * es), p++) {
+            const int64_t rb = width[p] * es;
+            for (int64_t t = 0; t + 1 < T; t++)
+                for (int64_t r = 0; r < K1; r++) {   /* row r of the state after token t */
+                    const int64_t src = t + 1 + r;   /* in [pre; x] */
+                    const char *from = src < K1 ? pre + off + src * rb
+                                                : (const char *)part_in[p]->data + (src - K1) * rb;
+                    memcpy(dst + t * state_bytes + off + r * rb, from, (size_t)rb);
+                }
+        }
+    }
     ATH_CHECK(tmp(f, &qn, ATH_DTYPE_F32, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &kn, ATH_DTYPE_F32, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &v, act, 3, T, nv, dv));
@@ -269,7 +291,14 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     OP(f, ATH_PROF_RECURRENCE, ath_gdn_gates_fast(&a, &b, &L->a_log->t, &L->dt_bias->t, &g, &beta, f->pool));
     ATH_CHECK(wrap(&rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, nv, dk, dv));
     ATH_CHECK(tmp(f, &o, act, 3, T, nv, dv));
-    OP(f, ATH_PROF_RECURRENCE, ath_gdn_fast(&qn, &kn, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), &rec, &o, f->pool));
+    ath_tensor rsteps, *rs = NULL;
+    if (f->steps && f->steps[L->recurrent] && T > 1) {
+        ATH_CHECK(ath_tensor_init(&rsteps, ATH_DTYPE_F32, 4, (int64_t[]){T - 1, nv, dk, dv}, f->steps[L->recurrent],
+                                  ATH_TIER_RAM));
+        rs = &rsteps;
+    }
+    OP(f, ATH_PROF_RECURRENCE,
+       ath_gdn_steps_fast(&qn, &kn, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), &rec, &o, rs, f->pool));
 
     /* gated RMSNorm per value head, then the output projection */
     ath_tensor o_rows, z_rows, on, on_flat;
@@ -338,6 +367,7 @@ ath_status ath_qwen35_forward(const ath_model *m, const ath_batch *b, ath_state 
     fwd f = {
         .m = m, .c = c, .s = s, .a = scratch, .pool = pool, .act = s->act,
         .T = b->n_tokens, .P = s->n_past, .eps = (float)c->rms_eps, .prof = h ? h->profile : NULL,
+        .steps = b->steps,
     };
     const int64_t T = f.T, H = c->hidden;
 
@@ -433,12 +463,17 @@ ath_status ath_qwen35_draft(const ath_model *m, const ath_draft *d, ath_state *s
         ath_arena_reset(scratch, mark);
         ATH_CHECK(st);
     }
-    if (!d->logits)
+    if (!d->logits && !d->hidden_out)
         return ATH_OK;
     ath_tensor rows, xn;
     ATH_CHECK(ath_tensor_slice(&x, 0, T - 1, 1, &rows));
-    ATH_CHECK(tmp(&f, &xn, f.act, 2, 1, H, 0));
+    if (d->hidden_out)
+        xn = *d->hidden_out;
+    else
+        ATH_CHECK(tmp(&f, &xn, f.act, 2, 1, H, 0));
     ATH_CHECK(ath_rmsnorm_fast(&rows, &q->d_norm->t, 1.0f, f.eps, &xn, f.pool));
+    if (!d->logits)
+        return ATH_OK;
     if (!d->head_rows)
         return ath_matmul_fast_w(&xn, &q->head_mm, d->logits, f.pool, f.a);
     /* part of the vocabulary (step C6.5): the first head_rows rows of the

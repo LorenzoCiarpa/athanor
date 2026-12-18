@@ -186,11 +186,10 @@ ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s,
         return bad(ATH_ERR_INVALID_ARG, "state not initialized (ath_state_init)");
     if (d->n_tokens < 1 || !d->tokens || !d->hidden)
         return bad(ATH_ERR_INVALID_ARG, "empty draft rows");
-    /* the main model has run every row's position but perhaps the last
-     * (ath_spec_step guesses again from a pass it undid) */
-    if (d->pos0 < 0 || d->pos0 + d->n_tokens > s->n_past + 1 || d->pos0 + d->n_tokens > s->capacity)
-        return bad(ATH_ERR_RANGE, "draft rows at %d to %d with %d tokens run (state of %d)", d->pos0,
-                   d->pos0 + d->n_tokens - 1, s->n_past, s->capacity);
+    /* rows past n_past too: guesses further ahead (step C7) */
+    if (d->pos0 < 0 || d->n_tokens > s->capacity - d->pos0)
+        return bad(ATH_ERR_RANGE, "draft rows at %d to %d in a state of %d", d->pos0, d->pos0 + d->n_tokens - 1,
+                   s->capacity);
     for (int32_t i = 0; i < d->n_tokens; i++)
         if (d->tokens[i] < 0 || d->tokens[i] >= m->vocab_size)
             return bad(ATH_ERR_RANGE, "draft token %d at index %d is outside the vocabulary", d->tokens[i], i);
@@ -207,6 +206,8 @@ ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s,
     if (d->logits && (d->logits->dtype != ATH_DTYPE_F32 || d->logits->ndim != 2 || d->logits->shape[0] != 1 ||
                       d->logits->shape[1] != cols || !d->logits->data))
         return bad(ATH_ERR_INVALID_ARG, "draft logits: expected f32 [1, %lld]", (long long)cols);
+    if (d->hidden_out)
+        ATH_CHECK(check_hidden(m, s, d->hidden_out, 1, "draft output"));
     ath_arena_pos mark = ath_arena_mark(scratch);
     ath_status st = m->family->draft(m, d, s, scratch, pool);
     ath_arena_reset(scratch, mark);

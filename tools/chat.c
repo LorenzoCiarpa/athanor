@@ -65,7 +65,11 @@ void ath_cmd_chat_usage(FILE *out)
             "  --mtp                decode speculatively with the model's draft head (multi-token\n"
             "                       prediction): the same tokens, faster\n"
             "  --mtp-vocab <n>      with --mtp, the guess over the ids [0, n) and those of the\n"
-            "                       conversation (default 32768; 0: the whole vocabulary)\n");
+            "                       conversation (default 32768; 0: the whole vocabulary)\n"
+            "  --mtp-guesses <k>    with --mtp, up to k guesses per pass, the head run again on its\n"
+            "                       own output (default 6, at most 6)\n"
+            "  --mtp-pmin <p>       a chain of guesses goes on while the head gives the whole chain a\n"
+            "                       probability of at least p of being right (default 0.3)\n");
 }
 
 typedef struct {
@@ -75,7 +79,8 @@ typedef struct {
     bool         temp_set, top_p_set;
     uint64_t     seed;
     bool         seed_set;
-    int32_t      max_tokens, ctx, threads, mtp_vocab;
+    int32_t      max_tokens, ctx, threads, mtp_vocab, mtp_guesses;
+    float        mtp_pmin;
 } options;
 
 /* ---- the conversation ------------------------------------------------------------ */
@@ -175,7 +180,7 @@ static ath_status feed(session *s, const int32_t *ids, size_t from, size_t to, b
         return ATH_OK;
     if (s->spec)
         return ath_spec_feed(&s->sp, ids + from, (int32_t)(to - from), want ? s->logits.data : NULL);
-    ath_batch b = {ids + from, (int32_t)(to - from), want ? &s->logits : NULL, NULL};
+    ath_batch b = {.tokens = ids + from, .n_tokens = (int32_t)(to - from), .logits = want ? &s->logits : NULL};
     return ath_model_forward(&s->m, &b, &s->state, NULL, s->scratch, &s->pool);
 }
 
@@ -267,18 +272,19 @@ static void show(session *s, answer *ans, const ath_out_event *ev, int32_t n, at
     fflush(stderr);
 }
 
-/* The number of the second token of a pass: drawn only when the plain loop
- * would choose a token after first. */
+/* The number of a pass's next token: drawn only when the plain loop would
+ * choose a token after last. */
 typedef struct {
     session *s;
-    bool     room;   /* the answer may take a token after first */
-} second;
+    int32_t  left;   /* tokens the answer may take after the pass's first */
+} later;
 
-static double second_u(void *p, int32_t first)
+static double later_u(void *p, int32_t last)
 {
-    const second *c = p;
-    if (!c->room || first == c->s->eos[0] || first == c->s->eos[1])
+    later *c = p;
+    if (c->left <= 0 || last == c->s->eos[0] || last == c->s->eos[1])
         return -1;
+    c->left--;
     return ath_rng_uniform(&c->s->rng);
 }
 
@@ -291,11 +297,8 @@ static ath_status answer_spec(session *s, ath_parse_state *ps, answer *ans, ath_
                               int32_t *n_gen)
 {
     ath_out_event ev[64];
-    int32_t out[2], k = 1, ne;
+    int32_t out[ATH_SPEC_ROWS], k = 1, ne;
     ATH_CHECK(ath_sample_ref(&s->logits, &s->opt->sampler, ath_rng_uniform(&s->rng), s->scratch, &out[0]));
-    /* a pass may hold two tokens more than the answer keeps */
-    const int32_t room = s->state.capacity - s->state.n_past - 2;
-    limit = limit < room ? limit : room;
     bool begun = false, done = false;
     while (!done) {
         for (int32_t j = 0; j < k; j++)
@@ -316,8 +319,8 @@ static ath_status answer_spec(session *s, ath_parse_state *ps, answer *ans, ath_
         if (!begun)
             ATH_CHECK(ath_spec_begin(&s->sp, out[0]));
         begun = true;
-        second c = {.s = s, .room = *n_gen + 1 < limit};
-        ATH_CHECK(ath_spec_step(&s->sp, ath_rng_uniform(&s->rng), second_u, &c, out, &k));
+        later c = {.s = s, .left = limit - *n_gen - 1};
+        ATH_CHECK(ath_spec_step(&s->sp, ath_rng_uniform(&s->rng), later_u, &c, out, &k));
     }
     s->seen.n = (size_t)s->state.n_past;
     return ATH_OK;
@@ -365,7 +368,7 @@ static ath_status turn(session *s, history *h, ath_arena *tmp)
     int32_t ne, n_gen = 0;
     int32_t room = o->ctx - (int32_t)s->seen.n;
     int32_t limit = o->max_tokens < room ? o->max_tokens : room;
-    const uint64_t passes0 = s->sp.passes, kept0 = s->sp.accepted;
+    const uint64_t passes0 = s->sp.passes, kept0 = s->sp.accepted, guesses0 = s->sp.guesses;
     if (s->spec)
         ATH_CHECK(answer_spec(s, &ps, &ans, h->a, limit, &n_gen));
     for (; !s->spec && n_gen < limit; n_gen++) {
@@ -390,12 +393,12 @@ static ath_status turn(session *s, history *h, ath_arena *tmp)
     if (n_gen == limit)
         fprintf(stderr, "athanor chat: stopped after %d tokens (--max-tokens or --ctx)\n", n_gen);
     if (o->stats && s->spec) {
-        const uint64_t np = s->sp.passes - passes0, kept = s->sp.accepted - kept0;
+        const uint64_t np = s->sp.passes - passes0, kept = s->sp.accepted - kept0, ng = s->sp.guesses - guesses0;
         fprintf(stderr,
                 "[prompt %zu tokens, %zu run, %.2f s; answer %d tokens, %.2f s, %.1f tokens/s; %llu passes, %.0f%% "
-                "of the guesses kept]\n",
+                "of %llu guesses kept]\n",
                 ids.n, ran, t1 - t0, n_gen, t2 - t1, n_gen / (t2 - t1 > 0 ? t2 - t1 : 1), (unsigned long long)np,
-                np ? 100.0 * (double)kept / (double)np : 0.0);
+                ng ? 100.0 * (double)kept / (double)ng : 0.0, (unsigned long long)ng);
     } else if (o->stats) {
         fprintf(stderr, "[prompt %zu tokens, %zu run, %.2f s; answer %d tokens, %.2f s, %.1f tokens/s]\n", ids.n,
                 ran, t1 - t0, n_gen, t2 - t1, n_gen / (t2 - t1 > 0 ? t2 - t1 : 1));
@@ -461,7 +464,8 @@ static bool num(const char *s, double lo, double hi, double *out)
 
 static int parse_options(options *o, int argc, char **argv)
 {
-    *o = (options){.max_tokens = 2048, .ctx = 8192, .sampler = {0.7f, 20, 0.8f, 0}, .mtp_vocab = 32768};
+    *o = (options){.max_tokens = 2048, .ctx = 8192, .sampler = {0.7f, 20, 0.8f, 0}, .mtp_vocab = 32768,
+                   .mtp_guesses = 6, .mtp_pmin = 0.3};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -488,6 +492,8 @@ static int parse_options(options *o, int argc, char **argv)
         else if (!strcmp(a, "--ctx") && num(v, 16, 1 << 24, &x)) o->ctx = (int32_t)x;
         else if (!strcmp(a, "--threads") && num(v, 1, 4096, &x)) o->threads = (int32_t)x;
         else if (!strcmp(a, "--mtp-vocab") && num(v, 0, 1 << 30, &x)) o->mtp_vocab = (int32_t)x;
+        else if (!strcmp(a, "--mtp-guesses") && num(v, 1, ATH_SPEC_MAX_GUESSES, &x)) o->mtp_guesses = (int32_t)x;
+        else if (!strcmp(a, "--mtp-pmin") && num(v, 0, 1, &x)) o->mtp_pmin = (float)x;
         else if (a[0] == '-')
             return usage_error("bad option or value:", a);
         else if (!o->dir) {
@@ -605,7 +611,7 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
         if (st != ATH_OK)
             ath_pool_free(&s->pool);
         else
-            ath_spec_head(&s->sp, o.mtp_vocab);
+            ath_spec_head(&s->sp, o.mtp_vocab), ath_spec_chain(&s->sp, o.mtp_guesses, o.mtp_pmin);
     }
     if (st == ATH_OK) {
         ath_tokens_init(&s->seen, a);
