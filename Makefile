@@ -44,13 +44,14 @@ CORE_SRC  := $(wildcard src/core/*.c)
 OPS_SRC   := $(wildcard src/ops/*.c)
 TEXT_SRC  := $(wildcard src/text/*.c)
 MODEL_SRC := $(wildcard src/model/*.c)
-LIB_SRC   := $(CORE_SRC) $(OPS_SRC) $(TEXT_SRC) $(MODEL_SRC) $(FAMILY_SRC)
+INFER_SRC := $(wildcard src/infer/*.c)
+LIB_SRC   := $(CORE_SRC) $(OPS_SRC) $(TEXT_SRC) $(MODEL_SRC) $(FAMILY_SRC) $(INFER_SRC)
 LIB_OBJ   := $(LIB_SRC:%.c=$(BUILD)/obj/%.o)
 
 TOOL_SRC := $(wildcard tools/*.c)
 TOOL_OBJ := $(TOOL_SRC:%.c=$(BUILD)/obj/%.o)
 TESTS    := $(BUILD)/test_core $(BUILD)/test_model $(BUILD)/test_ops $(BUILD)/test_golden \
-            $(BUILD)/test_forward $(BUILD)/test_text
+            $(BUILD)/test_forward $(BUILD)/test_text $(BUILD)/test_spec
 
 .PHONY: all cpu test check-alloc golden gemm-bench clean FORCE
 .SECONDARY:
