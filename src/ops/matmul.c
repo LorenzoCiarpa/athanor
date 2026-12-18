@@ -132,6 +132,8 @@ ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *
  */
 enum { CHAINS = 8 };
 
+enum { MAX_N = 8 };   /* matmuls per ath_matmul_fast_n call */
+
 /* Multiply-adds below which waking the pool costs more than it saves. */
 #define MIN_WORK_PER_RUN 262144.0
 
@@ -487,13 +489,12 @@ static void block_any(const job *j, int64_t r0, int64_t p0, int R, int V)
 }
 
 /* Groups of row blocks whose rows of x fit GROUP_BYTES, and ranges of
- * output blocks, for TASKS_PER_THREAD tasks per thread. */
-static void plan_blocks(job *j, ath_pool *pool)
+ * output blocks, for about want tasks; at least threads tasks if the
+ * blocks allow. */
+static void plan_blocks_want(job *j, int64_t threads, int64_t want)
 {
-    const int64_t threads = ath_pool_threads(pool);
     j->rtiles = (j->N + BR - 1) / BR;
     j->oblocks = (j->panels + BV - 1) / BV;
-    const int64_t want = threads > 1 ? threads * TASKS_PER_THREAD : 1;
     j->g_rt = (int64_t)(GROUP_BYTES / (double)(BR * j->K * 2));
     j->g_rt = j->g_rt < 1 ? 1 : j->g_rt;
     j->g_n = (j->rtiles + j->g_rt - 1) / j->g_rt;
@@ -507,6 +508,12 @@ static void plan_blocks(job *j, ath_pool *pool)
     j->g_n = (j->rtiles + j->g_rt - 1) / j->g_rt;
     j->pg_n = (want + j->g_n - 1) / j->g_n;
     j->pg_n = j->pg_n > j->oblocks ? j->oblocks : j->pg_n;
+}
+
+static void plan_blocks(job *j, ath_pool *pool)
+{
+    const int64_t threads = ath_pool_threads(pool);
+    plan_blocks_want(j, threads, threads > 1 ? threads * TASKS_PER_THREAD : 1);
 }
 
 __attribute__((target("avx512f,avx512bf16")))
@@ -531,6 +538,24 @@ static void blocks_task(void *ctx, int32_t t, int32_t n)
             block_any(j, r0, p0, (int)R, (int)V);
         }
     }
+}
+
+/* Several matmuls of one x in one run (step C5): task t of the run is task
+ * t − start[i] of matmul i. */
+typedef struct {
+    job    *jobs;
+    int32_t n;
+    int32_t start[MAX_N + 1];
+} multi_blocks;
+
+__attribute__((target("avx512f,avx512bf16")))
+static void blocks_multi_task(void *ctx, int32_t t, int32_t n)
+{
+    const multi_blocks *mb = ctx;
+    int32_t i = 0;
+    while (t >= mb->start[i + 1])
+        i++;
+    blocks_task(&mb->jobs[i], t - mb->start[i], n);
 }
 
 /* Rows of x (fewer than TILE_MIN_ROWS) against blocks of 16 weight rows in
@@ -747,10 +772,44 @@ ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *mw, ath_t
     return ATH_OK;
 }
 
+#ifdef HAVE_TILES
+/* A bf16 prompt of at least BLOCKS_MIN_ROWS rows (step C5): every matmul of
+ * x in blocks, all in one run of the pool, the tasks shared out in
+ * proportion to each matmul's work. One start and one tail of the pool
+ * instead of one per matmul, and fewer tasks per matmul, each with several
+ * blocks of outputs, so that the next block's prefetch has a next block. */
+static bool run_blocks_n(job *jobs, int32_t n, ath_pool *pool, ath_arena *scratch)
+{
+    double total = 0;
+    for (int32_t i = 0; i < n; i++) {
+        job *j = &jobs[i];
+        j->panels = j->M / PANEL;
+        j->wp = j->wpk ? (void *)j->wpk : ath_arena_alloc(scratch, (size_t)(j->panels * j->kp * PANEL) * 4, 64);
+        if (!j->wp)
+            return false;
+        if (!j->wpk)
+            ath_pool_run(pool, tasks_for(j, pool, j->panels), pack_w_pairs_task, j);
+        total += (double)j->M * (double)j->K;
+    }
+    const int64_t threads = ath_pool_threads(pool), want = threads > 1 ? threads * TASKS_PER_THREAD : 1;
+    multi_blocks mb = {.jobs = jobs, .n = n};
+    for (int32_t i = 0; i < n; i++) {
+        job *j = &jobs[i];
+        int64_t share = (int64_t)((double)want * (double)j->M * (double)j->K / total + 0.5);
+        plan_blocks_want(j, threads, share < 1 ? 1 : share);
+        mb.start[i + 1] = mb.start[i] + (int32_t)(j->g_n * j->pg_n);
+    }
+    ath_pool_run(pool, mb.start[n], blocks_multi_task, &mb);
+    for (int32_t i = 0; i < n; i++)
+        if (jobs[i].M % 16)
+            one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
+    return true;
+}
+#endif
+
 ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *const *out, int32_t n,
                              ath_pool *pool, ath_arena *scratch)
 {
-    enum { MAX_N = 8 };
     if (n < 1 || n > MAX_N || !w || !out)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "ath_matmul_fast_n takes 1 to %d matmuls, not %d", MAX_N, n);
     job jobs[MAX_N];
@@ -767,6 +826,16 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_te
 #endif
     }
 #ifdef HAVE_TILES
+    bool blocks = scratch && n > 1 && ops_avx512_bf16();
+    for (int32_t i = 0; i < n && blocks; i++)
+        blocks = pairs_order(x, w[i].w) && jobs[i].N >= BLOCKS_MIN_ROWS && jobs[i].M >= PANEL;
+    if (blocks) {   /* a long prompt: every matmul in one run (step C5) */
+        const ath_arena_pos mark = ath_arena_mark(scratch);
+        const bool ran = run_blocks_n(jobs, n, pool, scratch);
+        ath_arena_reset(scratch, mark);
+        if (ran)
+            return ATH_OK;
+    }
     if (together && ops_avx512_bf16()) {   /* decode: every block of every matmul in one run */
         multi mu = {.jobs = jobs, .n = n};
         double work = 0;

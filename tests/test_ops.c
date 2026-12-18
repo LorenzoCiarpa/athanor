@@ -456,7 +456,7 @@ ATH_TEST(rows_fast_same_bits)
  * arguments are checked. */
 ATH_TEST(matmul_fast_n_same_bits)
 {
-    static const int64_t rows[] = {1, 3, 7, 20};
+    static const int64_t rows[] = {1, 3, 7, 20, 260};   /* 260: one run of blocks (step C5) */
     static const int64_t heights[] = {48, 16, 300, 33};
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t ri = 0; ri < ATH_ARRAY_LEN(rows); ri++)
