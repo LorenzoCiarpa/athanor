@@ -65,12 +65,37 @@ ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *
 ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *out, ath_pool *pool,
                            ath_arena *scratch);
 
+/* A matmul weight and, if it has one, its copy packed for the vector paths
+ * (step C4): the pairs of 16 rows interleaved, [M / 16][ceil(K / 2)][16]
+ * 32-bit pairs (k, k + 1), the high half zero past K; the layout the tiles
+ * path packs into scratch on every call, so a packed weight saves that, and
+ * decode streams it in order. A weight without pairs (NULL) is packed per
+ * call as before. */
+typedef struct {
+    const ath_tensor *w;       /* [M, K], the checkpoint layout */
+    const uint32_t   *pairs;   /* NULL, or the packed copy       */
+} ath_mm_weight;
+
+/* Bytes of w's packed copy, or 0 if w is not packed: only a bf16 [M, K]
+ * with M a multiple of 16, on a CPU with AVX512_BF16 (the packed copy
+ * serves the paths that need it). */
+size_t ath_matmul_pack_bytes(const ath_tensor *w);
+
+/* Write w's packed copy into dst (ath_matmul_pack_bytes(w) bytes, aligned to
+ * 64), on the threads of pool (NULL: the calling thread).
+ * ATH_ERR_INVALID_ARG if w is not packed or dst is not aligned. */
+ath_status ath_matmul_pack(const ath_tensor *w, void *dst, ath_pool *pool);
+
+/* ath_matmul_fast on a weight that may be packed: the same bits. */
+ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *out, ath_pool *pool,
+                             ath_arena *scratch);
+
 /* out[i] = x · w[i]ᵀ for i < n (n at most 8), each with the contract and the
  * bits of ath_matmul_fast. In a decode step (bf16, fewer than 8 rows, a CPU
  * with AVX512_BF16) the n matmuls run as one run of the pool, which saves
  * the pool's start and end per matmul; otherwise one after the other
- * (step C2). */
-ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_tensor *const *w, ath_tensor *const *out, int32_t n,
+ * (step C3). w[i] may be packed (step C4). */
+ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *const *out, int32_t n,
                              ath_pool *pool, ath_arena *scratch);
 
 /* ---- norm.c ---------------------------------------------------------------- */

@@ -9,6 +9,7 @@
 #define ATH_QWEN35_H
 
 #include "model/model.h"
+#include "ops/ops.h"
 
 typedef enum {
     ATH_QWEN35_GATED_DELTANET,   /* layer_types "linear_attention" */
@@ -54,6 +55,14 @@ typedef struct {
     ath_qwen35_mixer *mixer;      /* [n_layers], the layer schedule   */
 } ath_qwen35_config;
 
+/* The matmul weights of a layer, in ath_qwen35_layer.mm. */
+typedef enum {
+    ATH_QWEN35_MM_Q, ATH_QWEN35_MM_K, ATH_QWEN35_MM_V, ATH_QWEN35_MM_O,
+    ATH_QWEN35_MM_QKV, ATH_QWEN35_MM_Z, ATH_QWEN35_MM_A, ATH_QWEN35_MM_B, ATH_QWEN35_MM_OUT,
+    ATH_QWEN35_MM_GATE, ATH_QWEN35_MM_UP, ATH_QWEN35_MM_DOWN,
+    ATH_QWEN35_MM_COUNT
+} ath_qwen35_mm;
+
 /* The params of one decoder layer, by what the forward pass does with them,
  * and the indices of its state in m->states. weights.c fills the params while
  * binding, family.c the state indices. Entries a layer does not have are NULL
@@ -67,6 +76,10 @@ typedef struct {
     /* dense MLP */
     const ath_param *gate_proj, *up_proj, *down_proj;
     int32_t          kv, conv_state, recurrent;
+    /* The matmul weights for ath_matmul_fast_w, indexed by ath_qwen35_mm:
+     * the params' tensors (NULL where the layer has none), and their packed
+     * copies after prepare (step C4; NULL before). */
+    ath_mm_weight    mm[ATH_QWEN35_MM_COUNT];
 } ath_qwen35_layer;
 
 /* family_data of a qwen35 model. */
@@ -76,6 +89,7 @@ typedef struct {
     const ath_param  *embed;
     const ath_param  *norm;     /* final norm                                        */
     const ath_param  *head;     /* output projection: lm_head, or embed when tied    */
+    ath_mm_weight     head_mm;  /* head for ath_matmul_fast_w (step C4)               */
 } ath_qwen35_model;
 
 /* config.c */
@@ -92,6 +106,9 @@ ath_status ath_qwen35_config_parse(ath_qwen35_config *c, ath_arena *a, const ath
 ath_status ath_qwen35_bind(ath_model *m, ath_arena *a, ath_qwen35_model *q);
 
 /* forward.c: the family's forward (model.h, ath_family.forward). */
+/* family.c: the matmul weights' packed copies (the family's prepare). */
+ath_status ath_qwen35_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
+
 ath_status ath_qwen35_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                               ath_arena *scratch, ath_pool *pool);
 

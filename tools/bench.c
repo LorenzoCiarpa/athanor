@@ -501,6 +501,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
         b.pool_open = st == ATH_OK;
     }
     if (st == ATH_OK)
+        st = ath_model_prepare(&b.m, a, &b.pool);
+    if (st == ATH_OK)
         st = ath_state_init(&b.st, &b.m, act, (int32_t)ctx, a);
     if (st == ATH_OK && o.gen > 0 && o.n_depths > 0)
         st = ath_state_init(&b.snap, &b.m, act, (int32_t)ctx, a);

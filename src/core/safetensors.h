@@ -70,6 +70,11 @@ ath_status ath_safetensors_open_file(ath_safetensors *st, ath_arena *a, const ch
 /* Tensor by exact name, binary search; NULL if absent. */
 const ath_safetensors_entry *ath_safetensors_find(const ath_safetensors *st, const char *name);
 
+/* Drop the resident pages of t's bytes if t views a shard of st
+ * (ath_file_release; step C4): for a tensor copied elsewhere. Nothing
+ * happens for a tensor elsewhere. */
+void ath_safetensors_release(const ath_safetensors *st, const ath_tensor *t);
+
 /* Unmap every shard. Tensor views become invalid. */
 void ath_safetensors_close(ath_safetensors *st);
 

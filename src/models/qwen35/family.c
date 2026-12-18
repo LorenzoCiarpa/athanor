@@ -1,6 +1,7 @@
 /* family.c: the qwen35 entry of the family registry. load() parses the
  * config, fills the model's dimensions and layer schedule, binds the tensors
- * (weights.c) and declares the per-sequence state; forward() is in
+ * (weights.c) and declares the per-sequence state; prepare() packs the
+ * matmul weights for the CPU's vector paths (step C4); forward() is in
  * forward.c, the text functions in text.c. The Makefile lists this family
  * in FAMILIES.
  */
@@ -40,6 +41,21 @@ static ath_status declare_states(ath_model *m, ath_arena *a, ath_qwen35_model *q
     return ATH_OK;
 }
 
+/* The layer's matmul weights for ath_matmul_fast_w, not packed yet. */
+static void mm_weights(ath_qwen35_layer *L)
+{
+    const ath_param *p[ATH_QWEN35_MM_COUNT] = {
+        [ATH_QWEN35_MM_Q] = L->q_proj,       [ATH_QWEN35_MM_K] = L->k_proj,
+        [ATH_QWEN35_MM_V] = L->v_proj,       [ATH_QWEN35_MM_O] = L->o_proj,
+        [ATH_QWEN35_MM_QKV] = L->qkv_proj,   [ATH_QWEN35_MM_Z] = L->z_proj,
+        [ATH_QWEN35_MM_A] = L->a_proj,       [ATH_QWEN35_MM_B] = L->b_proj,
+        [ATH_QWEN35_MM_OUT] = L->out_proj,   [ATH_QWEN35_MM_GATE] = L->gate_proj,
+        [ATH_QWEN35_MM_UP] = L->up_proj,     [ATH_QWEN35_MM_DOWN] = L->down_proj,
+    };
+    for (int i = 0; i < ATH_QWEN35_MM_COUNT; i++)
+        L->mm[i] = (ath_mm_weight){.w = p[i] ? &p[i]->t : NULL};
+}
+
 static ath_status load(ath_model *m, ath_arena *a)
 {
     ath_qwen35_model *q = ath_arena_zalloc(a, sizeof *q, _Alignof(ath_qwen35_model));
@@ -67,7 +83,41 @@ static ath_status load(ath_model *m, ath_arena *a)
         q->layer[i].kv = q->layer[i].conv_state = q->layer[i].recurrent = -1;
     }
     ATH_CHECK(ath_qwen35_bind(m, a, q));
+    for (int32_t i = 0; i < c->n_layers; i++)
+        mm_weights(&q->layer[i]);
+    q->head_mm = (ath_mm_weight){.w = &q->head->t};
     return declare_states(m, a, q);
+}
+
+/* Pack one matmul weight if the matmul has a packed layout for it, then let
+ * the checkpoint's pages of it go: only the embedding and the scalar paths
+ * read them again, from the file. */
+static ath_status pack(const ath_model *m, ath_mm_weight *mw, ath_arena *a, ath_pool *pool)
+{
+    const size_t n = mw->w ? ath_matmul_pack_bytes(mw->w) : 0;
+    if (!n || mw->pairs)
+        return ATH_OK;
+    void *d = ath_arena_alloc(a, n, 64);
+    if (!d)
+        return ATH_ERR_NOMEM;
+    ATH_CHECK(ath_matmul_pack(mw->w, d, pool));
+    mw->pairs = d;
+    ath_safetensors_release(&m->ckpt, mw->w);
+    return ATH_OK;
+}
+
+/* Every dense matmul weight and the output head packed once (step C4): a
+ * prompt then skips packing them on every call, and decode reads each panel
+ * of 16 outputs as one stream. About the size of the weights (1.5 GB for
+ * Qwen3.5-0.8B); the checkpoint stays mapped, its pages of the packed
+ * weights released, for the embedding and the scalar paths. */
+ath_status ath_qwen35_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
+{
+    ath_qwen35_model *q = m->family_data;
+    for (int32_t l = 0; l < q->c.n_layers; l++)
+        for (int i = 0; i < ATH_QWEN35_MM_COUNT; i++)
+            ATH_CHECK(pack(m, &q->layer[l].mm[i], a, pool));
+    return pack(m, &q->head_mm, a, pool);
 }
 
 const ath_family ath_family_qwen35 = {
@@ -75,6 +125,7 @@ const ath_family ath_family_qwen35 = {
     .match = ath_qwen35_match,
     .load = load,
     .forward = ath_qwen35_forward,
+    .prepare = ath_qwen35_prepare,
     .pretokenize_regex = ath_qwen35_pretokenize_regex,
     .pretokenize = ath_qwen35_pretokenize,
     .chat = ath_qwen35_chat,

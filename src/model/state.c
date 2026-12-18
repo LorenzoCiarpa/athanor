@@ -152,6 +152,13 @@ static ath_status check_logits(const ath_model *m, const ath_batch *b)
     return ATH_OK;
 }
 
+ath_status ath_model_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
+{
+    if (!m || !m->family || !a)
+        return bad(ATH_ERR_INVALID_ARG, "missing model or arena");
+    return m->family->prepare ? m->family->prepare(m, a, pool) : ATH_OK;
+}
+
 ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                              ath_arena *scratch, ath_pool *pool)
 {

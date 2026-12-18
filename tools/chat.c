@@ -513,6 +513,8 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
         st = ath_state_init(&s->snap, &s->m, act, o.ctx, a);
     if (st == ATH_OK)
         st = ath_pool_init(&s->pool, o.threads, a);
+    if (st == ATH_OK && (st = ath_model_prepare(&s->m, a, &s->pool)) != ATH_OK)
+        ath_pool_free(&s->pool);
     if (st == ATH_OK) {
         ath_tokens_init(&s->seen, a);
         s->eos[0] = ath_tokenizer_added(&s->tok, "<|im_end|>");

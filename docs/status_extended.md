@@ -1130,6 +1130,25 @@ What was implemented:
 - In place, 4 blocks per task ran slower than 1 (100 ms against 39 for a 512-token prompt): a group's rows are 256 bytes every 512 in the state, and two cores writing the two halves of the same rows at once slowed each other; with the halves of a head kept apart in time it took 26 ms. A private copy of the group's rows (32 KiB at dk = 128, contiguous in L1) removes both effects: 17 ms. Measured with temporary switches, then removed.
 - Decode (fewer than 8 tokens) keeps C2's tasks of one block in place: a copy would add two passes over the state per token. dk above 128 too (the copy's buffer is on the stack).
 
+#### C4.4 Weights packed once
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/ops.h`, `src/ops/matmul.c` | Changed | `ath_mm_weight`, `ath_matmul_pack_bytes`, `ath_matmul_pack`, `ath_matmul_fast_w`; `ath_matmul_fast_n` takes `ath_mm_weight`; `pairs_rows_packed`, the decode path on a packed weight; the tiles path skips packing a packed weight |
+| `src/model/model.h`, `src/model/state.c` | Changed | the family's optional `prepare`; `ath_model_prepare` |
+| `src/models/qwen35/qwen35.h`, `family.c`, `forward.c` | Changed | `ath_qwen35_mm` and `ath_qwen35_layer.mm`, `head_mm`; `ath_qwen35_prepare` packs them; the forward pass calls `ath_matmul_fast_w` and `ath_matmul_fast_n` on them |
+| `src/core/file.{h,c}`, `src/core/safetensors.{h,c}` | Changed | `ath_file_release`, `ath_safetensors_release`: `madvise(MADV_DONTNEED)` on a packed weight's pages of the private, read-only mapping |
+| `tools/bench.c`, `tools/chat.c` | Changed | call `ath_model_prepare` after starting the pool |
+| `tests/test_ops.c` | Changed | `matmul_packed_same_bits` (decode and prompt rows, K odd and even, with and without pool and scratch, weights that are not packed, argument checks); `matmul_fast_n_same_bits` with packed weights |
+| `tests/test_forward.c` | Changed | `forward_prepared`: a prepared tiny model gives the same logits and state |
+
+What was implemented:
+
+- The packed layout is the one the tiles path packed into scratch on every call: per panel of 16 weight rows, the 32-bit pairs (k, k + 1) of the 16 rows interleaved, `[ceil(K / 2)][16]`, the high half zero past K. Only bf16 weights with M a multiple of 16, on a CPU with AVX512_BF16; others keep the per-call path.
+- Decode on a packed weight reads one 64-byte line per pair (pair p of 16 outputs), so the panel is one stream and no transposes are needed; the next panel is prefetched into L2 a share per 16 pairs, as before.
+- Packing happens in `ath_model_prepare`, not in `load`: `inspect` and the tests that only open the model do not pay 1.5 GB and a second or so; `chat` and `bench` call it. After each weight is packed, its pages in the checkpoint's mapping are released; the embedding (the tied head) and the scalar paths read them again from the file if needed.
+- The forward tests without `prepare` run the per-call path, so both paths stay covered.
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

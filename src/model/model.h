@@ -292,6 +292,12 @@ struct ath_family {
      * yet. */
     ath_status (*forward)(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                           ath_arena *scratch, ath_pool *pool);
+    /* Optional (step C4): get the loaded model ready for fast forward passes
+     * on this machine, such as weights repacked for the CPU's vector paths,
+     * allocated in a, on the threads of pool. Never changes a result: a
+     * forward pass gives the same bits with or without it. NULL if the
+     * family has nothing to prepare. */
+    ath_status (*prepare)(ath_model *m, ath_arena *a, ath_pool *pool);
 
     /* ---- text (step 5); NULL if the family has none ---- */
 
@@ -352,6 +358,13 @@ void ath_state_reset(ath_state *s, const ath_model *m);
  * rolled back. ATH_ERR_INVALID_ARG if the two states differ in dtype or
  * capacity. */
 ath_status ath_state_copy(ath_state *dst, const ath_state *src, const ath_model *m);
+
+/* Get m ready for fast forward passes (the family's prepare; nothing if it
+ * has none), allocating in a (the arena m was opened with, or one that lives
+ * as long) on the threads of pool. Results are the same bits with or without
+ * it; tools that run the model call it once after ath_model_open, tools that
+ * only read it (inspect) do not. */
+ath_status ath_model_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
 
 /* Run one batch through the model. Checks the arguments (ATH_ERR_INVALID_ARG,
  * ATH_ERR_TYPE; ATH_ERR_RANGE for a token id outside the vocabulary or a

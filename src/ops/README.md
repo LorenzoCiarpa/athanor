@@ -20,7 +20,7 @@ tests/test_ops.c  ref vs golden data; GPU vs ref; fast vs ref
 | `par.h`, `par.c` (step C2) | private: `ops_par_rows`, an op's rows in ranges on the threads of a pool |
 | `simd.h`, `simd.c` (step C2) | private: the CPU checks (`ops_avx512`, `ops_avx512_bf16`, `ops_fma`), `ops_expf` and `ops_expf16`, 16-lane loads and stores of f32 and bf16 |
 | `embed.c` | `ath_embed_ref` |
-| `matmul.c` | `ath_matmul_ref`: `x · wᵀ` against a weight in checkpoint layout `[M, K]`, in the order of the bf16 dot product for bf16 × bf16 (step C2, below); `ath_matmul_fast` (step 4, below) |
+| `matmul.c` | `ath_matmul_ref`: `x · wᵀ` against a weight in checkpoint layout `[M, K]`, in the order of the bf16 dot product for bf16 × bf16 (step C2, below); `ath_matmul_fast` (step 4, below); `ath_mm_weight`, `ath_matmul_pack_bytes`, `ath_matmul_pack`, `ath_matmul_fast_w` (a weight packed once, step C4) |
 | `norm.c` | `ath_rmsnorm_ref` (plain or zero-centered: `w_offset` 0 or 1), `ath_rmsnorm_gated_ref` (SiLU gate), `ath_l2norm_ref` |
 | `rope.c` | `ath_rope_ref`: rotate-half on the first `rope_dim` dimensions of each head |
 | `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` |
@@ -82,7 +82,7 @@ The rule stays the one of step 4: a fast path gives its reference's bits, with a
 | Path | Used when | What a register holds |
 | --- | --- | --- |
 | matmul, bf16 tiles | x and w bf16, AVX512_BF16, at least 8 rows, a scratch arena | 16 outputs of one row; one VDPBF16PS per row and pair of k, on x and the weights packed as 32-bit pairs `[pairs][16]` in scratch |
-| matmul, bf16 rows | x and w bf16, AVX512_BF16, fewer than 8 rows (decode) | 16 outputs of one row, from 16 weight rows × 16 pairs transposed in registers; the next 32 KB block prefetched into L2 |
+| matmul, bf16 rows | x and w bf16, AVX512_BF16, fewer than 8 rows (decode) | 16 outputs of one row, from 16 weight rows × 16 pairs transposed in registers; the next 32 KB block prefetched into L2. On a packed weight (step C4) one load per pair, the panel read as one stream |
 | matmul, fp32 tiles | x or w f32, AVX-512, at least 8 rows, a scratch arena | 16 outputs of one row; multiply by a broadcast of x, then add |
 | attention, prefill | AVX-512, at least 16 queries, a scratch arena | 16 queries; score tiles of 16 keys, keys and values converted to fp32 once per call; the scaled scores kept per thread (`ath_pool_self`); exp on 16 lanes |
 | attention, decode (step C3) | AVX-512, fewer than 16 queries, d and dv multiples of 16, a scratch arena | 16 keys, from 16 key rows transposed in registers. Three runs: scores per KV head and 256 keys for every query head of the group, the softmax per pair, the weighted values per KV head and 16 dimensions, so a KV head's keys and values are read once for its group |
@@ -91,7 +91,7 @@ The rule stays the one of step 4: a fast path gives its reference's bits, with a
 
 - The paths are chosen at run time (`simd.h`); the build has no `-march`. `ATH_NO_AVX512=1` turns them off (the tests use it to check the scalar paths).
 - Without AVX512_BF16 a bf16 × bf16 matmul runs `dot_pairs`, the order in scalar C, the same bits.
-- The packing of the tiles lives in the scratch arena for one call: the weights keep the checkpoint layout.
+- The packing of the tiles lives in the scratch arena for one call: the weights keep the checkpoint layout. Since step C4 a weight can be packed once (`ath_matmul_pack`, the layout `[M / 16][ceil(K / 2)][16]` of 32-bit pairs that the tiles path packs per call); `ath_matmul_fast_w` and `ath_matmul_fast_n` then skip that packing in prompts and read the panels in order in decode. The bits are the same: the packed layout only moves the same pairs, and the zero high half of the last pair for K odd adds a zero product, as `dot_pairs` does.
 - `tests/test_ops.c` checks every path against its reference (`*_fast_same_bits`, `expf_same_bits`); `tests/test_golden.c` runs the matmul records through both the rows and the tiles path.
 
 At 8192 tokens the prefill went from 40.6 to 1480 tokens/s, against llama.cpp's 1257 in the same session (report `docs/results/2026-12-17-c2-cpu-compare/`).

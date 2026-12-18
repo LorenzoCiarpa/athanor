@@ -521,3 +521,11 @@ void ath_safetensors_close(ath_safetensors *st)
     for (uint32_t s = 0; s < st->n_shards; s++)
         ath_file_close(&st->shards[s].file);
 }
+
+void ath_safetensors_release(const ath_safetensors *st, const ath_tensor *t)
+{
+    if (!st || !t || !t->data || !ath_tensor_is_contiguous(t))
+        return;
+    for (uint32_t i = 0; i < st->n_shards; i++)
+        ath_file_release(&st->shards[i].file, t->data, ath_tensor_nbytes(t));
+}

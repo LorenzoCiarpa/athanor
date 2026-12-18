@@ -303,6 +303,37 @@ static void check_pieces(ath_test *t_, ath_dtype act)
 ATH_TEST(forward_pieces_bf16) { check_pieces(t_, ATH_DTYPE_BF16); }
 ATH_TEST(forward_pieces_f32) { check_pieces(t_, ATH_DTYPE_F32); }
 
+/* ath_model_prepare (step C4) changes no bit: the tiny model's packable
+ * weights (16 or 32 rows) packed, the same logits and state as before, on a
+ * pool or not; and preparing twice is harmless. */
+ATH_TEST(forward_prepared)
+{
+    tiny_model t;
+    ATH_REQUIRE_OK(tiny_open(&t, &DENSE, 5));
+    ath_model *m = &t.m;
+    ath_arena scratch;
+    ath_arena_init(&scratch, 0);
+    ath_pool pool;
+    ATH_REQUIRE_OK(ath_pool_init(&pool, 3, &t.a));
+
+    static const int whole[] = {NTOK}, split[] = {5, 1, 6};
+    float before[NTOK * V], after[NTOK * V], after_split[NTOK * V];
+    ath_state s0, s1, s2;
+    ATH_REQUIRE_OK(run_pieces(m, ATH_DTYPE_BF16, whole, 1, &t.a, &scratch, &s0, before));
+    ATH_EXPECT_OK(ath_model_prepare(m, &t.a, &pool));
+    ATH_EXPECT_OK(ath_model_prepare(m, &t.a, NULL));
+    ATH_REQUIRE_OK(run_pieces(m, ATH_DTYPE_BF16, whole, 1, &t.a, &scratch, &s1, after));
+    ATH_REQUIRE_OK(run_pieces(m, ATH_DTYPE_BF16, split, 3, &t.a, &scratch, &s2, after_split));
+    ATH_EXPECT(memcmp(before, after, sizeof before) == 0);
+    ATH_EXPECT(memcmp(before, after_split, sizeof before) == 0);
+    ATH_EXPECT(same_state(&s0, &s1, m));
+    ATH_EXPECT(same_state(&s0, &s2, m));
+    ATH_EXPECT_STATUS(ath_model_prepare(NULL, &t.a, NULL), ATH_ERR_INVALID_ARG);
+    ath_pool_free(&pool);
+    ath_arena_free(&scratch);
+    tiny_close(&t);
+}
+
 /* ---- hooks --------------------------------------------------------------------------- */
 
 typedef struct {
@@ -813,6 +844,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(forward_rejects),
     ATH_TEST_ENTRY(forward_pieces_bf16),
     ATH_TEST_ENTRY(forward_pieces_f32),
+    ATH_TEST_ENTRY(forward_prepared),
     ATH_TEST_ENTRY(forward_hooks),
     ATH_TEST_ENTRY(real_state_specs),
     ATH_TEST_ENTRY(forward_golden),

@@ -132,7 +132,7 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     ATH_CHECK(tmp(f, &k, act, 2, T, nkv * hd, 0));
     ATH_CHECK(view(&v_new, &v_flat, 2, T, nkv * hd, 0));
     {
-        const ath_tensor *w[3] = {&L->q_proj->t, &L->k_proj->t, &L->v_proj->t};
+        const ath_mm_weight w[3] = {L->mm[ATH_QWEN35_MM_Q], L->mm[ATH_QWEN35_MM_K], L->mm[ATH_QWEN35_MM_V]};
         ath_tensor *o[3] = {&qg, &k, &v_flat};
         OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 3, f->pool, f->a));
     }
@@ -165,7 +165,7 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     ATH_CHECK(view(&gate, &gate_flat, 2, T, nh * hd, 0));
     ATH_CHECK(tmp(f, &og, act, 2, T, nh * hd, 0));
     OP(f, ATH_PROF_ELEMENTWISE, ath_sigmoid_mul_fast(&o_flat, &gate_flat, &og, f->pool));
-    OP(f, ATH_PROF_MATMUL, ath_matmul_fast(&og, &L->o_proj->t, out, f->pool, f->a));
+    OP(f, ATH_PROF_MATMUL, ath_matmul_fast_w(&og, &L->mm[ATH_QWEN35_MM_O], out, f->pool, f->a));
     return ATH_OK;
 }
 
@@ -187,7 +187,8 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     ATH_CHECK(tmp(f, &a, act, 2, T, nv, 0));
     ATH_CHECK(tmp(f, &b, act, 2, T, nv, 0));
     {
-        const ath_tensor *w[4] = {&L->qkv_proj->t, &L->z_proj->t, &L->a_proj->t, &L->b_proj->t};
+        const ath_mm_weight w[4] = {L->mm[ATH_QWEN35_MM_QKV], L->mm[ATH_QWEN35_MM_Z], L->mm[ATH_QWEN35_MM_A],
+                                    L->mm[ATH_QWEN35_MM_B]};
         ath_tensor *o[4] = {&qkv, &z, &a, &b};
         OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 4, f->pool, f->a));
     }
@@ -229,7 +230,7 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     ATH_CHECK(tmp(f, &on, act, 2, T * nv, dv, 0));
     OP(f, ATH_PROF_NORM, ath_rmsnorm_gated_fast(&o_rows, &z_rows, &L->norm->t, f->eps, &on, f->pool));
     ATH_CHECK(view(&on, &on_flat, 2, T, value_dim, 0));
-    OP(f, ATH_PROF_MATMUL, ath_matmul_fast(&on_flat, &L->out_proj->t, out, f->pool, f->a));
+    OP(f, ATH_PROF_MATMUL, ath_matmul_fast_w(&on_flat, &L->mm[ATH_QWEN35_MM_OUT], out, f->pool, f->a));
     return ATH_OK;
 }
 
@@ -242,12 +243,12 @@ static ath_status mlp(fwd *f, const ath_qwen35_layer *L, const ath_tensor *xn, a
     ATH_CHECK(tmp(f, &up, f->act, 2, T, I, 0));
     ATH_CHECK(tmp(f, &h, f->act, 2, T, I, 0));
     {
-        const ath_tensor *w[2] = {&L->gate_proj->t, &L->up_proj->t};
+        const ath_mm_weight w[2] = {L->mm[ATH_QWEN35_MM_GATE], L->mm[ATH_QWEN35_MM_UP]};
         ath_tensor *o[2] = {&gate, &up};
         OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 2, f->pool, f->a));
     }
     OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&gate, &up, &h, f->pool));
-    OP(f, ATH_PROF_MATMUL, ath_matmul_fast(&h, &L->down_proj->t, out, f->pool, f->a));
+    OP(f, ATH_PROF_MATMUL, ath_matmul_fast_w(&h, &L->mm[ATH_QWEN35_MM_DOWN], out, f->pool, f->a));
     return ATH_OK;
 }
 
@@ -318,6 +319,6 @@ ath_status ath_qwen35_forward(const ath_model *m, const ath_batch *b, ath_state 
         ATH_CHECK(ath_tensor_slice(&x, 0, T - 1, 1, &rows));
     ATH_CHECK(tmp(&f, &xn, f.act, 2, rows.shape[0], H, 0));
     OP(&f, ATH_PROF_NORM, ath_rmsnorm_fast(&rows, &q->norm->t, 1.0f, f.eps, &xn, f.pool));
-    OP(&f, ATH_PROF_HEAD, ath_matmul_fast(&xn, &q->head->t, b->logits, f.pool, f.a));
+    OP(&f, ATH_PROF_HEAD, ath_matmul_fast_w(&xn, &q->head_mm, b->logits, f.pool, f.a));
     return ATH_OK;
 }

@@ -27,6 +27,13 @@ typedef struct {
  * a regular file, ATH_ERR_IO or ATH_ERR_NOMEM otherwise. */
 ath_status ath_file_open(ath_file *f, const char *path);
 
+/* Let the kernel drop the pages of f's mapping that lie wholly inside
+ * [p, p + n) (step C4). The mapping is private and read-only, so nothing is
+ * lost: a page touched again is read again from the file. For data that has
+ * been copied elsewhere and will rarely be read here; it lowers the
+ * process's resident memory. Ranges outside the mapping are ignored. */
+void ath_file_release(const ath_file *f, const void *p, size_t n);
+
 /* Read exactly n bytes at offset off into dst. ATH_ERR_RANGE if the range
  * extends past the end of the file. Retries short reads and EINTR. */
 ath_status ath_file_pread(const ath_file *f, void *dst, size_t n, uint64_t off);

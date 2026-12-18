@@ -239,6 +239,7 @@ typedef struct {
     int64_t           kp;          /* pairs tiles: ceil(K / 2) pairs                   */
     void             *xp;          /* tiles paths: x packed                            */
     void             *wp;          /* tiles paths: weights packed                      */
+    const uint32_t   *wpk;         /* the weight's packed copy (step C4), or NULL      */
 } job;
 
 /* Tasks for `units` units of work on pool: several per thread, at most one
@@ -559,10 +560,47 @@ static void pairs_rows(const job *j, int64_t b0, int64_t b1)
     }
 }
 
+/* The rows path on a packed weight (step C4): block b is panel b, its kp
+ * pairs of 16 outputs in order, so a register load is pair p of the 16
+ * outputs, without transposes, and the panel is one stream. The last pair's
+ * high half is zero past K: dp_step on it adds a zero product, as dot_pairs
+ * does. */
+__attribute__((target("avx512f,avx512bf16")))
+static void pairs_rows_packed(const job *j, int64_t b0, int64_t b1)
+{
+    const int64_t K = j->K, M = j->M, N = j->N, kp = j->kp;
+    const uint16_t *x = j->x->data;
+    for (int64_t b = b0; b < b1; b++) {
+        const uint32_t *w = j->wpk + b * kp * 16;
+        __m512 acc[TILE_MIN_ROWS];
+        for (int64_t r = 0; r < N; r++)
+            acc[r] = _mm512_setzero_ps();
+        /* the next panel, a share per 16 pairs, as pairs_rows prefetches */
+        const char *next = (const char *)(w + kp * 16);
+        const int64_t steps = (kp + 15) / 16, per = (kp + steps - 1) / steps;
+        for (int64_t p0 = 0; p0 < kp; p0 += 16) {
+            const int64_t l0 = (p0 / 16) * per;
+            for (int64_t l = l0; l < l0 + per && l < kp && b + 1 < b1; l++)
+                _mm_prefetch(next + l * 64, _MM_HINT_T1);
+            const int64_t pe = p0 + 16 < kp ? p0 + 16 : kp;
+            for (int64_t p = p0; p < pe; p++) {
+                const __m512bh wv = (__m512bh)_mm512_load_si512(w + p * 16);
+                for (int64_t r = 0; r < N; r++)
+                    acc[r] = _mm512_dpbf16_ps(acc[r], wv, (__m512bh)_mm512_set1_epi32((int)pair_at(x + r * K, 2 * p, K)));
+            }
+        }
+        for (int64_t r = 0; r < N; r++)
+            ops_store16(j->out, r * M + b * 16, acc[r]);
+    }
+}
+
 static void pairs_rows_task(void *ctx, int32_t t, int32_t n)
 {
     const job *j = ctx;
-    pairs_rows(j, j->blocks * t / n, j->blocks * (t + 1) / n);
+    if (j->wpk)
+        pairs_rows_packed(j, j->blocks * t / n, j->blocks * (t + 1) / n);
+    else
+        pairs_rows(j, j->blocks * t / n, j->blocks * (t + 1) / n);
 }
 
 /* Several matmuls in one run: the blocks of all of them, numbered in order,
@@ -581,7 +619,10 @@ static void pairs_rows_multi_task(void *ctx, int32_t t, int32_t n)
         const job *j = &mu->jobs[i];
         if (u0 < base + j->blocks) {
             const int64_t e = u1 < base + j->blocks ? u1 : base + j->blocks;
-            pairs_rows(j, u0 - base, e - base);
+            if (j->wpk)
+                pairs_rows_packed(j, u0 - base, e - base);
+            else
+                pairs_rows(j, u0 - base, e - base);
             u0 = e;
         }
         base += j->blocks;
@@ -594,6 +635,9 @@ static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
     const bool pairs = pairs_order(j->x, j->w);
     if ((pairs ? !ops_avx512_bf16() : !ops_avx512()) || j->M < PANEL)
         return false;
+    j->kp = (j->K + 1) / 2;
+    if (!pairs)
+        j->wpk = NULL;
     if (pairs && j->N < TILE_MIN_ROWS) {   /* decode and short prompts */
         j->blocks = j->M / 16;
         ath_pool_run(pool, tasks_for(j, pool, j->blocks), pairs_rows_task, j);
@@ -602,15 +646,15 @@ static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
             return false;
         j->tiles = (j->N + TILE - 1) / TILE;
         j->panels = j->M / PANEL;
-        j->kp = (j->K + 1) / 2;
         const int64_t steps = pairs ? j->kp : j->K;   /* 4-byte values per row of a packed tile */
         j->xp = ath_arena_alloc(scratch, (size_t)(j->tiles * steps * TILE) * 4, 64);
-        j->wp = ath_arena_alloc(scratch, (size_t)(j->panels * steps * PANEL) * 4, 64);
+        j->wp = j->wpk ? (void *)j->wpk : ath_arena_alloc(scratch, (size_t)(j->panels * steps * PANEL) * 4, 64);
         if (!j->xp || !j->wp)
             return false;
         plan_groups(j, pool, steps * TILE * 4);
         ath_pool_run(pool, tasks_for(j, pool, j->tiles), pairs ? pack_x_pairs_task : pack_x_task, j);
-        ath_pool_run(pool, tasks_for(j, pool, j->panels), pairs ? pack_w_pairs_task : pack_w_task, j);
+        if (!j->wpk)
+            ath_pool_run(pool, tasks_for(j, pool, j->panels), pairs ? pack_w_pairs_task : pack_w_task, j);
         ath_pool_run(pool, (int32_t)(j->groups * j->pgroups), pairs ? pairs_tiles_task : tiles_task, j);
     }
     if (j->M % 16)   /* the outputs past the last whole block of 16 */
@@ -619,11 +663,29 @@ static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
 }
 #endif
 
+/* A packed copy usable for w: the one given, if w is packed at all. */
+static const uint32_t *usable_pairs(const ath_mm_weight *mw)
+{
+    return mw->pairs && ath_matmul_pack_bytes(mw->w) ? mw->pairs : NULL;
+}
+
 ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *out, ath_pool *pool,
                            ath_arena *scratch)
 {
+    return ath_matmul_fast_w(x, &(ath_mm_weight){.w = w}, out, pool, scratch);
+}
+
+ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *mw, ath_tensor *out, ath_pool *pool,
+                             ath_arena *scratch)
+{
+    if (!mw)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "missing weight");
+    const ath_tensor *w = mw->w;
     job j = {.x = x, .w = w, .out = out};
     ATH_CHECK(check(x, w, out, &j.N, &j.M, &j.K));
+#ifdef HAVE_TILES
+    j.wpk = usable_pairs(mw);
+#endif
 #ifdef HAVE_TILES
     const ath_arena_pos mark = scratch ? ath_arena_mark(scratch) : (ath_arena_pos){0};
     const bool ran = run_vector(&j, pool, scratch);
@@ -637,19 +699,21 @@ ath_status ath_matmul_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor 
     return ATH_OK;
 }
 
-ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_tensor *const *w, ath_tensor *const *out, int32_t n,
+ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *const *out, int32_t n,
                              ath_pool *pool, ath_arena *scratch)
 {
     enum { MAX_N = 8 };
-    if (n < 1 || n > MAX_N)
+    if (n < 1 || n > MAX_N || !w || !out)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "ath_matmul_fast_n takes 1 to %d matmuls, not %d", MAX_N, n);
     job jobs[MAX_N];
     bool together = true;
     for (int32_t i = 0; i < n; i++) {
-        jobs[i] = (job){.x = x, .w = w[i], .out = out[i]};
-        ATH_CHECK(check(x, w[i], out[i], &jobs[i].N, &jobs[i].M, &jobs[i].K));
+        jobs[i] = (job){.x = x, .w = w[i].w, .out = out[i]};
+        ATH_CHECK(check(x, w[i].w, out[i], &jobs[i].N, &jobs[i].M, &jobs[i].K));
 #ifdef HAVE_TILES
-        together = together && pairs_order(x, w[i]) && jobs[i].N < TILE_MIN_ROWS && jobs[i].M >= PANEL;
+        jobs[i].wpk = usable_pairs(&w[i]);
+        jobs[i].kp = (jobs[i].K + 1) / 2;
+        together = together && pairs_order(x, w[i].w) && jobs[i].N < TILE_MIN_ROWS && jobs[i].M >= PANEL;
 #else
         together = false;
 #endif
@@ -674,6 +738,38 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_tensor *const *w, at
     }
 #endif
     for (int32_t i = 0; i < n; i++)
-        ATH_CHECK(ath_matmul_fast(x, w[i], out[i], pool, scratch));
+        ATH_CHECK(ath_matmul_fast_w(x, &w[i], out[i], pool, scratch));
+    return ATH_OK;
+}
+
+/* ---- packed weights (step C4) -------------------------------------------------- */
+
+size_t ath_matmul_pack_bytes(const ath_tensor *w)
+{
+#ifdef HAVE_TILES
+    if (!w || w->dtype != ATH_DTYPE_BF16 || w->ndim != 2 || !ath_tensor_is_contiguous(w) || w->shape[0] < 16 ||
+        w->shape[0] % 16 || w->shape[1] < 1 || !ops_avx512_bf16())
+        return 0;
+    return (size_t)(w->shape[0] / 16) * (size_t)((w->shape[1] + 1) / 2) * 16 * 4;
+#else
+    (void)w;
+    return 0;
+#endif
+}
+
+ath_status ath_matmul_pack(const ath_tensor *w, void *dst, ath_pool *pool)
+{
+    if (!ath_matmul_pack_bytes(w) || !dst || (uintptr_t)dst % 64)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "ath_matmul_pack: w is not packed (bf16 [M, K], M a multiple of "
+                                                 "16, AVX512_BF16) or dst is not aligned to 64 bytes");
+#ifdef HAVE_TILES
+    job j = {.w = w, .M = w->shape[0], .K = w->shape[1], .wp = dst};
+    j.kp = (j.K + 1) / 2;
+    j.panels = j.M / PANEL;
+    j.N = TILE;   /* for tasks_for's threshold: packing is worth the pool */
+    ath_pool_run(pool, tasks_for(&j, pool, j.panels), pack_w_pairs_task, &j);
+#else
+    (void)pool;
+#endif
     return ATH_OK;
 }
