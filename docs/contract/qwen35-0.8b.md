@@ -269,6 +269,8 @@ logits = rmsnorm(x, norm) · lm_headᵀ                   the guess at the token
 
 The head's cache holds one row per position of the sequence: athanor runs it over every prompt position (with the next prompt token) and over every position decoding keeps, as vLLM's drafter does. In athanor: `ath_model_draft` (model.h), `ath_qwen35_draft` (forward.c); the state adds the head's KV cache (`ATH_STATE_KV`, layer 24) and its input waiting for the next token (`ATH_STATE_HIDDEN`, `hidden_size` elements). On the `cpu-only` line the guess can score part of the vocabulary: the ids [0, n) and given ids from n up, each logit with the bits of the whole head's (step C6.5).
 
+A guess one token further (step C7, chains): a row at the next position with the guess as its token and, as its hidden row, the head's own last row after its final norm (the input of `lm_head`), as vLLM feeds the drafter's output back (`target_dependent_ar/speculator.py`).
+
 The guess never decides a token, only how many tokens a pass keeps (`src/infer/spec.h`), so its arithmetic follows the main layers' code without a tolerance of its own. **Verified** by its effect: on a story prompt, greedy, the main model's next token equals the guess at 58 % of the passes, as on `main` (step 13); on chat prompts 53 % to 90 % (code and JSON highest); and speculative decoding gives plain decoding's tokens, bit for bit (`tests/test_spec.c`).
 
 ## Tokenizer (step 5)

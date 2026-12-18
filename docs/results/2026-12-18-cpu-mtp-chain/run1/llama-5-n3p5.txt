@@ -1,0 +1,64 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b1-5220a2d
+model      : models/Qwen3.5-0.8B-bf16.gguf
+ftype      : BF16
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Scrivi una lettera formale per chiedere un appuntamento al medico.
+Ecco una bozza formale e professionale per una lettera di richiesta di appuntamento. Puoi copiare e incollare questo testo, sostituendo i paragoni tra parentesi quadre con i tuoi dati specifici.
+
+***
+
+**Oggetto: Richiesta appuntamento medico – [Tuo Nome e Cognome]**
+
+[Il Nome del tuo Indirizzo]
+[Il tuo Numero di Telefono]
+[Il tuo Email]
+[Il tuo Numero di Corriere Email]
+
+[Data]
+
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome del tuo Indirizzo]
+
+**[Il tuo Nome e Cognome]**
+**[Il tuo Indirizzo]**
+**[Il tuo Numero di Telefono]**
+**[Il tuo Email]**
+**[Il tuo Numero di Corriere Email]**
+
+**[Data]**
+
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome del tuo Indirizzo]
+**Ala:** [Nome
+
+[ Prompt: 403,7 t/s | Generation: 43,7 t/s ]
+
+
+Exiting...

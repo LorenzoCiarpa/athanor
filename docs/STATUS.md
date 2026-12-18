@@ -6,15 +6,15 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C7: more tokens per pass** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c7-cpu-mtp-chain`, from `c6-cpu-mtp`, at the maintainer's request (C7.1 and C7.2 of the preview).
+**Step C7: more tokens per pass** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c7-cpu-mtp-chain`, from `c6-cpu-mtp`, at the maintainer's request (C7.1 and C7.2 of the preview). **Done 2026-12-18** (committed locally, not pushed).
 
 Goal: more of the tokens of a pass kept, with plain decoding's tokens. At the end of step C6 a pass of the main model costs about 27 ms and yields 1.5 tokens on prose and 1.9 on code; after a second rejection in a row a pass yields nothing new (a rerun), and a pass verifies one guess only.
 
 ### Tasks
 
-- [ ] **C7.1 No reruns.** A pass of a few tokens can leave the convolution and recurrent states after each of its tokens (`ath_batch.steps`); a rejection restores the state after the last token kept, so one token is always pending and a pass never runs only tokens already chosen.
-- [ ] **C7.2 Chained guesses, of adaptive length.** The draft head runs again on its own output (its row after its final norm, as vLLM feeds it back) for up to k guesses, verified in one pass of k + 1 tokens; the chain stops when the head's own probability of its guess falls below a threshold. Measured on the chat prompts of step C6 against one guess.
-- [ ] **C7.3 Report and documentation.** The chat prompts and the bench before and after; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+- [x] **C7.1 No reruns.** A pass leaves the convolution and recurrent states after each of its tokens (`ath_batch.steps`; `ath_gdn_steps_fast` for the recurrence, the family for the convolution from the state's rows and the projections); a rejection restores the state after the last token kept, so one token is always pending and no pass runs only tokens already chosen. One guess per pass: 53.6 → 56.8 tokens/s on the six chat prompts (story 46.9 → 50.7, photosynthesis 45.5 → 51.1). The states cost almost nothing: a pass of 2 tokens 27.05 ms against 26.99 in C6.
+- [x] **C7.2 Chained guesses, of adaptive length.** The draft head runs again on its own output (`ath_draft.hidden_out`, its row after its final norm, as vLLM feeds it back) for up to 6 guesses (`--mtp-guesses`), verified in one pass; the chain stops where the head gives it less than 0.3 probability of being right (`--mtp-pmin`, the product of its probabilities of the guesses). Measured against 1 to 6 guesses and thresholds per guess and per chain (the report): 56.8 → 73.1 tokens/s on average, 86.2 on code, 98.1 on JSON, 53–55 on prose.
+- [x] **C7.3 Report and documentation.** The chat prompts and the bench before and after; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
 ### Acceptance criteria
 
@@ -23,6 +23,16 @@ Goal: more of the tokens of a pass kept, with plain decoding's tokens. At the en
 3. Tokens/s and tokens per pass on the six chat prompts of step C6, before and after, against llama.cpp's settings.
 4. `make test` green with zero warnings, also with `DEBUG=1`; ThreadSanitizer clean on the pool, op and spec tests; `ldd` unchanged.
 5. Documentation listed in C7.3 updated.
+
+Result (2026-12-18, report `docs/results/2026-12-18-cpu-mtp-chain/`):
+
+| # | Criterion | Result |
+| --- | --- | --- |
+| 1 | the same tokens | `test_spec`: on the tiny model chains of 4 with passes keeping all, some and none of their guesses, greedy and sampled; answers ending on a stop token then a second turn, with 1 and 3 guesses (the same uniform numbers drawn); on Qwen3.5-0.8B 96 tokens of a story with 1 guess and chains of 3 with and without a threshold, greedy and sampled. `gdn_steps_same_bits`: each state after a token equals a pass of the tokens up to it, with and without AVX-512. `athanor chat`: md5 `9a39e093…` with chains, with and without `ATH_NO_AVX512=1`; four three-turn conversations (temperature 0 to 1, token limits) and three sampled answers the same with and without `--mtp`; the six prompts of the report byte-identical |
+| 2 | forward unchanged | `test_golden`, `test_forward` mean KL 2.129e-04; chat md5 `9a39e093…` |
+| 3 | measured | six chat prompts, greedy: plain 37.5, one guess 56.8, chains 73.1 tokens/s on average; llama.cpp 34.6, with its MTP 41.8 (1 drafted token), 40.0 (3), 41.3 (3, p-min 0.5), best per prompt 44.4; bench tg128 37.8 → 90.6 at depth 0 |
+| 4 | tests | 24 + 11 + 26 + 1 + 8 + 12 + 5 tests pass, zero warnings, also with `DEBUG=1`; `test_ops`' recurrence tests and `test_spec`'s tiny-model tests under ThreadSanitizer: no report; `ldd`: `libm`, `libc` only |
+| 5 | documentation | as listed |
 
 ## Completed steps
 
@@ -513,7 +523,13 @@ Result (2026-11-23, Qwen3.5-0.8B revision `2fc0636`, gcc 15.2, glibc 2.43):
 
 ## Next step (preview)
 
-**Next step on the `cpu-only` line: not chosen yet.** Superseded preview (written in step C6; step C7 took up C7.1 and C7.2): a proposal for the decode, from step C6's measurements (`docs/results/2026-12-18-cpu-mtp/`):
+**Next step on the `cpu-only` line: not chosen yet.** Where decode stands after step C7: plain decoding 26.4 ms per token against the 24 ms of reading 1505 MB at 62.7 GB/s (91 %); with MTP a pass of about 5 tokens costs 30.6 ms in the main model and 6 ms in the draft head. Candidates:
+
+- **The draft head's share.** A chain step reads the head's layer (41 MB) and 32768 rows of the output head (67 MB): 1.7 ms each, up to 6 per pass. The guesses after the first could score fewer ids (they are kept less often), or ids ranked by frequency in the model's own answers (the preview of step C6, C7.3 there).
+- **Prose.** Half the guesses fail on prose, where a chain rarely passes its first guess. A tree of guesses (two candidates where the head hesitates, verified in the same pass with an attention mask) would keep more tokens per pass there. The main model's pass already holds 5 tokens at a cost of about one.
+- **Larger models.** The maintainer's order after the optimization phase (`docs/PLAN.md`, order after phase 1): the same engine on Qwen3.5-9B, where decode reads about 10 times more per token and MTP counts for more.
+
+Superseded preview (written in step C6; step C7 took up C7.1 and C7.2): a proposal for the decode, from step C6's measurements (`docs/results/2026-12-18-cpu-mtp/`):
 
 - **C7.1 No reruns.** A rejected guess now restores the state from before the pass and runs the chosen token with the next pass. After a second rejection in a row, two tokens run in a pass of their own, which yields nothing new: about one pass in ten on prose. Instead, the recurrence and the convolution could keep the state after each token of a short pass (about 18 MB per token for Qwen3.5-0.8B's 18 recurrent states, written once). A rejection would then restore the state after the kept token, and the next pass would hold two tokens. Estimate: prose +5 to 10 %.
 - **C7.2 Chained guesses, of adaptive length.** The head would run again on its own output for 2 or 3 guesses (vLLM's and llama.cpp's speculative tokens), verified in one pass of 3 or 4 tokens; the weights are still read once. The chain would stop when the head's top probability is low (llama.cpp's `--spec-draft-p-min`), so that prose loses nothing: llama.cpp's fixed chain of 3 gained 6 to 11 % on code and JSON and lost 19 to 24 % on prose. It needs C7.1. Estimate: code and JSON 60 → 70–80 tokens/s.
@@ -652,3 +668,10 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - `ath_model_draft` accepts rows up to the position after `n_past`: after a rejection the decoder guesses from the undone pass's first row, which was right.
   - The guess's ids are the first n of the BPE (no frequency table to ship or to choose) plus the sequence's own; frequency ranking is left to a later step (C7.3 in the preview).
   - No GPU parts of step 13 (device batches, recorded graphs): the line has no GPU.
+- 2026-12-18: the maintainer asked whether the work was still on the CPU line (yes: every step C has its branch on the previous one, from `cpu-only`, which stays at the end of step 5 until they ask to move it) and approved C7.1 and C7.2. Step C7 started on `c7-cpu-mtp-chain`, from `c6-cpu-mtp`.
+- 2026-12-18: step C7 done (`17f5fb6`, `e8d79a6`). No reruns (the states after each token of a pass) and chains of up to 6 guesses cut below 0.3 probability: six chat prompts, greedy, 53.6 → 73.1 tokens/s on average (86.2 on code, 98.1 on JSON), the same text; llama.cpp with its MTP 41.8 (best per prompt 44.4). The report agent of the session found a slip in step C6's documentation, fixed in `8c215bb`: a guess over 32768 ids reads 108 MB, not 66.
+- 2026-12-18: decisions taken within step C7:
+  - The states after each token are written by the pass (`ath_batch.steps`), not recomputed: the recurrence stores each row once more while it has it in a register, and the family copies the convolution's last inputs. A pass of 2 tokens costs the same as without them.
+  - `ath_model_draft` accepts rows at any position the state holds: a chain's rows are past `n_past`, with the head's own output as hidden row; they are replaced when the position is run.
+  - The chain's threshold is on the product of the head's probabilities of its guesses (the head's probability that the next pass keeps them all), not on each guess: the same speed in the sweep, a clearer meaning. The probability is a softmax over the ids the head scores (32768 and the sequence's).
+  - A measurement of llama.cpp ran while the sanitizer build was still testing in the background; its numbers were thrown away and taken again on an idle machine.

@@ -96,11 +96,13 @@ typedef struct { ath_dtype act; int32_t capacity, n_past, n_draft; void **buf; }
 typedef struct {
     const int32_t *tokens; int32_t n_tokens; ath_tensor *logits;
     ath_tensor *hidden;   /* NULL, or every token's output after the final norm (step C6) */
+    void *const *steps;   /* NULL, or room per CONV and RECURRENT buffer: the state after each token (C7) */
 } ath_batch;
 typedef struct {          /* rows for the draft head (multi-token prediction, step C6) */
     const int32_t *tokens; const ath_tensor *hidden; int32_t n_tokens, pos0;
     ath_tensor *logits;   /* NULL, or the guess's logits of the last row */
     int32_t head_rows; const int32_t *extra; int32_t n_extra;   /* the guess over part of the vocabulary */
+    ath_tensor *hidden_out;   /* NULL, or the last row after the head's norm: a guess further on (C7) */
 } ath_draft;
 typedef enum { ATH_PROF_MATMUL, ATH_PROF_HEAD, ATH_PROF_ATTENTION, ATH_PROF_RECURRENCE, ATH_PROF_CONV,
                ATH_PROF_NORM, ATH_PROF_ELEMENTWISE, ATH_PROF_KINDS } ath_prof_kind;   /* step C4 */
@@ -204,7 +206,7 @@ A model lists the state one sequence needs as specs: for Qwen3.5, a KV cache per
 
 ### The draft head (step C6 on the `cpu-only` line)
 
-As step 13 did on `main`, the contract carries a draft head for speculative decoding: a family whose checkpoint has one (Qwen3.5's multi-token prediction head) binds its params flagged `ATH_P_DRAFT`, with layer indices after the main ones (`n_draft_layers`), declares its state (its layers' KV caches and `ATH_STATE_HIDDEN`, its input waiting for the next token) and implements `draft`. A batch can ask for every token's output after the final norm (`ath_batch.hidden`), the draft head's input. `ath_model_draft` runs the head's rows: position p's output and the token after it give a guess at the token after that. The guess decides how many tokens a pass of the main model keeps, never which (`src/infer/spec.h`), so its arithmetic is the family's choice; on the CPU line it can score part of the vocabulary (`head_rows` and `extra`). The speculative decoder is a pipeline over the contract (`src/infer/spec.c`): it knows no family.
+As step 13 did on `main`, the contract carries a draft head for speculative decoding: a family whose checkpoint has one (Qwen3.5's multi-token prediction head) binds its params flagged `ATH_P_DRAFT`, with layer indices after the main ones (`n_draft_layers`), declares its state (its layers' KV caches and `ATH_STATE_HIDDEN`, its input waiting for the next token) and implements `draft`. A batch can ask for every token's output after the final norm (`ath_batch.hidden`), the draft head's input. `ath_model_draft` runs the head's rows: position p's output and the token after it give a guess at the token after that. The guess decides how many tokens a pass of the main model keeps, never which (`src/infer/spec.h`), so its arithmetic is the family's choice; on the CPU line it can score part of the vocabulary (`head_rows` and `extra`). The speculative decoder is a pipeline over the contract (`src/infer/spec.c`): it knows no family. Since step C7 a pass can leave its fixed-size states after each of its tokens (`ath_batch.steps`), so the decoder keeps the first tokens of a pass without running them again, and the head's rows can lie past `n_past`, fed with its own output (`ath_draft.hidden_out`): chains of guesses verified in one pass.
 
 ### Loading and the coverage rule
 

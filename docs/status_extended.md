@@ -1364,6 +1364,46 @@ What was implemented:
 
 - A guess read 550 MB (the head's 509): 8.9 ms of a 36 ms pass. The first n ids of a byte-level BPE are its first merges, the frequent ones; on six chat answers ids below 32768 were 85.5 % of the tokens, 91.8 % with the ids of the prompt and of the answer so far. With n = 32768 a guess reads about 108 MB (67 of the head, 41 of its layer and fc): 1.7 ms. Chat prompts, greedy, 256 tokens: 37.9 → 54.5 tokens/s on average (45.0 with the whole vocabulary); the sweep in `docs/results/2026-12-18-cpu-mtp/`.
 
+### Step C7: more tokens per pass
+
+Started on 2026-12-18 on branch `c7-cpu-mtp-chain`, from `c6-cpu-mtp` (`STATUS.md`).
+
+#### C7.1 No reruns
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/gdn.c`, `src/ops/ops.h` | Changed | `ath_gdn_steps_fast` (`ath_gdn_fast` calls it without steps): `job.steps`; `run_head` copies a head's state after each token but the last; `run_cols` stores the row S + k_t δ_t once more, into the token's copy, before the next token's decay |
+| `src/model/model.h` | Changed | `ath_batch.steps` |
+| `src/models/qwen35/forward.c` | Changed | `fwd.steps`; Gated DeltaNet: the conv state after each token from the state's rows and the projections, before the convolution moves it on; the recurrence through `ath_gdn_steps_fast` |
+| `tests/test_ops.c` | Changed | `gdn_steps_same_bits`: each state after a token against a pass of the tokens up to it, on 4 shapes, with and without the pool |
+
+What was implemented:
+
+- A pass of k tokens leaves k − 1 copies of each convolution and recurrent buffer (about 18.7 MB per copy for Qwen3.5-0.8B). The speculative decoder copies back the one after the last token it keeps.
+- The decoder no longer saves the state before a pass, and never runs a pass of tokens already chosen.
+
+#### C7.2 Chained guesses
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/model/model.h`, `src/model/state.c` | Changed | `ath_draft.hidden_out`; rows at any position the state holds (`ath_model_draft`'s range) |
+| `src/models/qwen35/forward.c` | Changed | the draft's last row after its final norm into `hidden_out` |
+| `src/infer/spec.h`, `src/infer/spec.c` | Changed | `ATH_SPEC_MAX_GUESSES` 6; `ath_spec_chain`; `chain()` (the rows whose next tokens are known, then the guesses, each from the head's output before it, while the product of the head's probabilities stays at or above `p_min`); `ath_spec_step` for a pending token and a chain: the tokens chosen while each row's token is the guess, the states after the last token kept copied back; counts of the guesses verified and the tokens out |
+| `tools/chat.c`, `tools/bench.c` | Changed | `--mtp-guesses` (default 6), `--mtp-pmin` (default 0.3); `later_u` (the tokens the answer may still take); passes, guesses per pass and guesses kept in `--stats` and the bench |
+| `tests/test_spec.c` | Changed | `setting` and `counts` (passes keeping all, some and none of their guesses); chains on the tiny model and the real one; the stop test with chains of 3; `draft_checks` with the new range |
+
+What was implemented:
+
+- The chain's guesses come from rows of the draft head at positions the main model has not run, with the head's own output as hidden row; their cache rows are replaced when the main model runs those positions, as every row is.
+- The probability of a guess is a softmax over the ids the head scores, one `expf` per id. The chain's is the product.
+
+#### C7.3 Report and documentation
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `docs/results/2026-12-18-cpu-mtp-chain/` | New | the session, the sweep of lengths and thresholds |
+| `docs/STATUS.md`, `docs/PLAN.md`, `README.md`, `docs/GUIDA-CPU.md`, `docs/ARCHITECTURE.md`, the contract, module READMEs | Changed | step C7 |
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

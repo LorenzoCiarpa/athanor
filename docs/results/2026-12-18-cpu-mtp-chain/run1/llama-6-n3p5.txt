@@ -1,0 +1,44 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b1-5220a2d
+model      : models/Qwen3.5-0.8B-bf16.gguf
+ftype      : BF16
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Explain the difference between TCP and UDP with examples.
+TCP (Transmission Control Protocol) and UDP (User Datagram Protocol) are both transport layer protocols used for sending data between computers, but they differ fundamentally in how they handle reliability, speed, and overhead.
+
+Here is a detailed breakdown of the differences, followed by practical examples.
+
+### 1. Core Differences
+
+| Feature | TCP (Transmission Control Protocol) | UDP (User Datagram Protocol) |
+| :--- | :--- | :--- |
+| **Reliability** | **Yes.** It guarantees that data arrives exactly as it was sent. It uses acknowledgments and retransmissions to fix errors. | **No.** It does not guarantee delivery. Data may be lost, delayed, or duplicated. |
+| **Speed** | **Slower.** It uses a connection-oriented model, which adds overhead for handshake and error checking. | **Faster.** It is connectionless, meaning it sends data immediately without waiting for confirmation. |
+| **Overhead** | **Higher.** Requires a handshake (SYN, SYN-ACK, ACK) and a checksum for error detection. | **Lower.** No handshake or checksums are needed. |
+| **Use Cases** | Web browsing, file transfers, online gaming, video conferencing. |
+
+[ Prompt: 367,0 t/s | Generation: 41,0 t/s ]
+
+
+Exiting...

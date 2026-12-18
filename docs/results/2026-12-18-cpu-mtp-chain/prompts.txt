@@ -1,0 +1,6 @@
+Write a Python function that parses a CSV file and returns the average of each numeric column. Include type hints and a docstring.
+Write a short story about a lighthouse keeper who finds a message in a bottle.
+Spiega in modo semplice come funziona la fotosintesi.
+Give me a JSON array of 8 European capitals with fields name, country and population.
+Scrivi una lettera formale per chiedere un appuntamento al medico.
+Explain the difference between TCP and UDP with examples.

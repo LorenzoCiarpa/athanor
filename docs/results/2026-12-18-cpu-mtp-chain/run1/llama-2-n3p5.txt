@@ -1,0 +1,39 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b1-5220a2d
+model      : models/Qwen3.5-0.8B-bf16.gguf
+ftype      : BF16
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Write a short story about a lighthouse keeper who finds a message in a bottle.
+The wind howled through the jagged teeth of the Lighthouse Keepers' tower, a rhythmic, mournful sound that seemed to echo in the silence of the harbor. Elias Thorne adjusted the brass ring of his lantern, the metal groaning slightly as he tightened the chain. He was twenty-four, a man whose life had been a steady march toward the coast, but lately, the sea had turned a strange, grey color.
+
+It was a Tuesday, the kind of day when the sky was bruised purple and the fog was thick enough to swallow the sun. Elias stood by the railing, his hands trembling slightly as he watched the waves crash against the rocks. He had been working for three days, cleaning the glass, checking the compass, and waiting for the light to turn on. But today, the light did not turn on. Instead, it flickered, then died, leaving the tower in a state of perpetual, silent darkness.
+
+He had been told to rest, to let the fog settle, to sleep. But the silence felt heavy, like a stone in his chest.
+
+Elias reached into his pocket and pulled out a small, clear glass bottle. It was a standard bottle of water, but the cork was missing, and the
+
+[ Prompt: 346,1 t/s | Generation: 32,4 t/s ]
+
+
+Exiting...

@@ -1,0 +1,44 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b1-5220a2d
+model      : models/Qwen3.5-0.8B-bf16.gguf
+ftype      : BF16
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Spiega in modo semplice come funziona la fotosintesi.
+La **fotosintesi** è il processo biologico in cui le piante, le alghe e alcuni batteri trasformano la luce solare in energia chimica. In parole semplici, è come un "cucina" che fa da cucina: prende luce, acqua e carbonio dall'aria e, in cambio, produce ossigeno e zuccheri (carichi di energia) per nutrire gli organismi viventi.
+
+Ecco come funziona passo dopo passo, semplificata:
+
+### 1. Il "Cucina" (Le cellule)
+Le cellule di una pianta sono chiamate **fotocentrifagi**. Sono molto grandi e hanno una struttura interna complessa che permette loro di assorbire la luce.
+
+### 2. La luce (Il "forno")
+La luce solare viene catturata dai **pigmenti** presenti nelle cellule. I pigmenti principali sono i **clorofilla** (il verde) e la **antocianina** (il blu). Questi pigmenti assorbono la luce, trasformandola in energia chimica.
+
+### 3. La reazione chimica (Il "cucino")
+Questa energia viene convertita in energia chimica. Le cellule utilizz
+
+[ Prompt: 370,9 t/s | Generation: 33,2 t/s ]
+
+
+Exiting...

@@ -1,0 +1,15 @@
+{
+  "athanor_bench": 1,
+  "date": "2026-12-18T21:33:44Z",
+  "hardware": {"cpu": "AMD Ryzen 7 9800X3D 8-Core Processor", "cpu_threads": 8, "ram": "62267264 kB", "ram_speed": "not recorded (reading it needs root)"},
+  "software": {"athanor_commit": "v0.1-cpu-chat-54-g4cb1e74d5401-dirty", "compiler": "gcc 15.2.0", "threads": 8},
+  "model": {"dir": "models/Qwen3.5-0.8B", "family": "qwen35", "files": [{"name": "model.safetensors-00001-of-00001.safetensors", "bytes": 1746942600, "hf_revision": "2fc06364715b967f1860aea9cf38778875588b17"}]},
+  "workload": {"tokens": "pseudo-random ids (ath_rng, seed 1)", "batch": 1, "prompt_chunk": 0, "context": 4227, "activations": "bf16", "sampling": "greedy", "decode": "speculative with the draft head (--mtp): the guess verified in one pass with the next token, ath_sample_ref", "device": "cpu"},
+  "mtp_vocab": 32768,
+  "method": {"warmup_runs": 1, "measured_runs": 3, "statistic": "median, with min and max", "timer": "CLOCK_MONOTONIC around whole calls", "tg_start": "each run from a copy of the state after the depth prompt"},
+  "results": [
+    {"test": "tg128@d0", "generated": 128, "depth": 0, "tokens_per_s": {"median": 63.8112048831175, "min": 63.79190045455921, "max": 64.02752665025896, "runs": [64.02752665025896, 63.8112048831175, 63.79190045455921]}, "ms_per_token": {"median": 15.671228929647896, "min": 15.61828251561792, "max": 15.675971289056179, "runs": [15.61828251561792, 15.671228929647896, 15.675971289056179]}, "mtp": {"passes": 204, "guesses_kept": 0.8676470588235294, "guesses_per_pass": 1.0, "tokens_per_pass": 1.8823529411764706, "main_ms_per_pass": 27.051842569063393, "draft_ms_per_pass": 1.7442916422998465}},
+    {"test": "tg128@d4096", "generated": 128, "depth": 4096, "tokens_per_s": {"median": 60.489915300254225, "min": 60.04639178610544, "max": 60.73799581284842, "runs": [60.73799581284842, 60.489915300254225, 60.04639178610544]}, "ms_per_token": {"median": 16.531681273420418, "min": 16.464158664064144, "max": 16.65379001559586, "runs": [16.464158664064144, 16.531681273420418, 16.65379001559586]}, "mtp": {"passes": 195, "guesses_kept": 0.9538461538461539, "guesses_per_pass": 1.0, "tokens_per_pass": 1.9692307692307693, "main_ms_per_pass": 29.026759974285362, "draft_ms_per_pass": 2.835340087058751}}
+  ],
+  "memory": {"process_peak_rss_bytes": 2596835328}
+}

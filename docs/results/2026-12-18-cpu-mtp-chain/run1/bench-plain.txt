@@ -1,0 +1,4 @@
+athanor bench: qwen35 on the CPU, 8 threads, bf16 activations, context 4225, 3 runs after 1 warm-up
+tg128@d0             37.8 tok/s  (min 37.4, max 38.0)  26.444 ms/token
+tg128@d4096          35.3 tok/s  (min 35.2, max 35.4)  28.314 ms/token
+report: docs/results/2026-12-18-cpu-mtp-chain/run1/bench-plain.json

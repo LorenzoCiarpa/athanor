@@ -26,7 +26,7 @@ tests/test_ops.c  ref vs golden data; GPU vs ref; fast vs ref
 | `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` |
 | `attn.c` | `ath_attn_ref`: causal softmax attention with grouped-query heads, the queries being the last T of S positions; `ath_attn_fast` (step C1, below) |
 | `conv.c` | `ath_conv_ref`: causal depthwise conv1d over time with a `[K − 1, C]` running state, optional SiLU; `ath_conv_l2norm_fast` (step C5: the convolution and the L2 norms of its heads in one pass per token) |
-| `gdn.c` | `ath_gdn_gates_ref` (decay and write strength) and `ath_gdn_gates_fast` (step C5, on the pool), `ath_gdn_ref` (gated delta rule, recurrent form, state `[nv, dk, dv]` in f32); `ath_gdn_fast` (step C1, below) |
+| `gdn.c` | `ath_gdn_gates_ref` (decay and write strength) and `ath_gdn_gates_fast` (step C5, on the pool), `ath_gdn_steps_fast` (the state after each token of a pass as well, step C7), `ath_gdn_ref` (gated delta rule, recurrent form, state `[nv, dk, dv]` in f32); `ath_gdn_fast` (step C1, below) |
 | `sample.c` (step 5) | `ath_sample_ref`: the next token from the logits, below |
 
 Conventions, stated once in `ops.h`:

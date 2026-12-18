@@ -60,7 +60,7 @@ check    488 checkpoint tensors (1.63 GiB): 488 bound to 488 params (153 in igno
 ```
 athanor chat <model_dir> [-p <text>] [--system <text>] [--think] [--tools <file.json>]
              [--temp t] [--top-k k] [--top-p p] [--min-p p] [--seed n] [--max-tokens n]
-             [--ctx n] [--threads n] [--f32] [--stats] [--mtp] [--mtp-vocab n]
+             [--ctx n] [--threads n] [--f32] [--stats] [--mtp] [--mtp-vocab n] [--mtp-guesses k] [--mtp-pmin p]
 ```
 
 A conversation on the CPU, through the contract only: the family's chat template renders the whole conversation, the tokenizer encodes it, the forward pass runs on a thread pool, `ath_sample_ref` picks each token, and the family's parser splits the output into text, thinking and tool calls as it streams. With `-p` it answers one message and exits; otherwise it reads one message per line from stdin (a line ending in `\` continues), with `/reset`, `/tool <text>` and `/exit`.
@@ -70,7 +70,7 @@ A conversation on the CPU, through the contract only: the family's chat template
 - Sampling defaults are the model card's for Qwen3.5 without the presence penalty: temperature 0.7, top-p 0.8, top-k 20, and 0.6, 0.95, 20 with `--think`. `--temp 0` is greedy. The seed defaults to the clock.
 - The state is reused across turns: only new tokens run when the prompt extends what the state has seen; otherwise a copy of the state taken at the end of the previous prompt's last message is restored (the template rewrites a past assistant turn), and only when that does not match either does the conversation run again.
 - `--ctx` bounds the conversation (default 8192 tokens); the KV cache and the copy are allocated for it. `--f32` runs with f32 activations. `--stats` prints, after each answer, how many prompt tokens ran and the speeds.
-- `--mtp` (step C6) decodes speculatively with the model's draft head (Qwen3.5's multi-token prediction head; `src/infer/spec.h`): the same tokens as without it, with the same seed, one or two per pass of the model; `--stats` adds the passes and the share of the guesses kept. `--mtp-vocab n` (default 32768; 0: the whole vocabulary) makes the guess score the ids [0, n) and those of the conversation: a guess then reads 108 MB instead of 550.
+- `--mtp` (step C6) decodes speculatively with the model's draft head (Qwen3.5's multi-token prediction head; `src/infer/spec.h`): the same tokens as without it, with the same seed, several per pass of the model; `--stats` adds the passes and the share of the guesses kept. `--mtp-vocab n` (default 32768; 0: the whole vocabulary) makes the guess score the ids [0, n) and those of the conversation: a guess then reads 108 MB instead of 550. Since step C7 the head is run again on its own output for chains of up to `--mtp-guesses` guesses (default 6), cut where it gives the chain less than `--mtp-pmin` probability of being right (default 0.3), all verified in one pass; `--stats` shows the passes and the share of the guesses kept.
 
 ```
 $ athanor chat models/Qwen3.5-0.8B -p "What is the capital of Italy? Answer in one sentence." --temp 0
@@ -82,7 +82,7 @@ The capital of Italy is Rome.
 ```
 athanor bench <model_dir> [-p <list>] [-n <n>] [-d <list>] [-r <n>] [--warmup <n>]
               [--chunk <n>] [--threads <n>] [--f32] [--seed <n>] [--json <file>] [--profile]
-              [--mtp] [--mtp-vocab <n>]
+              [--mtp] [--mtp-vocab <n>] [--mtp-guesses <k>] [--mtp-pmin <p>]
 ```
 
 Prefill and decode speed on the CPU, with the tests named as llama-bench names them, so the two tables line up: `ppN` is a prompt of N tokens into an empty state (prefill tokens/s and the time to the first token), `tgN@dD` is N tokens decoded one by one, greedy, after a prompt of D tokens. The token ids are pseudo-random (seeded), which costs the model what text costs. Every test runs `--warmup` times unmeasured (default 1) and `--reps` times measured (default 5); the output gives the median with the minimum and the maximum. A tg test runs its depth prompt once and starts every run from a copy of that state.
@@ -90,7 +90,7 @@ Prefill and decode speed on the CPU, with the tests named as llama-bench names t
 - Defaults: `-p 512,4096 -n 128 -d 0,4096`, the whole prompt in one forward call (`--chunk 0`, as `athanor chat` runs a prompt), bf16 activations (`--f32` for f32), all online CPUs.
 - `--json` writes the report `docs/BENCHMARKS.md` asks for: hardware, software (commit, compiler, threads), the model files with their sizes and Hugging Face revision, workload, method, every measured run, and the peak RSS. The weight hashes are recorded beside the report.
 - `--profile` (step C4) prints, under each test, the milliseconds per forward call of each kind of op (`ath_profile`, through the forward pass's hooks: matmul, head, attention, recurrence, conv, norm, elementwise, and the rest), warm-up runs included and a tg test's depth prompt excluded; the JSON report gets the same numbers per test.
-- `--mtp` (step C6) decodes the tg tests speculatively with the draft head, `--mtp-vocab` as in `chat`; the depth prompt runs through the draft head too. The output adds the share of the guesses kept, the tokens per pass, the reruns and the milliseconds per pass of the main model and of the draft head (the JSON report: `mtp` per test and `mtp_vocab`). On pseudo-random ids the model often repeats itself and the guesses hold more often than on text: `athanor chat --mtp --stats` gives the share on a conversation.
+- `--mtp` (step C6) decodes the tg tests speculatively with the draft head, `--mtp-vocab`, `--mtp-guesses` and `--mtp-pmin` as in `chat`; the depth prompt runs through the draft head too. The output adds the guesses per pass and the share kept, the tokens per pass and the milliseconds per pass of the main model and of the draft head (the JSON report: `mtp` per test and `mtp_vocab`). On pseudo-random ids the model often repeats itself and the guesses hold more often than on text: `athanor chat --mtp --stats` gives the share on a conversation.
 - `make test` runs it once on a tiny workload as a smoke test, with `--profile`.
 
 ```

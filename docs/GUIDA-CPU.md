@@ -530,6 +530,21 @@ Obiettivo: superare il limite della decodifica a un token per lettura dei pesi. 
 ./build/test_spec                                                           # gli stessi token con e senza MTP
 ```
 
+### Step C7: più token per passata
+
+Due idee, entrambe con gli stessi token della decodifica normale.
+
+1. **Niente riesecuzioni.** `ath_gdn_steps_fast` in `src/ops/gdn.c` scrive lo stato ricorrente anche dopo ogni token della passata: il registro con la riga S + k δ è già lì, basta una store in più. La famiglia fa lo stesso per la convoluzione, copiando gli ultimi ingressi (`forward.c`, `gated_deltanet`). Se un'ipotesi è sbagliata, la spec ricopia lo stato dopo l'ultimo token tenuto: non serve più rifare una passata solo con i token già scelti.
+2. **Catene di ipotesi.** La testa MTP, rilanciata sulla propria uscita dopo la sua norma finale (`ath_draft.hidden_out`, come fa vLLM), indovina un token più avanti, poi un altro ancora, fino a 6. Il modello principale le verifica tutte in una passata, e la passata produce 1 + le ipotesi giuste fino alla prima sbagliata. La catena si ferma quando la testa dà alla catena intera meno di 0,3 di probabilità (il prodotto delle sue probabilità): sulla prosa resta corta, sul codice arriva a 4–6.
+3. `src/infer/spec.c`, `chain()` e `ath_spec_step`: il caso con un solo token in attesa, che ora è l'unico.
+4. `docs/results/2026-12-18-cpu-mtp-chain/README.md`: 73 tok/s in media sui prompt di chat (86 sul codice, 98 sul JSON), contro i 42 di llama.cpp con il suo MTP, e la tabella delle lunghezze e soglie provate.
+
+```
+./build/athanor chat models/Qwen3.5-0.8B -p "..." --temp 0 --mtp --stats                  # catene (predefinito)
+./build/athanor chat models/Qwen3.5-0.8B -p "..." --temp 0 --mtp --mtp-guesses 1 --stats  # un'ipotesi per passata
+./build/test_ops gdn_steps                                                                 # gli stati intermedi, bit per bit
+```
+
 ---
 
 ## 9. Esperimenti utili
