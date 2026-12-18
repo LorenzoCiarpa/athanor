@@ -359,3 +359,71 @@ ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t 
     *n_out = m;
     return ATH_OK;
 }
+
+/* ---- several FP8 matmuls in one run of the pool (step C9: a layer's experts) -------- */
+
+typedef struct {
+    const fp8j *jobs;
+    int32_t     n;
+    int64_t     blocks;   /* Σ M / 16 */
+} fp8many;
+
+#ifdef OPS_HAVE_AVX512
+/* Blocks b0 … b1 − 1 of the concatenated jobs' blocks of 16 rows. */
+static void fp8_many_rows(const void *ctx, int64_t b0, int64_t b1)
+{
+    const fp8many *mj = ctx;
+    int64_t base = 0;
+    for (int32_t i = 0; i < mj->n && b0 < b1; i++) {
+        const int64_t nb = mj->jobs[i].M / 16;
+        if (b0 < base + nb) {
+            const int64_t e = b1 < base + nb ? b1 : base + nb;
+            fp8_rows(&mj->jobs[i], b0 - base, e - base);
+            b0 = e;
+        }
+        base += nb;
+    }
+}
+#endif
+
+ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_tensor *const *w8,
+                               const ath_tensor *const *scale, int64_t block, ath_tensor *const *out, ath_pool *pool,
+                               ath_arena *scratch)
+{
+    if (n < 0 || (n && (!x || !w8 || !scale || !out)))
+        return ops_fail(ATH_ERR_INVALID_ARG, "matmul_fp8", "n matmuls: x, w, scale and out arrays");
+#ifdef OPS_HAVE_AVX512
+    bool fused = ops_avx512_bf16() && block % 32 == 0;
+    for (int32_t i = 0; fused && i < n; i++)
+        fused = x[i]->dtype == ATH_DTYPE_BF16 && x[i]->ndim == 2 && w8[i]->ndim == 2 && x[i]->shape[0] <= 8 &&
+                w8[i]->shape[0] % 16 == 0 && w8[i]->shape[1] % 32 == 0 && x[i]->shape[1] == w8[i]->shape[1];
+    if (fused && n > 0) {
+        enum { MAX_JOBS = 64 };
+        if (n > MAX_JOBS)
+            return ops_fail(ATH_ERR_UNSUPPORTED, "matmul_fp8", "at most %d matmuls in one run", MAX_JOBS);
+        fp8j jobs[MAX_JOBS];
+        int64_t blocks = 0;
+        double work = 0;
+        for (int32_t i = 0; i < n; i++) {
+            static const char op[] = "matmul_fp8";
+            ATH_CHECK(ops_tensor(w8[i], ATH_DTYPE_F8_E4M3, op, "w"));
+            ATH_CHECK(ops_float(scale[i], op, "scale"));
+            ATH_CHECK(ops_tensor(x[i], ATH_DTYPE_BF16, op, "x"));
+            ATH_CHECK(ops_float(out[i], op, "out"));
+            if (scale[i]->ndim != 2 || scale[i]->shape[0] != (w8[i]->shape[0] + block - 1) / block ||
+                scale[i]->shape[1] != (w8[i]->shape[1] + block - 1) / block || out[i]->ndim != 2 ||
+                out[i]->shape[0] != x[i]->shape[0] || out[i]->shape[1] != w8[i]->shape[0])
+                return ops_fail(ATH_ERR_INVALID_ARG, op, "scale [M / block, K / block], out [N, M]");
+            jobs[i] = (fp8j){x[i], w8[i], scale[i], out[i], block, x[i]->shape[0], w8[i]->shape[0], w8[i]->shape[1]};
+            blocks += jobs[i].M / 16;
+            work += 2.0 * (double)jobs[i].N * (double)jobs[i].M * (double)jobs[i].K;
+        }
+        const fp8many mj = {jobs, n, blocks};
+        ops_par_rows(pool, blocks, work, fp8_many_rows, &mj);
+        return ATH_OK;
+    }
+#endif
+    for (int32_t i = 0; i < n; i++)
+        ATH_CHECK(ath_matmul_fp8_fast(x[i], w8[i], scale[i], block, out[i], pool, scratch));
+    return ATH_OK;
+}

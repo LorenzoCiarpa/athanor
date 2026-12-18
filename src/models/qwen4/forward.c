@@ -417,46 +417,104 @@ static ath_status moe(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath
     ATH_CHECK(tmp(f, &wts, act, 2, T, k, 0));
     OP(f, ATH_PROF_ELEMENTWISE, ath_moe_route_fast(&logits, (int32_t)k, c->norm_topk, &idx, &wts, f->pool));
 
-    /* the routed experts, added into out in increasing expert id (index_add_) */
+    /* the routed experts: the rows each one gets, their gate and up in one
+     * call, SwiGLU, their down in one call, then added into out in
+     * increasing expert id as index_add_ adds them */
     memset(out->data, 0, ath_tensor_nbytes(out));
     const int32_t *ix = idx.data;
-    int32_t *rows = ath_arena_alloc(f->a, (size_t)T * sizeof *rows, 64);
-    int64_t *slot = ath_arena_alloc(f->a, (size_t)T * sizeof *slot, 64);
-    if (!rows || !slot)
+    int64_t *count = ath_arena_zalloc(f->a, (size_t)E * sizeof *count, 64);
+    int32_t *rows = ath_arena_alloc(f->a, (size_t)(T * k) * sizeof *rows, 64);
+    int64_t *slot = ath_arena_alloc(f->a, (size_t)(T * k) * sizeof *slot, 64);
+    int32_t *used = ath_arena_alloc(f->a, (size_t)(T * k) * sizeof *used, 64);
+    if (!count || !rows || !slot || !used)
         return ATH_ERR_NOMEM;
-    const size_t rb = (size_t)H * ath_dtype_size(act);
-    for (int64_t e = 0; e < E; e++) {
-        int64_t n = 0;
+    for (int64_t i = 0; i < T * k; i++)
+        count[ix[i]]++;
+    int32_t ne = 0;
+    for (int64_t e = 0; e < E; e++)
+        if (count[e])
+            used[ne++] = (int32_t)e;
+    /* rows grouped by expert, in increasing expert id, tokens in order */
+    int64_t *first = ath_arena_alloc(f->a, (size_t)(ne + 1) * sizeof *first, 64);
+    if (!first)
+        return ATH_ERR_NOMEM;
+    first[0] = 0;
+    for (int32_t u = 0; u < ne; u++) {
+        int64_t n = first[u];
         for (int64_t t = 0; t < T; t++)
             for (int64_t j = 0; j < k; j++)
-                if (ix[t * k + j] == e) {
+                if (ix[t * k + j] == used[u]) {
                     rows[n] = (int32_t)t;
                     slot[n++] = t * k + j;
                 }
-        if (!n)
+        first[u + 1] = n;
+    }
+    const size_t rb = (size_t)H * ath_dtype_size(act);
+    const int64_t nr = first[ne];
+    ath_tensor xs_all, g_all, u_all, h_all, d_all;
+    ATH_CHECK(tmp(f, &xs_all, act, 2, nr, H, 0));
+    ATH_CHECK(tmp(f, &g_all, act, 2, nr, ie, 0));
+    ATH_CHECK(tmp(f, &u_all, act, 2, nr, ie, 0));
+    ATH_CHECK(tmp(f, &h_all, act, 2, nr, ie, 0));
+    ATH_CHECK(tmp(f, &d_all, act, 2, nr, H, 0));
+    for (int64_t i = 0; i < nr; i++)
+        memcpy((char *)xs_all.data + (size_t)i * rb, (const char *)h->data + (size_t)rows[i] * rb, rb);
+    enum { MAX_E = 32 };
+    ath_tensor xs[MAX_E], gs[MAX_E], us[MAX_E], hs[MAX_E], ds[MAX_E];
+    const ath_tensor *xp[2 * MAX_E], *wp[2 * MAX_E], *sp[2 * MAX_E];
+    ath_tensor *op[2 * MAX_E];
+    bool fp8 = ne <= MAX_E;
+    for (int32_t u = 0; u < ne && fp8; u++)
+        fp8 = L->gate_proj[used[u]].scale && L->up_proj[used[u]].scale && L->down_proj[used[u]].scale;
+    for (int32_t u = 0; u < ne; u++) {
+        const int64_t r0 = first[u], n = first[u + 1] - first[u];
+        ath_tensor xu, gu, uu, hu, du;
+        ATH_CHECK(ath_tensor_slice(&xs_all, 0, r0, n, &xu));
+        ATH_CHECK(ath_tensor_slice(&g_all, 0, r0, n, &gu));
+        ATH_CHECK(ath_tensor_slice(&u_all, 0, r0, n, &uu));
+        ATH_CHECK(ath_tensor_slice(&h_all, 0, r0, n, &hu));
+        ATH_CHECK(ath_tensor_slice(&d_all, 0, r0, n, &du));
+        if (!fp8) {   /* bf16 experts, or more experts than one call takes */
+            ATH_CHECK(mm_w(f, &xu, &L->gate_proj[used[u]], &gu));
+            ATH_CHECK(mm_w(f, &xu, &L->up_proj[used[u]], &uu));
+            OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&gu, &uu, &hu, f->pool));
+            ATH_CHECK(mm_w(f, &hu, &L->down_proj[used[u]], &du));
             continue;
-        const ath_arena_pos mark = ath_arena_mark(f->a);
-        ath_tensor xs, gsel, usel, hh, d, acc, w;
-        ATH_CHECK(tmp(f, &xs, act, 2, n, H, 0));
-        ATH_CHECK(tmp(f, &acc, act, 2, n, H, 0));
-        ATH_CHECK(tmp(f, &w, act, 2, n, 1, 0));
-        for (int64_t i = 0; i < n; i++) {
-            memcpy((char *)xs.data + (size_t)i * rb, (const char *)h->data + (size_t)rows[i] * rb, rb);
-            memcpy((char *)acc.data + (size_t)i * rb, (const char *)out->data + (size_t)rows[i] * rb, rb);
-            ath_store_f32(w.data, act, i, ath_load_f32(wts.data, act, slot[i]));
         }
-        ATH_CHECK(tmp(f, &gsel, act, 2, n, ie, 0));
-        ATH_CHECK(tmp(f, &usel, act, 2, n, ie, 0));
-        ATH_CHECK(mm_w(f, &xs, &L->gate_proj[e], &gsel));
-        ATH_CHECK(mm_w(f, &xs, &L->up_proj[e], &usel));
-        ATH_CHECK(tmp(f, &hh, act, 2, n, ie, 0));
-        OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&gsel, &usel, &hh, f->pool));
-        ATH_CHECK(tmp(f, &d, act, 2, n, H, 0));
-        ATH_CHECK(mm_w(f, &hh, &L->down_proj[e], &d));
-        OP(f, ATH_PROF_ELEMENTWISE, ath_hc_inject_fast(&acc, &d, &w, 1, &acc, f->pool));
+        xs[u] = xu, gs[u] = gu, us[u] = uu, hs[u] = hu, ds[u] = du;
+    }
+    if (fp8 && ne) {
+        for (int32_t u = 0; u < ne; u++) {
+            xp[2 * u] = xp[2 * u + 1] = &xs[u];
+            wp[2 * u] = &L->gate_proj[used[u]].w->t, sp[2 * u] = &L->gate_proj[used[u]].scale->t, op[2 * u] = &gs[u];
+            wp[2 * u + 1] = &L->up_proj[used[u]].w->t, sp[2 * u + 1] = &L->up_proj[used[u]].scale->t;
+            op[2 * u + 1] = &us[u];
+        }
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(2 * ne, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
+        OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&g_all, &u_all, &h_all, f->pool));
+        for (int32_t u = 0; u < ne; u++) {
+            xp[u] = &hs[u];
+            wp[u] = &L->down_proj[used[u]].w->t, sp[u] = &L->down_proj[used[u]].scale->t, op[u] = &ds[u];
+        }
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(ne, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
+    }
+    /* each expert's rows times their weights into out, in increasing expert id */
+    ath_tensor acc, w;
+    ATH_CHECK(tmp(f, &acc, act, 2, nr > 0 ? nr : 1, H, 0));
+    ATH_CHECK(tmp(f, &w, act, 2, nr > 0 ? nr : 1, 1, 0));
+    for (int64_t i = 0; i < nr; i++)
+        ath_store_f32(w.data, act, i, ath_load_f32(wts.data, act, slot[i]));
+    for (int32_t u = 0; u < ne; u++) {
+        const int64_t r0 = first[u], n = first[u + 1] - first[u];
+        ath_tensor au, wu, du;
+        ATH_CHECK(ath_tensor_slice(&acc, 0, r0, n, &au));
+        ATH_CHECK(ath_tensor_slice(&w, 0, r0, n, &wu));
+        ATH_CHECK(ath_tensor_slice(&d_all, 0, r0, n, &du));
         for (int64_t i = 0; i < n; i++)
-            memcpy((char *)out->data + (size_t)rows[i] * rb, (const char *)acc.data + (size_t)i * rb, rb);
-        ath_arena_reset(f->a, mark);
+            memcpy((char *)au.data + (size_t)i * rb, (const char *)out->data + (size_t)rows[r0 + i] * rb, rb);
+        OP(f, ATH_PROF_ELEMENTWISE, ath_hc_inject_fast(&au, &du, &wu, 1, &au, f->pool));
+        for (int64_t i = 0; i < n; i++)
+            memcpy((char *)out->data + (size_t)rows[r0 + i] * rb, (const char *)au.data + (size_t)i * rb, rb);
     }
 
     /* the shared expert, times sigmoid(its gate), added last */
