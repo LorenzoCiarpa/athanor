@@ -182,8 +182,10 @@ ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *
     ath_profile *prof = h ? h->profile : NULL;
     const double t0 = prof ? ath_clock_s() : 0.0;
     /* a prompt's pool runs are short and many: the workers wait busy
-     * between them (ath_pool_spin; step C4); decode keeps them sleeping */
-    enum { SPIN_MIN_TOKENS = 256, SPIN_US = 200 };
+     * between them (ath_pool_spin; step C4), yielding their cores now and
+     * then (step C5: from 16 tokens, a 128-token prompt +4.5 %); decode
+     * keeps them sleeping */
+    enum { SPIN_MIN_TOKENS = 16, SPIN_US = 200 };
     const bool spin = b->n_tokens >= SPIN_MIN_TOKENS;
     if (spin)
         ath_pool_spin(pool, SPIN_US);
