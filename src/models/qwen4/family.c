@@ -76,9 +76,43 @@ static ath_status load(ath_model *m, ath_arena *a)
     return declare_states(m, a, q);
 }
 
+/* Every bf16 matmul weight packed once (as Qwen3.5's, step C4): decode then
+ * reads each panel of 16 outputs as one stream, and a prompt skips packing
+ * them on every call. About 4.6 GB for Qwen4-35B-A3B (the routed experts are
+ * FP8 and stay as they are); the checkpoint's pages of the packed weights
+ * are released. */
+ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
+{
+    ath_qwen4_model *q = m->family_data;
+    if (q->packed)
+        return ATH_OK;
+    const uint32_t **packed = ath_arena_zalloc(a, (size_t)m->n_params * sizeof *packed, _Alignof(void *));
+    if (!packed)
+        return ATH_ERR_NOMEM;
+    for (uint32_t i = 0; i < m->n_params; i++) {
+        const ath_param *p = &m->params[i];
+        const bool matmul = p->role == ATH_ROLE_MIX_IN || p->role == ATH_ROLE_MIX_OUT || p->role == ATH_ROLE_MLP_IN ||
+                            p->role == ATH_ROLE_MLP_OUT || p->role == ATH_ROLE_GATE || p->role == ATH_ROLE_ROUTER ||
+                            p->role == ATH_ROLE_LM_HEAD;
+        const size_t n = matmul && !(p->flags & (ATH_P_UNUSED | ATH_P_DRAFT | ATH_P_SCALE)) ? ath_matmul_pack_bytes(&p->t)
+                                                                                         : 0;
+        if (!n)
+            continue;
+        void *d = ath_arena_alloc(a, n, 64);
+        if (!d)
+            return ATH_ERR_NOMEM;
+        ATH_CHECK(ath_matmul_pack(&p->t, d, pool));
+        packed[i] = d;
+        ath_safetensors_release(&m->ckpt, &p->t);
+    }
+    q->packed = packed;
+    return ATH_OK;
+}
+
 const ath_family ath_family_qwen4 = {
     .name = "qwen4",
     .match = ath_qwen4_match,
     .load = load,
     .forward = ath_qwen4_forward,
+    .prepare = ath_qwen4_prepare,
 };

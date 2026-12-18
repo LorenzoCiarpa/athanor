@@ -115,6 +115,13 @@ ATH_TEST(qwen4_tiny_pieces)
     ATH_EXPECT(memcmp(lw, l1, sizeof lw) == 0);
     ATH_EXPECT(memcmp(lw, lp, sizeof lw) == 0);
     ATH_EXPECT(same_state(&sw, &ss, &m) && same_state(&sw, &s1, &m) && same_state(&sw, &sp, &m));
+    /* the bf16 matmul weights packed (prepare): the same bits */
+    float lq[NTOK * Q4_V];
+    ath_state sq;
+    ATH_EXPECT_OK(ath_model_prepare(&m, &a, &pool));
+    ATH_REQUIRE_OK(run_pieces(&m, split, 3, &a, &scratch, &pool, &sq, lq));
+    ATH_EXPECT(memcmp(lw, lq, sizeof lw) == 0);
+    ATH_EXPECT(same_state(&sw, &sq, &m));
     bool finite = true, varied = false;
     for (int i = 0; i < NTOK * Q4_V; i++) {
         finite = finite && isfinite(lw[i]);

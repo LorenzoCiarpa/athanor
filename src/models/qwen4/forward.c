@@ -82,9 +82,26 @@ static void copy_cols(const ath_tensor *src, int64_t col, ath_tensor *dst)
                (size_t)dc * es);
 }
 
+/* A bf16 matmul weight with its packed copy, if prepare made one; rows r0 … r0
+ * + rows of it (r0 a multiple of 16) as the panels of that copy. */
+static ath_mm_weight mmw(const fwd *f, const ath_param *p)
+{
+    return (ath_mm_weight){.w = &p->t, .pairs = f->q->packed ? f->q->packed[p - f->m->params] : NULL};
+}
+
+static ath_mm_weight mmw_rows(const fwd *f, const ath_param *p, int64_t r0, const ath_tensor *slice)
+{
+    ath_mm_weight w = mmw(f, p);
+    w.w = slice;
+    if (w.pairs)
+        w.pairs += (size_t)(r0 / 16) * (size_t)((p->t.shape[1] + 1) / 2) * 16;
+    return w;
+}
+
 static ath_status mm(fwd *f, const ath_tensor *x, const ath_param *w, ath_tensor *out)
 {
-    OP(f, ATH_PROF_MATMUL, ath_matmul_fast(x, &w->t, out, f->pool, f->a));
+    const ath_mm_weight mw = mmw(f, w);
+    OP(f, ATH_PROF_MATMUL, ath_matmul_fast_w(x, &mw, out, f->pool, f->a));
     return ATH_OK;
 }
 
@@ -152,8 +169,10 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen4_layer *L, const ath_ten
     ATH_CHECK(tmp(f, &a, act, 2, T, nv, 0));
     ATH_CHECK(tmp(f, &b, act, 2, T, nv, 0));
     {
-        const ath_mm_weight w[6] = {{.w = &wpart[0]}, {.w = &wpart[1]}, {.w = &wpart[2]},
-                                    {.w = &L->z_proj->t}, {.w = &L->a_proj->t}, {.w = &L->b_proj->t}};
+        const ath_mm_weight w[6] = {mmw_rows(f, L->qkv_proj, start[0], &wpart[0]),
+                                    mmw_rows(f, L->qkv_proj, start[1], &wpart[1]),
+                                    mmw_rows(f, L->qkv_proj, start[2], &wpart[2]),
+                                    mmw(f, L->z_proj), mmw(f, L->a_proj), mmw(f, L->b_proj)};
         ath_tensor *o[6] = {&qp, &kp, &vp, &z, &a, &b};
         OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 6, f->pool, f->a));
     }
@@ -355,7 +374,7 @@ static ath_status attention(fwd *f, const ath_qwen4_layer *L, const ath_tensor *
     ATH_CHECK(tmp(f, &k, act, 2, T, nkv * hd, 0));
     ATH_CHECK(view(&v_new, &v_flat, 2, T, nkv * hd, 0));
     {
-        const ath_mm_weight w[3] = {{.w = &L->q_proj->t}, {.w = &L->k_proj->t}, {.w = &L->v_proj->t}};
+        const ath_mm_weight w[3] = {mmw(f, L->q_proj), mmw(f, L->k_proj), mmw(f, L->v_proj)};
         ath_tensor *o[3] = {&qg, &k, &v_flat};
         OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 3, f->pool, f->a));
     }
@@ -521,7 +540,7 @@ static ath_status moe(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath
     ath_tensor sh, sd, sg;
     ATH_CHECK(tmp(f, &sh, act, 2, T, c->shared_inter, 0));
     {
-        const ath_mm_weight gw = {.w = &L->shared_gate_proj->t}, uw = {.w = &L->shared_up_proj->t};
+        const ath_mm_weight gw = mmw(f, L->shared_gate_proj), uw = mmw(f, L->shared_up_proj);
         OP(f, ATH_PROF_MATMUL, ath_matmul_swiglu_fast(h, &gw, &uw, &sh, f->pool, f->a));
     }
     ATH_CHECK(tmp(f, &sd, act, 2, T, H, 0));
@@ -689,6 +708,7 @@ ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *
     ath_tensor rows = out;
     if (b->logits->shape[0] == 1)
         ATH_CHECK(ath_tensor_slice(&out, 0, T - 1, 1, &rows));
-    OP(&f, ATH_PROF_HEAD, ath_matmul_fast(&rows, &q->head->t, b->logits, f.pool, f.a));
+    const ath_mm_weight hw = mmw(&f, q->head);
+    OP(&f, ATH_PROF_HEAD, ath_matmul_fast_w(&rows, &hw, b->logits, f.pool, f.a));
     return ATH_OK;
 }

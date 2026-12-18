@@ -105,6 +105,9 @@ typedef struct {
     ath_qwen4_ple     ple[ATH_QWEN4_MAX_PLE];
     const ath_param  *embed, *head;
     ath_qwen4_hc      mixer;    /* the final mix    */
+    /* [n_params], after prepare: the packed copy (ath_matmul_pack) of each
+     * bf16 matmul weight, NULL for the others; NULL before */
+    const uint32_t  **packed;
 } ath_qwen4_model;
 
 /* config.c */
@@ -113,6 +116,9 @@ ath_status ath_qwen4_config_parse(ath_qwen4_config *c, ath_arena *a, const ath_j
 
 /* weights.c */
 ath_status ath_qwen4_bind(ath_model *m, ath_arena *a, ath_qwen4_model *q);
+
+/* family.c: the bf16 matmul weights' packed copies (the family's prepare) */
+ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
 
 /* forward.c */
 ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
