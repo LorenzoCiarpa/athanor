@@ -416,6 +416,23 @@ ATH_TEST(rows_fast_same_bits)
             }
         }
 
+    /* the convolution by tokens (step C4): channels past the last block of
+     * 16, other tap counts, and weights too large for its stack buffer */
+    static const int64_t conv_shapes[][3] = {{20, 50, 3}, {17, 16, 1}, {40, 9000, 4}, {64, 130, 6}};   /* T, C, K */
+    for (size_t i = 0; i < ATH_ARRAY_LEN(conv_shapes); i++)
+        for (int c = 0; c < 2; c++) {
+            const int64_t T = conv_shapes[i][0], C = conv_shapes[i][1], K = conv_shapes[i][2];
+            ath_tensor xc = random_tensor(dt[c], 2, (const int64_t[]){T, C});
+            ath_tensor wc = random_tensor(dt[1 - c], 3, (const int64_t[]){C, 1, K});
+            ath_tensor s0 = random_tensor(dt[c], 2, (const int64_t[]){K - 1, C});
+            ath_tensor sr = copy_of(&s0), sf = copy_of(&s0);
+            ath_tensor rc = mk(dt[c], 2, (const int64_t[]){T, C}, NULL), fc = mk(dt[c], 2, (const int64_t[]){T, C}, NULL);
+            ATH_EXPECT_OK(ath_conv_ref(&xc, &wc, &sr, c ? ATH_ACT_NONE : ATH_ACT_SILU, &rc));
+            ATH_EXPECT_OK(ath_conv_fast(&xc, &wc, &sf, c ? ATH_ACT_NONE : ATH_ACT_SILU, &fc, &pool));
+            ATH_EXPECT(same_bits(&rc, &fc));
+            ATH_EXPECT(same_bits(&sr, &sf));
+        }
+
     /* the arguments are checked as in the references */
     ath_tensor x = F(SHAPE(2, 4), NULL), o = F(SHAPE(2, 3), NULL), w = F(SHAPE(4), NULL);
     ATH_EXPECT_STATUS(ath_rmsnorm_fast(&x, &w, 0.0f, 1e-6f, &o, &pool), ATH_ERR_INVALID_ARG);

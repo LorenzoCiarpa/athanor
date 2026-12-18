@@ -1149,6 +1149,20 @@ What was implemented:
 - Packing happens in `ath_model_prepare`, not in `load`: `inspect` and the tests that only open the model do not pay 1.5 GB and a second or so; `chat` and `bench` call it. After each weight is packed, its pages in the checkpoint's mapping are released; the embedding (the tied head) and the scalar paths read them again from the file if needed.
 - The forward tests without `prepare` run the per-call path, so both paths stay covered.
 
+#### C4.6 The convolution by tokens
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/conv.c` | Changed | `conv_rows16`: tokens t0 … t1 − 1 of every channel; `ath_conv_fast` runs a prompt by tokens, with the weights as fp32 `[K][C]` on its stack, then writes the state |
+| `src/models/qwen35/forward.c` | Changed | `copy_cols` copies several column ranges in one run of the pool, by ranges of rows |
+| `tests/test_ops.c` | Changed | `rows_fast_same_bits`: the convolution by tokens with channels past the last block of 16, 1, 3 and 6 taps, no activation, and weights too large for the stack buffer |
+
+What was implemented:
+
+- Tasks of 16 channels read 32 bytes of every row of C channels (12 KiB apart at C = 6144) over the whole prompt; tasks of tokens read and write whole rows. Each output is the same sum in the same order, and the state (the last K − 1 rows of [state; x]) is written after the run, when no output needs the old one.
+- The weights are converted to fp32 `[K][C]` once per call on the caller's stack (at most 32768 values: 128 KiB); a larger weight, or fewer than 16 tokens, keeps the tasks of channels.
+- The copies out of the convolution's output (q, k, v) and out of `q_proj` (query and gate) run on the pool above 256 KiB.
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

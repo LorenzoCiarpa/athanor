@@ -17,7 +17,7 @@ The exact markup of the chat template (roles, tool definitions, tool calls and r
 
 ## Forward pass
 
-`forward.c` follows the contract of `docs/contract/qwen35-0.8b.md` op by op. Activations are stored in the state's dtype: bf16 rounds each op's output once, f32 keeps everything in fp32. The values the reference keeps in fp32 whatever the activation dtype stay fp32: the L2-normalized q and k, the decay `g`, the recurrent state and the logits. Strided slices (query and gate interleaved per head in `q_proj`, q/k/v inside the convolution output) are copied out into contiguous tensors, because the ops take contiguous tensors only; the copies are exact. Values go straight into the KV cache from `v_proj`, keys after QK-norm and RoPE. Working tensors come from the scratch arena and are released after every layer: one layer's worth for the tokens of the call.
+`forward.c` follows the contract of `docs/contract/qwen35-0.8b.md` op by op. Activations are stored in the state's dtype: bf16 rounds each op's output once, f32 keeps everything in fp32. The values the reference keeps in fp32 whatever the activation dtype stay fp32: the L2-normalized q and k, the decay `g`, the recurrent state and the logits. Strided slices (query and gate interleaved per head in `q_proj`, q/k/v inside the convolution output) are copied out into contiguous tensors, because the ops take contiguous tensors only; the copies are exact, and a prompt's run on the pool by ranges of rows (step C4). Values go straight into the KV cache from `v_proj`, keys after QK-norm and RoPE. Working tensors come from the scratch arena and are released after every layer: one layer's worth for the tokens of the call.
 
 | State buffer | Layout | Qwen3.5-0.8B, bf16 |
 | --- | --- | --- |

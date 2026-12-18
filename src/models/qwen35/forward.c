@@ -93,14 +93,48 @@ static ath_status wrap(ath_tensor *t, ath_dtype dt, void *data, int32_t ndim, in
 /* dst[r, :] = src[r, col : col + n] for every row r, n the last dimension of
  * dst: a slice of the last dimension copied out (exactly) so that the ops get
  * contiguous tensors. src and dst have the same dtype and number of rows. */
-static void copy_cols(const ath_tensor *src, int64_t col, ath_tensor *dst)
+/* dst[i] = the columns col[i] … of every row of src, for i < n, as many as
+ * dst[i]'s last dimension; exact copies. A prompt's copies run on the pool
+ * in ranges of rows (step C4: at 4096 tokens they took about 2 ms per
+ * layer on the calling thread). */
+typedef struct {
+    const ath_tensor  *src;
+    ath_tensor *const *dst;
+    const int64_t     *col;
+    int32_t            n;
+    int64_t            rows;
+} cols_job;
+
+static void copy_rows(const cols_job *j, int64_t r0, int64_t r1)
 {
-    const size_t es = ath_dtype_size(src->dtype);
-    const int64_t sc = src->shape[src->ndim - 1], dc = dst->shape[dst->ndim - 1];
-    const int64_t rows = ath_tensor_numel(dst) / dc;
-    for (int64_t r = 0; r < rows; r++)
-        memcpy((char *)dst->data + (size_t)(r * dc) * es, (const char *)src->data + (size_t)(r * sc + col) * es,
-               (size_t)dc * es);
+    const size_t es = ath_dtype_size(j->src->dtype);
+    const int64_t sc = j->src->shape[j->src->ndim - 1];
+    for (int32_t i = 0; i < j->n; i++) {
+        const int64_t dc = j->dst[i]->shape[j->dst[i]->ndim - 1];
+        for (int64_t r = r0; r < r1; r++)
+            memcpy((char *)j->dst[i]->data + (size_t)(r * dc) * es,
+                   (const char *)j->src->data + (size_t)(r * sc + j->col[i]) * es, (size_t)dc * es);
+    }
+}
+
+static void cols_task(void *ctx, int32_t t, int32_t n)
+{
+    const cols_job *j = ctx;
+    copy_rows(j, j->rows * t / n, j->rows * (t + 1) / n);
+}
+
+static void copy_cols(fwd *f, const ath_tensor *src, ath_tensor *const *dst, const int64_t *col, int32_t n)
+{
+    enum { MIN_BYTES_PER_RUN = 1 << 18, TASKS_PER_THREAD = 4 };
+    const cols_job j = {.src = src, .dst = dst, .col = col, .n = n,
+                        .rows = ath_tensor_numel(dst[0]) / dst[0]->shape[dst[0]->ndim - 1]};
+    const int32_t threads = ath_pool_threads(f->pool);
+    if (threads < 2 || ath_tensor_nbytes(src) < MIN_BYTES_PER_RUN) {
+        copy_rows(&j, 0, j.rows);
+        return;
+    }
+    const int64_t tasks = (int64_t)threads * TASKS_PER_THREAD;
+    ath_pool_run(f->pool, (int32_t)(tasks < j.rows ? tasks : j.rows), cols_task, (void *)&j);
 }
 
 /* ---- mixers --------------------------------------------------------------------- */
@@ -141,8 +175,10 @@ static ath_status attention(fwd *f, const ath_qwen35_layer *L, const ath_tensor 
     ATH_CHECK(view(&qg, &qg_rows, 2, T * nh, 2 * hd, 0));
     ATH_CHECK(view(&q, &q_rows, 2, T * nh, hd, 0));
     ATH_CHECK(view(&gate, &gate_rows, 2, T * nh, hd, 0));
-    copy_cols(&qg_rows, 0, &q_rows);     /* per head: query [0, hd), gate [hd, 2 hd) */
-    copy_cols(&qg_rows, hd, &gate_rows);
+    {   /* per head: query [0, hd), gate [hd, 2 hd) */
+        ath_tensor *dst[2] = {&q_rows, &gate_rows};
+        copy_cols(f, &qg_rows, dst, (const int64_t[]){0, hd}, 2);
+    }
 
     /* QK-norm (zero-centered, per head), then RoPE; rotated keys into the cache */
     ath_tensor qn, kn, qn3, kn3, qr;
@@ -204,9 +240,10 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     ATH_CHECK(view(&q, &q2, 2, T, key_dim, 0));
     ATH_CHECK(view(&k, &k2, 2, T, key_dim, 0));
     ATH_CHECK(view(&v, &v2, 2, T, value_dim, 0));
-    copy_cols(&mixed, 0, &q2);
-    copy_cols(&mixed, key_dim, &k2);
-    copy_cols(&mixed, 2 * key_dim, &v2);
+    {
+        ath_tensor *dst[3] = {&q2, &k2, &v2};
+        copy_cols(f, &mixed, dst, (const int64_t[]){0, key_dim, 2 * key_dim}, 3);
+    }
 
     /* fp32 from here on, as in the reference: L2 norm, gates, recurrence */
     ath_tensor qn, kn, g, beta, rec, o;

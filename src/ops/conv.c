@@ -6,7 +6,9 @@
  * token at a time) gives the same outputs as fed at once. The reference keeps
  * K inputs per channel; the oldest never reaches an output (contract, Gated
  * DeltaNet layer). Channels never mix: ath_conv_fast runs the reference's
- * loop over ranges of channels on the threads of a pool (par.h).
+ * loop over ranges of channels on the threads of a pool (par.h). Outputs
+ * never depend on other outputs either, so a prompt runs by ranges of tokens
+ * instead (step C4), and the state is written after them.
  */
 #include "ops/check.h"
 #include "ops/ops.h"
@@ -26,6 +28,7 @@ typedef struct {
     const ath_tensor *x, *w, *state, *out;
     ath_act           act;
     int64_t           K;
+    const float      *wt;   /* by tokens (step C4): the weights as fp32 [K][C] */
 } cj;
 
 static ath_status check(const ath_tensor *x, const ath_tensor *w, const ath_tensor *state, ath_act act,
@@ -128,6 +131,44 @@ static void conv_cols16(const void *ctx, int64_t c0, int64_t c1)
         conv_cols(ctx, c, c1);
 }
 
+/* Tokens t0 .. t1 − 1 of every channel (step C4), the state left as it is:
+ * each output is the sum conv_cols computes, the taps in the same order.
+ * A task reads whole rows of [state; x] and writes whole rows of out, where
+ * tasks of channels read 32 bytes every row of C channels; the weights come
+ * from j->wt, converted once per call. */
+__attribute__((target("avx512f")))
+static void conv_rows16(const void *ctx, int64_t t0, int64_t t1)
+{
+    const cj *j = ctx;
+    const ath_tensor *x = j->x, *state = j->state;
+    const int64_t C = x->shape[1], K = j->K, past = K - 1, C16 = C / 16 * 16;
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    for (int64_t t = t0; t < t1; t++) {
+        for (int64_t c = 0; c < C16; c += 16) {
+            __m512 acc = _mm512_setzero_ps();
+            for (int64_t jj = 0; jj < K; jj++) {
+                const int64_t row = t + jj;   /* row of xx = [state; x] */
+                const __m512 in = row < past ? ops_load16(state, row * C + c) : ops_load16(x, (row - past) * C + c);
+                acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(j->wt + jj * C + c), in));
+            }
+            if (j->act == ATH_ACT_SILU) {
+                const __m512 na = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(acc), sign));
+                acc = _mm512_div_ps(acc, _mm512_add_ps(one, ops_expf16(na)));
+            }
+            ops_store16(j->out, t * C + c, acc);
+        }
+        for (int64_t c = C16; c < C; c++) {   /* the channels past the last block */
+            float acc = 0.0f;
+            for (int64_t jj = 0; jj < K; jj++)
+                acc += j->wt[jj * C + c] * xx(state, x, t + jj, c);
+            if (j->act == ATH_ACT_SILU)
+                acc = acc / (1.0f + ops_expf(-acc));
+            st(j->out, t * C + c, acc);
+        }
+    }
+}
+
 /* Blocks b0 .. b1 − 1 of 16 channels (the last may be partial). */
 static void conv_blocks16(const void *ctx, int64_t b0, int64_t b1)
 {
@@ -152,6 +193,23 @@ ath_status ath_conv_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *s
     ATH_CHECK(check(x, w, state, act, out, &j));
     const double work = (double)ath_tensor_numel(x) * ((double)j.K + (act == ATH_ACT_SILU ? 20.0 : 0.0));
 #ifdef OPS_HAVE_AVX512
+    /* A prompt by tokens (step C4), with the weights as fp32 [K][C] on this
+     * stack, then the state; decode, or a weight too large for the stack,
+     * in blocks of 16 channels */
+    enum { BY_TOKENS_MIN_T = 16, MAX_WT = 32768 };
+    const int64_t T = x->shape[0], C = x->shape[1];
+    if (ops_avx512() && T >= BY_TOKENS_MIN_T && C * j.K <= MAX_WT) {
+        float wt[MAX_WT];
+        for (int64_t c = 0; c < C; c++)
+            for (int64_t jj = 0; jj < j.K; jj++)
+                wt[jj * C + c] = ld(w, c * j.K + jj);
+        j.wt = wt;
+        ops_par_rows(pool, T, work, conv_rows16, &j);
+        for (int64_t i = 0; i < j.K - 1; i++)   /* the new state, as conv_cols writes it */
+            for (int64_t c = 0; c < C; c++)
+                st(state, i * C + c, xx(state, x, T + i, c));
+        return ATH_OK;
+    }
     if (ops_avx512()) {   /* in whole blocks of 16 channels */
         ops_par_rows(pool, (x->shape[1] + 15) / 16, work, conv_blocks16, &j);
         return ATH_OK;
