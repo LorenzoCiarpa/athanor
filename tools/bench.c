@@ -21,6 +21,14 @@
  * --profile (step C4) adds the time of each kind of op per forward call of
  * a test, warm-up runs included and a tg test's depth prompt excluded,
  * through the forward pass's hooks (ath_profile).
+ *
+ * --mtp (step C6) decodes speculatively with the model's draft head
+ * (src/infer/spec.h): the depth prompt runs through the draft head too,
+ * and a tg test's tokens are those of plain decoding, one or two per pass
+ * of the main model. The report adds the share of the guesses kept, the
+ * tokens per pass and the time per pass of the main model and of the draft
+ * head. The acceptance depends on the text: on pseudo-random ids it is not
+ * the one of a conversation (athanor chat --mtp --stats).
  */
 #include "commands.h"
 
@@ -29,6 +37,7 @@
 #include "core/json.h"
 #include "core/rng.h"
 #include "core/threads.h"
+#include "infer/spec.h"
 #include "model/model.h"
 #include "ops/ops.h"
 #include "version.h"
@@ -64,6 +73,8 @@ void ath_cmd_bench_usage(FILE *out)
             "  --f32                 f32 activations and state (default bf16, as athanor chat)\n"
             "  --seed <n>            seed of the token ids (default 1)\n"
             "  --profile             also the time of each kind of op per forward call\n"
+            "  --mtp                 decode speculatively with the model's draft head (multi-token\n"
+            "                        prediction): guesses kept, main and draft time per pass\n"
             "  --json <file>         write the report there\n",
             MAX_REPS);
 }
@@ -74,7 +85,7 @@ typedef struct {
     int32_t     n_prompts, n_depths;
     int32_t     gen, reps, warmup, chunk, threads;
     uint64_t    seed;
-    bool        f32, profile;
+    bool        f32, profile, mtp;
 } options;
 
 typedef struct {
@@ -86,6 +97,9 @@ typedef struct {
     double  ttft[MAX_REPS];
     int32_t runs;
     ath_profile prof;    /* --profile: every forward call of the test's runs           */
+    /* --mtp, over the measured runs of a tg test */
+    uint64_t passes, accepted, reruns;
+    double   t_main, t_draft;
 } result;
 
 typedef struct {
@@ -97,6 +111,8 @@ typedef struct {
     ath_arena   *scratch;
     int32_t     *ids;          /* the pseudo-random token ids                     */
     ath_sampler  greedy;
+    ath_spec     sp;           /* --mtp: the speculative decoder of st            */
+    bool         spec;
 } bench;
 
 static double now_s(void)
@@ -161,12 +177,43 @@ static ath_status run_pp(bench *b, const options *o, int64_t n, const ath_hooks 
     return ATH_OK;
 }
 
-/* The state after the depth prompt, kept in b->snap for every run of a tg test. */
+/* The state after the depth prompt, kept in b->snap for every run of a tg
+ * test; with --mtp the draft head has run over it too. */
 static ath_status prepare_tg(bench *b, const options *o, int64_t depth)
 {
     ath_state_reset(&b->st, &b->m);
-    ATH_CHECK(feed(b, b->ids, depth, o->chunk, false, NULL));
+    if (b->spec)
+        ATH_CHECK(ath_spec_feed(&b->sp, b->ids, (int32_t)depth, NULL));
+    else
+        ATH_CHECK(feed(b, b->ids, depth, o->chunk, false, NULL));
     return ath_state_copy(&b->snap, &b->st, &b->m);
+}
+
+/* --mtp: the token after the depth prompt through the main model and the
+ * draft head, then gen tokens in all, one or two per pass. */
+static ath_status run_tg_spec(bench *b, const options *o, int64_t depth, result *r, bool measured, double *secs)
+{
+    ATH_CHECK(ath_state_copy(&b->st, &b->snap, &b->m));
+    const ath_spec c0 = b->sp;
+    double t0 = now_s();
+    ATH_CHECK(ath_spec_feed(&b->sp, b->ids + depth, 1, b->logits.data));
+    int32_t tok;
+    ATH_CHECK(ath_sample_ref(&b->logits, &b->greedy, 0.0, b->scratch, &tok));
+    ATH_CHECK(ath_spec_begin(&b->sp, tok));
+    for (int32_t i = 1; i < o->gen;) {
+        int32_t out[2], k;
+        ATH_CHECK(ath_spec_step(&b->sp, 0.0, NULL, NULL, out, &k));
+        i += k;
+    }
+    *secs = now_s() - t0;
+    if (measured) {
+        r->passes += b->sp.passes - c0.passes;
+        r->accepted += b->sp.accepted - c0.accepted;
+        r->reruns += b->sp.reruns - c0.reruns;
+        r->t_main += b->sp.t_main - c0.t_main;
+        r->t_draft += b->sp.t_draft - c0.t_draft;
+    }
+    return ATH_OK;
 }
 
 static ath_status run_tg(bench *b, const options *o, int64_t depth, const ath_hooks *h, double *secs)
@@ -236,7 +283,10 @@ static ath_status run_test(bench *b, const options *o, result *r)
     const ath_hooks *h = o->profile ? &hooks : NULL;
     for (int32_t i = 0; i < o->warmup + o->reps; i++) {
         double secs = 0, ttft = 0;
-        ATH_CHECK(r->decode ? run_tg(b, o, r->depth, h, &secs) : run_pp(b, o, r->n, h, &secs, &ttft));
+        if (r->decode && b->spec)
+            ATH_CHECK(run_tg_spec(b, o, r->depth, r, i >= o->warmup, &secs));
+        else
+            ATH_CHECK(r->decode ? run_tg(b, o, r->depth, h, &secs) : run_pp(b, o, r->n, h, &secs, &ttft));
         if (i >= o->warmup) {
             r->s[r->runs] = secs;
             r->ttft[r->runs++] = ttft;
@@ -247,13 +297,19 @@ static ath_status run_test(bench *b, const options *o, result *r)
         tps[i] = (double)r->n / r->s[i];
     stats(tps, r->runs, &med, &lo, &hi);
     printf("%-16s %8.1f tok/s  (min %.1f, max %.1f)", r->name, med, lo, hi);
-    if (r->decode) {
+    if (r->decode && b->spec) {
+        const double np = r->passes ? (double)r->passes : 1.0;
+        printf("  %.3f ms/token; %.0f%% of the guesses kept, %.2f tokens per pass, %llu reruns; per pass: main "
+               "%.2f ms, draft %.2f ms\n",
+               1e3 / med, 100.0 * (double)r->accepted / np, (double)(r->n * r->runs) / np,
+               (unsigned long long)r->reruns, 1e3 * r->t_main / np, 1e3 * r->t_draft / np);
+    } else if (r->decode) {
         printf("  %.3f ms/token\n", 1e3 / med);
     } else {
         stats(r->ttft, r->runs, &med, &lo, &hi);
         printf("  TTFT %.1f ms\n", 1e3 * med);
     }
-    if (o->profile)
+    if (o->profile && !(r->decode && b->spec))
         print_profile(&r->prof);
     fflush(stdout);
     return ATH_OK;
@@ -371,9 +427,11 @@ static ath_status write_report(const bench *b, const options *o, const result *r
     ATH_CHECK(ath_buf_printf(j,
                              ",\n  \"workload\": {\"tokens\": \"pseudo-random ids (ath_rng, seed %llu)\", "
                              "\"batch\": 1, \"prompt_chunk\": %d, \"context\": %d, \"activations\": \"%s\", "
-                             "\"sampling\": \"greedy\", \"decode\": \"one forward call per token, "
-                             "ath_sample_ref\", \"device\": \"cpu\"}",
-                             (unsigned long long)o->seed, o->chunk, b->st.capacity, o->f32 ? "f32" : "bf16"));
+                             "\"sampling\": \"greedy\", \"decode\": \"%s\", \"device\": \"cpu\"}",
+                             (unsigned long long)o->seed, o->chunk, b->st.capacity, o->f32 ? "f32" : "bf16",
+                             b->spec ? "speculative with the draft head (--mtp): the guess verified in one pass "
+                                       "with the next token, ath_sample_ref"
+                                     : "one forward call per token, ath_sample_ref"));
     ATH_CHECK(ath_buf_printf(j,
                              ",\n  \"method\": {\"warmup_runs\": %d, \"measured_runs\": %d, \"statistic\": "
                              "\"median, with min and max\", \"timer\": \"CLOCK_MONOTONIC around whole calls\", "
@@ -394,7 +452,20 @@ static ath_status write_report(const bench *b, const options *o, const result *r
             ATH_CHECK(write_stats(j, "ms_per_token", r->s, r->runs, 1e3 / (double)r->n, false));
         else
             ATH_CHECK(write_stats(j, "ttft_ms", r->ttft, r->runs, 1e3, false));
-        if (o->profile) {
+        if (r->decode && b->spec) {
+            const double np = r->passes ? (double)r->passes : 1.0;
+            ATH_CHECK(ath_buf_printf(j, ", \"mtp\": {\"passes\": %llu, \"guesses_kept\": ",
+                                     (unsigned long long)r->passes));
+            ATH_CHECK(ath_json_write_double(j, (double)r->accepted / np));
+            ATH_CHECK(ath_buf_printf(j, ", \"reruns\": %llu, \"tokens_per_pass\": ", (unsigned long long)r->reruns));
+            ATH_CHECK(ath_json_write_double(j, (double)(r->n * r->runs) / np));
+            ATH_CHECK(ath_buf_puts(j, ", \"main_ms_per_pass\": "));
+            ATH_CHECK(ath_json_write_double(j, 1e3 * r->t_main / np));
+            ATH_CHECK(ath_buf_puts(j, ", \"draft_ms_per_pass\": "));
+            ATH_CHECK(ath_json_write_double(j, 1e3 * r->t_draft / np));
+            ATH_CHECK(ath_buf_puts(j, "}"));
+        }
+        if (o->profile && !(r->decode && b->spec)) {
             double ms[ATH_PROF_KINDS + 2];
             profile_ms(&r->prof, ms);
             ATH_CHECK(ath_buf_printf(j, ", \"profile\": {\"calls\": %lld, \"ms_per_call\": {",
@@ -458,6 +529,8 @@ static int parse(int argc, char **argv, options *o)
             o->f32 = true, takes = false;
         else if (!strcmp(a, "--profile"))
             o->profile = true, takes = false;
+        else if (!strcmp(a, "--mtp"))
+            o->mtp = true, takes = false;
         else if (a[0] != '-' && !o->model)
             o->model = a, takes = false;
         else
@@ -491,8 +564,9 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
     int64_t ctx = 1;
     for (int32_t i = 0; i < o.n_prompts; i++)
         ctx = o.prompts[i] + 1 > ctx ? o.prompts[i] + 1 : ctx;
+    const int64_t extra = o.mtp ? 3 : 1;   /* --mtp: the last pass may hold 2 tokens more */
     for (int32_t i = 0; o.gen > 0 && i < o.n_depths; i++)
-        ctx = o.depths[i] + o.gen + 1 > ctx ? o.depths[i] + o.gen + 1 : ctx;
+        ctx = o.depths[i] + o.gen + extra > ctx ? o.depths[i] + o.gen + extra : ctx;
     const ath_dtype act = o.f32 ? ATH_DTYPE_F32 : ATH_DTYPE_BF16;
 
     ath_status st = ath_model_open(&b.m, a, o.model);
@@ -506,6 +580,12 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
         st = ath_state_init(&b.st, &b.m, act, (int32_t)ctx, a);
     if (st == ATH_OK && o.gen > 0 && o.n_depths > 0)
         st = ath_state_init(&b.snap, &b.m, act, (int32_t)ctx, a);
+    if (st == ATH_OK && o.mtp) {
+        st = ath_spec_open(&b.sp, &b.m, &b.st, &b.pool, &b.greedy, o.chunk > 0 ? o.chunk : (int32_t)ctx, a);
+        if (st == ATH_ERR_UNSUPPORTED)
+            fprintf(stderr, "athanor bench: --mtp: the model has no draft head\n");
+        b.spec = st == ATH_OK;
+    }
     if (st == ATH_OK) {
         float *lg = ath_arena_alloc(a, (size_t)b.m.vocab_size * sizeof(float), 64);
         b.ids = ath_arena_alloc(a, (size_t)ctx * sizeof *b.ids, 64);
@@ -524,9 +604,9 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
         st = ATH_ERR_NOMEM;
     if (st == ATH_OK)
         printf("athanor bench: %s on the CPU, %d threads, %s activations, context %lld, %d runs after %d "
-               "warm-up\n",
+               "warm-up%s\n",
                b.m.family->name, ath_pool_threads(&b.pool), o.f32 ? "f32" : "bf16", (long long)ctx, o.reps,
-               o.warmup);
+               o.warmup, b.spec ? ", decode speculative with the draft head (--mtp)" : "");
     for (int32_t i = 0; st == ATH_OK && i < o.n_prompts; i++) {
         result *r = &res[n_res++];
         r->n = o.prompts[i];
@@ -544,6 +624,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
     if (st == ATH_OK && o.json)
         printf("report: %s\n", o.json);
 
+    if (b.spec)
+        ath_spec_close(&b.sp);
     if (b.pool_open)
         ath_pool_free(&b.pool);
     ath_model_close(&b.m);
