@@ -113,6 +113,25 @@ static inline uint16_t ath_f32_to_bf16(float f)
     return (uint16_t)(u >> 16);
 }
 
+/* An F8_E4M3 value (OCP e4m3fn: bias 7, no infinities, 0x7F and 0xFF NaN)
+ * as a float, exactly: e4m3's 4 significant bits fit any wider format. */
+static inline float ath_f8e4m3_to_f32(uint8_t b)
+{
+    const int e = (b >> 3) & 15, m = b & 7;
+    float v;
+    if (e == 15 && m == 7) {
+        union { uint32_t u; float f; } nan = {0x7fc00000u};
+        v = nan.f;
+    } else if (e == 0) {
+        v = (float)m * 0x1p-9f;                       /* subnormal: m · 2^−9 */
+    } else {
+        v = (float)(8 + m) * 0x1p-10f;                /* (1 + m/8) · 2^(e − 7) */
+        for (int i = 0; i < e; i++)
+            v *= 2.0f;
+    }
+    return (b & 0x80) ? -v : v;
+}
+
 /* Element i of a buffer holding values of dtype dt (f32 or bf16), as a float.
  * The reference ops read and write activations and weights through these. */
 static inline float ath_load_f32(const void *data, ath_dtype dt, int64_t i)

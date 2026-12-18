@@ -27,7 +27,7 @@ static float xx(const ath_tensor *state, const ath_tensor *x, int64_t r, int64_t
 typedef struct {
     const ath_tensor *x, *w, *state, *out;
     ath_act           act;
-    int64_t           K;
+    int64_t           K, dil;   /* taps, and the distance between them (step C9) */
     const float      *wt;   /* by tokens (step C4): the weights as fp32 [K][C] */
     /* ath_conv_l2norm_fast (step C5): heads of dh channels, rounded to rdt,
      * then L2-normalized with eps into out (f32) */
@@ -36,8 +36,8 @@ typedef struct {
     float             eps;
 } cj;
 
-static ath_status check(const ath_tensor *x, const ath_tensor *w, const ath_tensor *state, ath_act act,
-                        const ath_tensor *out, cj *j)
+static ath_status check_dil(const ath_tensor *x, const ath_tensor *w, const ath_tensor *state, int64_t dil,
+                            ath_act act, const ath_tensor *out, cj *j)
 {
     static const char op[] = "conv";
     ATH_CHECK(ops_float(x, op, "x"));
@@ -52,13 +52,19 @@ static ath_status check(const ath_tensor *x, const ath_tensor *w, const ath_tens
         return ops_fail(ATH_ERR_INVALID_ARG, op, "w must be [%lld, K] or [%lld, 1, K]", (long long)C,
                         (long long)C);
     const int64_t K = w->shape[w->ndim - 1];
-    if (K < 1 || state->ndim != 2 || state->shape[0] != K - 1 || state->shape[1] != C)
-        return ops_fail(ATH_ERR_INVALID_ARG, op, "state must be [K - 1, C] = [%lld, %lld]",
-                        (long long)(K - 1), (long long)C);
+    if (K < 1 || dil < 1 || state->ndim != 2 || state->shape[0] != (K - 1) * dil || state->shape[1] != C)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "state must be [(K - 1) dilation, C] = [%lld, %lld]",
+                        (long long)((K - 1) * dil), (long long)C);
     if (act != ATH_ACT_NONE && act != ATH_ACT_SILU)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "unknown activation %d", (int)act);
-    *j = (cj){.x = x, .w = w, .state = state, .out = out, .act = act, .K = K};
+    *j = (cj){.x = x, .w = w, .state = state, .out = out, .act = act, .K = K, .dil = dil};
     return ATH_OK;
+}
+
+static ath_status check(const ath_tensor *x, const ath_tensor *w, const ath_tensor *state, ath_act act,
+                        const ath_tensor *out, cj *j)
+{
+    return check_dil(x, w, state, 1, act, out, j);
 }
 
 /* Channels c0 .. c1 − 1: their outputs at every token, then their state.
@@ -67,12 +73,12 @@ static void conv_cols(const void *ctx, int64_t c0, int64_t c1)
 {
     const cj *j = ctx;
     const ath_tensor *x = j->x, *w = j->w, *state = j->state;
-    const int64_t T = x->shape[0], C = x->shape[1], K = j->K;
+    const int64_t T = x->shape[0], C = x->shape[1], K = j->K, dil = j->dil, past = state->shape[0];
     for (int64_t t = 0; t < T; t++)
         for (int64_t c = c0; c < c1; c++) {
             float acc = 0.0f;
             for (int64_t jj = 0; jj < K; jj++)
-                acc += ld(w, c * K + jj) * xx(state, x, t + jj, c);
+                acc += ld(w, c * K + jj) * xx(state, x, t + jj * dil, c);
             if (j->act == ATH_ACT_SILU)
                 acc = acc / (1.0f + ops_expf(-acc));
             st(j->out, t * C + c, acc);
@@ -80,7 +86,7 @@ static void conv_cols(const void *ctx, int64_t c0, int64_t c1)
     /* New state: rows T … T + K − 2 of xx. Ascending order is safe in place:
      * row T + i of xx is either a state row above i (not yet overwritten) or
      * an input row. */
-    for (int64_t i = 0; i < K - 1; i++)
+    for (int64_t i = 0; i < past; i++)
         for (int64_t c = c0; c < c1; c++)
             st(state, i * C + c, xx(state, x, T + i, c));
 }
@@ -340,5 +346,28 @@ ath_status ath_conv_l2norm_fast(const ath_tensor *x, const ath_tensor *w, ath_te
             st(state, i * C + c, xx(state, x, T + i, c));
 #endif
     ath_arena_reset(scratch, mark);
+    return ATH_OK;
+}
+
+/* ---- dilated (step C9) -------------------------------------------------------------- */
+
+ath_status ath_conv_dilated_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, int64_t dilation,
+                                ath_act act, ath_tensor *out)
+{
+    cj j;
+    ATH_CHECK(check_dil(x, w, state, dilation, act, out, &j));
+    conv_cols(&j, 0, x->shape[1]);
+    return ATH_OK;
+}
+
+ath_status ath_conv_dilated_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, int64_t dilation,
+                                 ath_act act, ath_tensor *out, ath_pool *pool)
+{
+    if (dilation == 1)
+        return ath_conv_fast(x, w, state, act, out, pool);
+    cj j;
+    ATH_CHECK(check_dil(x, w, state, dilation, act, out, &j));
+    const double work = (double)ath_tensor_numel(x) * ((double)j.K + (act == ATH_ACT_SILU ? 20.0 : 0.0));
+    ops_par_rows(pool, x->shape[1], work, conv_cols, &j);
     return ATH_OK;
 }

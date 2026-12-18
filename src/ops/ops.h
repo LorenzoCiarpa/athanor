@@ -39,7 +39,8 @@
 /* Activation fused into an op. */
 typedef enum {
     ATH_ACT_NONE,
-    ATH_ACT_SILU      /* x * sigmoid(x) */
+    ATH_ACT_SILU,     /* x * sigmoid(x) */
+    ATH_ACT_SIGMOID   /* 1 / (1 + e^−x) (step C9) */
 } ath_act;
 
 /* ---- embed.c --------------------------------------------------------------- */
@@ -134,6 +135,18 @@ ath_status ath_rmsnorm_ref(const ath_tensor *x, const ath_tensor *w, float w_off
 ath_status ath_rmsnorm_gated_ref(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w,
                                  float eps, ath_tensor *out);
 
+/* RMSNorm over groups of the last dimension (step C9: Qwen4's residual of
+ * groups branches): x [..., groups D] is normalized per group of D, group g
+ * weighted by (w_offset + w[g D … (g + 1) D)); w [groups D]. groups 1 is
+ * ath_rmsnorm_ref. */
+ath_status ath_rmsnorm_groups_ref(const ath_tensor *x, const ath_tensor *w, int64_t groups, float w_offset,
+                                  float eps, ath_tensor *out);
+
+/* The gated RMSNorm with the gate act(z): ATH_ACT_SILU (Qwen3.5, as
+ * ath_rmsnorm_gated_ref) or ATH_ACT_SIGMOID (Qwen4, step C9). */
+ath_status ath_rmsnorm_gated_act_ref(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w, ath_act act,
+                                     float eps, ath_tensor *out);
+
 /* L2 normalization over the last dimension: out = x / sqrt(Σ x² + eps).
  * x, out [..., D]. */
 ath_status ath_l2norm_ref(const ath_tensor *x, float eps, ath_tensor *out);
@@ -146,6 +159,10 @@ ath_status ath_rmsnorm_fast(const ath_tensor *x, const ath_tensor *w, float w_of
                             ath_tensor *out, ath_pool *pool);
 ath_status ath_rmsnorm_gated_fast(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w,
                                   float eps, ath_tensor *out, ath_pool *pool);
+ath_status ath_rmsnorm_groups_fast(const ath_tensor *x, const ath_tensor *w, int64_t groups, float w_offset,
+                                   float eps, ath_tensor *out, ath_pool *pool);
+ath_status ath_rmsnorm_gated_act_fast(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w, ath_act act,
+                                      float eps, ath_tensor *out, ath_pool *pool);
 ath_status ath_l2norm_fast(const ath_tensor *x, float eps, ath_tensor *out, ath_pool *pool);
 
 /* ---- rope.c ---------------------------------------------------------------- */
@@ -218,6 +235,14 @@ ath_status ath_attn_fast(const ath_tensor *q, const ath_tensor *k, const ath_ten
 ath_status ath_conv_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
                         ath_tensor *out);
 
+/* The convolution with its taps dilation inputs apart (step C9: Qwen4's
+ * n-gram layer): out[t, c] = act(Σ_{j<K} w[c, j] xx[t + j · dilation, c]),
+ * state [(K − 1) · dilation, C]. dilation 1 is ath_conv_ref. */
+ath_status ath_conv_dilated_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, int64_t dilation,
+                                ath_act act, ath_tensor *out);
+ath_status ath_conv_dilated_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, int64_t dilation,
+                                 ath_act act, ath_tensor *out, ath_pool *pool);
+
 /* As ath_conv_ref, channels on the threads of pool (see the norms' _fast). */
 ath_status ath_conv_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
                          ath_tensor *out, ath_pool *pool);
@@ -275,6 +300,56 @@ ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tens
 ath_status ath_gdn_steps_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                               const ath_tensor *g, const ath_tensor *beta, float q_scale,
                               ath_tensor *state, ath_tensor *out, ath_tensor *steps, ath_pool *pool);
+
+/* ---- hc.c: Qwen4's residual of several branches (step C9) --------------------- */
+
+/* out = act(scale · x) · mult elementwise, act NONE, SILU or SIGMOID, in
+ * fp32, rounded once to out's dtype. With scale and mult powers of two this
+ * is the reference's act(x / s) · m on bf16 tensors (both exact scalings). */
+ath_status ath_act_ref(const ath_tensor *x, ath_act act, float scale, float mult, ath_tensor *out);
+ath_status ath_act_fast(const ath_tensor *x, ath_act act, float scale, float mult, ath_tensor *out, ath_pool *pool);
+
+/* The mix of a gated residual: out[r, i] = mean over g < groups of
+ * round(m[r, g, i] · n[r, g, i]), the products rounded to bf16 when an
+ * input is bf16, the mean in fp32, rounded once. m, n [..., groups D];
+ * out [..., D]. */
+ath_status ath_hc_mix_ref(const ath_tensor *m, const ath_tensor *n, int64_t groups, ath_tensor *out);
+ath_status ath_hc_mix_fast(const ath_tensor *m, const ath_tensor *n, int64_t groups, ath_tensor *out,
+                           ath_pool *pool);
+
+/* A block's output into every branch: out[r, g, i] = x[r, g, i] +
+ * round(y[r, i] · w[r, g]), the product rounded to bf16 when y or w is
+ * bf16, the sum rounded to out's dtype. x, out [..., groups D] (out may be
+ * x); y [..., D]; w [..., groups]. */
+ath_status ath_hc_inject_ref(const ath_tensor *x, const ath_tensor *y, const ath_tensor *w, int64_t groups,
+                             ath_tensor *out);
+ath_status ath_hc_inject_fast(const ath_tensor *x, const ath_tensor *y, const ath_tensor *w, int64_t groups,
+                              ath_tensor *out, ath_pool *pool);
+
+/* ---- moe.c: the router and FP8 weights (step C9) ------------------------------- */
+
+/* The softmax router: per row of logits [T, E], softmax in fp32 over the E
+ * experts, the k most likely (the lowest id first among equals) into idx
+ * (i32 [T, k], most likely first) and their probabilities into weights
+ * ([T, k]), renormalized to sum 1 if norm, rounded to weights' dtype. */
+ath_status ath_moe_route_ref(const ath_tensor *logits, int32_t k, bool norm, ath_tensor *idx, ath_tensor *weights);
+ath_status ath_moe_route_fast(const ath_tensor *logits, int32_t k, bool norm, ath_tensor *idx, ath_tensor *weights,
+                              ath_pool *pool);
+
+/* An FP8 weight w [M, K] (F8_E4M3) with scale [⌈M / block⌉, ⌈K / block⌉]
+ * dequantized into out [M, K]: (w → f32) × (scale → f32), rounded to f32
+ * then to out's dtype, as the reference loads an FP8 checkpoint on the CPU
+ * (docs/contract/qwen4-35b-a3b.md). */
+ath_status ath_fp8_dequant_ref(const ath_tensor *w8, const ath_tensor *scale, int64_t block, ath_tensor *out);
+ath_status ath_fp8_dequant_fast(const ath_tensor *w8, const ath_tensor *scale, int64_t block, ath_tensor *out,
+                                ath_pool *pool);
+
+/* out = x · dequant(w)ᵀ, the weight dequantized to bf16 in scratch: the bits
+ * of ath_matmul_ref against the dequantized weight. */
+ath_status ath_matmul_fp8_ref(const ath_tensor *x, const ath_tensor *w8, const ath_tensor *scale, int64_t block,
+                              ath_tensor *out, ath_arena *scratch);
+ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const ath_tensor *scale, int64_t block,
+                               ath_tensor *out, ath_pool *pool, ath_arena *scratch);
 
 /* ---- sample.c (step 5) ----------------------------------------------------- */
 
