@@ -236,32 +236,32 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
         ath_tensor *o[6] = {&qp, &kp, &vp, &z, &a, &b};
         OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 6, f->pool, f->a));
     }
-    ath_tensor q, k, v, q2, k2, v2;
-    ATH_CHECK(tmp(f, &q, act, 3, T, nk, dk));
-    ATH_CHECK(tmp(f, &k, act, 3, T, nk, dk));
-    ATH_CHECK(tmp(f, &v, act, 3, T, nv, dv));
-    ATH_CHECK(view(&q, &q2, 2, T, key_dim, 0));
-    ATH_CHECK(view(&k, &k2, 2, T, key_dim, 0));
-    ATH_CHECK(view(&v, &v2, 2, T, value_dim, 0));
-    {
-        const ath_tensor *in[3] = {&qp, &kp, &vp};
-        ath_tensor *outp[3] = {&q2, &k2, &v2};
-        const int64_t width[3] = {key_dim, key_dim, value_dim};
-        char *st = f->s->buf[L->conv_state];
-        for (int i = 0; i < 3; i++) {
-            ath_tensor part;
-            ATH_CHECK(wrap(&part, act, st, 2, c->conv_kernel - 1, width[i], 0));
-            OP(f, ATH_PROF_CONV, ath_conv_fast(in[i], &L->conv_part[i], &part, ATH_ACT_SILU, outp[i], f->pool));
-            st += ath_tensor_nbytes(&part);
-        }
-    }
-
-    /* fp32 from here on, as in the reference: L2 norm, gates, recurrence */
-    ath_tensor qn, kn, g, beta, rec, o;
+    /* the convolution with SiLU per part, each continuing from its part of
+     * the conv state; q and k go straight on to their L2 norms (step C5:
+     * ath_conv_l2norm_fast, the bits of the convolution's rounded outputs
+     * normalized), fp32 from there, as in the reference */
+    ath_tensor qn, kn, v, v2, g, beta, rec, o;
     ATH_CHECK(tmp(f, &qn, ATH_DTYPE_F32, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &kn, ATH_DTYPE_F32, 3, T, nk, dk));
-    OP(f, ATH_PROF_NORM, ath_l2norm_fast(&q, L2NORM_EPS, &qn, f->pool));
-    OP(f, ATH_PROF_NORM, ath_l2norm_fast(&k, L2NORM_EPS, &kn, f->pool));
+    ATH_CHECK(tmp(f, &v, act, 3, T, nv, dv));
+    ATH_CHECK(view(&v, &v2, 2, T, value_dim, 0));
+    {
+        ath_tensor qn2, kn2, part;
+        ATH_CHECK(view(&qn, &qn2, 2, T, key_dim, 0));
+        ATH_CHECK(view(&kn, &kn2, 2, T, key_dim, 0));
+        char *st = f->s->buf[L->conv_state];
+        ATH_CHECK(wrap(&part, act, st, 2, c->conv_kernel - 1, key_dim, 0));
+        OP(f, ATH_PROF_CONV, ath_conv_l2norm_fast(&qp, &L->conv_part[0], &part, ATH_ACT_SILU, act, dk, L2NORM_EPS, &qn2,
+                                                  f->pool, f->a));
+        st += ath_tensor_nbytes(&part);
+        ATH_CHECK(wrap(&part, act, st, 2, c->conv_kernel - 1, key_dim, 0));
+        OP(f, ATH_PROF_CONV, ath_conv_l2norm_fast(&kp, &L->conv_part[1], &part, ATH_ACT_SILU, act, dk, L2NORM_EPS, &kn2,
+                                                  f->pool, f->a));
+        st += ath_tensor_nbytes(&part);
+        ATH_CHECK(wrap(&part, act, st, 2, c->conv_kernel - 1, value_dim, 0));
+        OP(f, ATH_PROF_CONV, ath_conv_fast(&vp, &L->conv_part[2], &part, ATH_ACT_SILU, &v2, f->pool));
+    }
+
     /* beta = sigmoid(b) is rounded to the activation dtype, as the reference
      * computes it on the bf16 projection; g is fp32 */
     ATH_CHECK(tmp(f, &g, ATH_DTYPE_F32, 2, T, nv, 0));

@@ -214,6 +214,16 @@ ath_status ath_conv_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *st
 ath_status ath_conv_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
                          ath_tensor *out, ath_pool *pool);
 
+/* The convolution, its outputs rounded to rdt as ath_conv_fast would store
+ * them in a tensor of that dtype, then the L2 norm of every head of dh
+ * channels into out (f32 [T, C]), as ath_l2norm_ref (step C5): the same
+ * bits as those two calls. A prompt on AVX-512 does both per token, the
+ * convolution's row kept in a buffer; otherwise the two calls, with the
+ * convolution's output in scratch. */
+ath_status ath_conv_l2norm_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
+                                ath_dtype rdt, int64_t dh, float eps, ath_tensor *out, ath_pool *pool,
+                                ath_arena *scratch);
+
 /* ---- gdn.c ----------------------------------------------------------------- */
 
 /* Gated DeltaNet gates, per token and value head:

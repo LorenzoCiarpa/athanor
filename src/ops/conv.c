@@ -29,6 +29,11 @@ typedef struct {
     ath_act           act;
     int64_t           K;
     const float      *wt;   /* by tokens (step C4): the weights as fp32 [K][C] */
+    /* ath_conv_l2norm_fast (step C5): heads of dh channels, rounded to rdt,
+     * then L2-normalized with eps into out (f32) */
+    int64_t           dh;
+    ath_dtype         rdt;
+    float             eps;
 } cj;
 
 static ath_status check(const ath_tensor *x, const ath_tensor *w, const ath_tensor *state, ath_act act,
@@ -169,6 +174,60 @@ static void conv_rows16(const void *ctx, int64_t t0, int64_t t1)
     }
 }
 
+/* Tokens t0 .. t1 − 1 of ath_conv_l2norm_fast (step C5): a row's outputs
+ * as conv_rows16 computes them, rounded to j->rdt as ath_conv_fast would
+ * store them, kept in a buffer; then per group of 16 heads the sums of
+ * squares, one head per lane, in order of the head's channels (16 × 16
+ * transposes, as the norms' inv_rms16), and out = value · 1 / sqrt(sum +
+ * eps), as ath_l2norm_ref. The row of conv outputs never reaches memory. */
+enum { L2_MAX_C = 4096 };
+
+__attribute__((target("avx512f")))
+static void conv_l2_rows16(const void *ctx, int64_t t0, int64_t t1)
+{
+    const cj *j = ctx;
+    const ath_tensor *x = j->x, *state = j->state;
+    const int64_t C = x->shape[1], K = j->K, past = K - 1, dh = j->dh, heads = C / dh;
+    const bool bf16 = j->rdt == ATH_DTYPE_BF16;
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    _Alignas(64) float row[L2_MAX_C];
+    for (int64_t t = t0; t < t1; t++) {
+        for (int64_t c = 0; c < C; c += 16) {
+            __m512 acc = _mm512_setzero_ps();
+            for (int64_t jj = 0; jj < K; jj++) {
+                const int64_t r = t + jj;
+                const __m512 in = r < past ? ops_load16(state, r * C + c) : ops_load16(x, (r - past) * C + c);
+                acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(j->wt + jj * C + c), in));
+            }
+            if (j->act == ATH_ACT_SILU) {
+                const __m512 na = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(acc), sign));
+                acc = _mm512_div_ps(acc, _mm512_add_ps(one, ops_expf16(na)));
+            }
+            _mm512_store_ps(row + c, bf16 ? ops_round_bf16(acc) : acc);
+        }
+        for (int64_t h0 = 0; h0 < heads; h0 += 16) {
+            const int64_t nh = heads - h0 < 16 ? heads - h0 : 16;
+            __m512 ss = _mm512_setzero_ps();
+            for (int64_t i = 0; i < dh; i += 16) {
+                __m512 v[16];
+                for (int64_t l = 0; l < 16; l++)
+                    v[l] = l < nh ? _mm512_load_ps(row + (h0 + l) * dh + i) : _mm512_setzero_ps();
+                ops_transpose16(v);
+                for (int k = 0; k < 16; k++)
+                    ss = _mm512_add_ps(ss, _mm512_mul_ps(v[k], v[k]));
+            }
+            _Alignas(64) float inv[16];
+            _mm512_store_ps(inv, _mm512_div_ps(one, _mm512_sqrt_ps(_mm512_add_ps(ss, _mm512_set1_ps(j->eps)))));
+            for (int64_t l = 0; l < nh; l++) {
+                const __m512 iv = _mm512_set1_ps(inv[l]);
+                for (int64_t i = 0; i < dh; i += 16)
+                    ops_store16(j->out, t * C + (h0 + l) * dh + i, _mm512_mul_ps(_mm512_load_ps(row + (h0 + l) * dh + i), iv));
+            }
+        }
+    }
+}
+
 /* Blocks b0 .. b1 − 1 of 16 channels (the last may be partial). */
 static void conv_blocks16(const void *ctx, int64_t b0, int64_t b1)
 {
@@ -216,5 +275,70 @@ ath_status ath_conv_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *s
     }
 #endif
     ops_par_rows(pool, x->shape[1], work, conv_cols, &j);
+    return ATH_OK;
+}
+
+ath_status ath_conv_l2norm_fast(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
+                                ath_dtype rdt, int64_t dh, float eps, ath_tensor *out, ath_pool *pool,
+                                ath_arena *scratch)
+{
+    static const char op[] = "conv_l2norm";
+    cj j;
+    ATH_CHECK(ops_float(out, op, "out"));
+    if (!scratch || dh < 1 || x->ndim != 2 || x->shape[1] % dh || out->dtype != ATH_DTYPE_F32 ||
+        ath_tensor_numel(out) != ath_tensor_numel(x) || (rdt != ATH_DTYPE_BF16 && rdt != ATH_DTYPE_F32))
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "x [T, C] with C a multiple of dh, out f32 of x's size, a scratch "
+                                                 "arena, rdt bf16 or f32");
+    /* the composition, for the shapes and CPUs the fused rows do not take */
+    const int64_t T = x->shape[0], C = x->shape[1];
+    enum { BY_TOKENS_MIN_T = 16, MAX_WT = 32768 };
+#ifdef OPS_HAVE_AVX512
+    const bool fused = ops_avx512() && T >= BY_TOKENS_MIN_T && dh % 16 == 0 && C <= L2_MAX_C;
+#else
+    const bool fused = false;
+#endif
+    ath_tensor mid;
+    const ath_arena_pos mark = ath_arena_mark(scratch);
+    /* the convolution's arguments, checked against a descriptor of its
+     * output over out's memory (as large or larger: f32) */
+    ath_status rc = ath_tensor_init(&mid, rdt, 2, x->shape, out->data, ATH_TIER_RAM);
+    if (rc != ATH_OK)
+        return rc;
+    ATH_CHECK(check(x, w, state, act, &mid, &j));
+    mid.data = NULL;
+    if (!fused || C * j.K > MAX_WT) {
+        mid.data = ath_arena_alloc(scratch, ath_tensor_nbytes(&mid), 64);
+        rc = mid.data ? ath_conv_fast(x, w, state, act, &mid, pool) : ATH_ERR_NOMEM;
+        ath_tensor m3, o3;
+        if (rc == ATH_OK)
+            rc = ath_tensor_init(&m3, rdt, 3, (int64_t[]){T, C / dh, dh}, mid.data, ATH_TIER_RAM);
+        if (rc == ATH_OK)
+            rc = ath_tensor_init(&o3, ATH_DTYPE_F32, 3, (int64_t[]){T, C / dh, dh}, out->data, ATH_TIER_RAM);
+        if (rc == ATH_OK)
+            rc = ath_l2norm_fast(&m3, eps, &o3, pool);
+        ath_arena_reset(scratch, mark);
+        return rc;
+    }
+#ifdef OPS_HAVE_AVX512
+    float *wt = ath_arena_alloc(scratch, (size_t)(C * j.K) * sizeof(float), 64);
+    if (!wt) {
+        ath_arena_reset(scratch, mark);
+        return ATH_ERR_NOMEM;
+    }
+    for (int64_t c = 0; c < C; c++)
+        for (int64_t jj = 0; jj < j.K; jj++)
+            wt[jj * C + c] = ld(w, c * j.K + jj);
+    j.wt = wt;
+    j.out = out;
+    j.dh = dh;
+    j.rdt = rdt;
+    j.eps = eps;
+    const double work = (double)ath_tensor_numel(x) * ((double)j.K + 24.0);
+    ops_par_rows(pool, T, work, conv_l2_rows16, &j);
+    for (int64_t i = 0; i < j.K - 1; i++)   /* the new state, as conv_cols writes it */
+        for (int64_t c = 0; c < C; c++)
+            st(state, i * C + c, xx(state, x, T + i, c));
+#endif
+    ath_arena_reset(scratch, mark);
     return ATH_OK;
 }

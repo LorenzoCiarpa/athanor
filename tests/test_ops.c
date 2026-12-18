@@ -480,6 +480,28 @@ ATH_TEST(rows_fast_same_bits)
             ATH_EXPECT(same_bits(&sr, &sf));
         }
 
+    /* the convolution with the L2 norms (step C5), against ath_conv_ref into
+     * a tensor of rdt, then ath_l2norm_ref per head: outputs and state */
+    static const int64_t cl_shapes[][3] = {{20, 2048, 128}, {300, 48, 16}, {3, 64, 32}, {40, 60, 12}, {17, 512, 128}};
+    for (size_t i = 0; i < ATH_ARRAY_LEN(cl_shapes); i++)
+        for (int c = 0; c < 2; c++) {
+            const int64_t T = cl_shapes[i][0], C = cl_shapes[i][1], dh = cl_shapes[i][2];
+            ath_tensor xc = random_tensor(dt[c], 2, (const int64_t[]){T, C});
+            ath_tensor wc = random_tensor(ATH_DTYPE_BF16, 3, (const int64_t[]){C, 1, 4});
+            ath_tensor s0 = random_tensor(dt[c], 2, (const int64_t[]){3, C});
+            ath_tensor sr = copy_of(&s0), sf = copy_of(&s0);
+            ath_tensor mid = mk(dt[c], 2, (const int64_t[]){T, C}, NULL);
+            ath_tensor ref = mk(ATH_DTYPE_F32, 3, (const int64_t[]){T, C / dh, dh}, NULL);
+            ath_tensor out = mk(ATH_DTYPE_F32, 2, (const int64_t[]){T, C}, NULL);
+            ATH_EXPECT_OK(ath_conv_ref(&xc, &wc, &sr, ATH_ACT_SILU, &mid));
+            ath_tensor mid3 = mid;
+            ATH_REQUIRE_OK(ath_tensor_init(&mid3, dt[c], 3, (const int64_t[]){T, C / dh, dh}, mid.data, ATH_TIER_RAM));
+            ATH_EXPECT_OK(ath_l2norm_ref(&mid3, 1e-6f, &ref));
+            ATH_EXPECT_OK(ath_conv_l2norm_fast(&xc, &wc, &sf, ATH_ACT_SILU, dt[c], dh, 1e-6f, &out, &pool, &arena));
+            ATH_EXPECT(memcmp(ref.data, out.data, ath_tensor_nbytes(&out)) == 0);
+            ATH_EXPECT(same_bits(&sr, &sf));
+        }
+
     /* the arguments are checked as in the references */
     ath_tensor x = F(SHAPE(2, 4), NULL), o = F(SHAPE(2, 3), NULL), w = F(SHAPE(4), NULL);
     ATH_EXPECT_STATUS(ath_rmsnorm_fast(&x, &w, 0.0f, 1e-6f, &o, &pool), ATH_ERR_INVALID_ARG);
