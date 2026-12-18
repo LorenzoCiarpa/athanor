@@ -15,7 +15,7 @@
 /* Buffers start on a cache line, which also satisfies every element type. */
 #define STATE_ALIGN 64
 
-static const char *const kind_names[] = {"kv", "conv", "recurrent"};
+static const char *const kind_names[] = {"kv", "conv", "recurrent", "hidden"};
 _Static_assert(ATH_ARRAY_LEN(kind_names) == ATH_STATE_KIND_COUNT, "one name per state kind");
 
 const char *ath_state_kind_name(ath_state_kind k)
@@ -96,6 +96,7 @@ ath_status ath_state_init(ath_state *s, const ath_model *m, ath_dtype act, int32
 void ath_state_reset(ath_state *s, const ath_model *m)
 {
     s->n_past = 0;
+    s->n_draft = 0;
     for (uint32_t i = 0; i < m->n_states; i++) {
         const ath_state_spec *sp = &m->states[i];
         if (sp->kind == ATH_STATE_KV)
@@ -118,6 +119,7 @@ ath_status ath_state_copy(ath_state *dst, const ath_state *src, const ath_model 
         memcpy(dst->buf[i], src->buf[i], b);
     }
     dst->n_past = src->n_past;
+    dst->n_draft = src->n_draft;
     return ATH_OK;
 }
 
@@ -159,6 +161,49 @@ ath_status ath_model_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
     return m->family->prepare ? m->family->prepare(m, a, pool) : ATH_OK;
 }
 
+/* A [n, hidden_size] tensor in the state's activation dtype, contiguous. */
+static ath_status check_hidden(const ath_model *m, const ath_state *s, const ath_tensor *t, int32_t n,
+                               const char *what)
+{
+    if (t->dtype != s->act)
+        return bad(ATH_ERR_TYPE, "%s hidden rows: %s; the state's activations are %s", what, ath_dtype_name(t->dtype),
+                   ath_dtype_name(s->act));
+    if (!t->data || t->ndim != 2 || t->shape[0] != n || t->shape[1] != m->hidden_size ||
+        !ath_tensor_is_contiguous(t))
+        return bad(ATH_ERR_INVALID_ARG, "%s hidden rows: expected %s [%d, %d]", what, ath_dtype_name(s->act), n,
+                   m->hidden_size);
+    return ATH_OK;
+}
+
+ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch,
+                           ath_pool *pool)
+{
+    if (!m || !m->family || !d || !s || !scratch)
+        return bad(ATH_ERR_INVALID_ARG, "missing model, rows, state or scratch arena");
+    if (!m->family->draft || m->n_draft_layers < 1)
+        return bad(ATH_ERR_UNSUPPORTED, "the model has no draft head");
+    if (!s->buf || !act_ok(s->act))
+        return bad(ATH_ERR_INVALID_ARG, "state not initialized (ath_state_init)");
+    if (d->n_tokens < 1 || !d->tokens || !d->hidden)
+        return bad(ATH_ERR_INVALID_ARG, "empty draft rows");
+    /* the main model has run every row's position but perhaps the last
+     * (ath_spec_step guesses again from a pass it undid) */
+    if (d->pos0 < 0 || d->pos0 + d->n_tokens > s->n_past + 1 || d->pos0 + d->n_tokens > s->capacity)
+        return bad(ATH_ERR_RANGE, "draft rows at %d to %d with %d tokens run (state of %d)", d->pos0,
+                   d->pos0 + d->n_tokens - 1, s->n_past, s->capacity);
+    for (int32_t i = 0; i < d->n_tokens; i++)
+        if (d->tokens[i] < 0 || d->tokens[i] >= m->vocab_size)
+            return bad(ATH_ERR_RANGE, "draft token %d at index %d is outside the vocabulary", d->tokens[i], i);
+    ATH_CHECK(check_hidden(m, s, d->hidden, d->n_tokens, "draft"));
+    if (d->logits && (d->logits->dtype != ATH_DTYPE_F32 || d->logits->ndim != 2 || d->logits->shape[0] != 1 ||
+                      d->logits->shape[1] != m->vocab_size || !d->logits->data))
+        return bad(ATH_ERR_INVALID_ARG, "draft logits: expected f32 [1, %d]", m->vocab_size);
+    ath_arena_pos mark = ath_arena_mark(scratch);
+    ath_status st = m->family->draft(m, d, s, scratch, pool);
+    ath_arena_reset(scratch, mark);
+    return st;
+}
+
 ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                              ath_arena *scratch, ath_pool *pool)
 {
@@ -178,6 +223,8 @@ ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *
             return bad(ATH_ERR_RANGE, "token %d at index %d is outside the vocabulary [0, %d)", b->tokens[i], i,
                        m->vocab_size);
     ATH_CHECK(check_logits(m, b));
+    if (b->hidden)
+        ATH_CHECK(check_hidden(m, s, b->hidden, b->n_tokens, "batch"));
 
     ath_profile *prof = h ? h->profile : NULL;
     const double t0 = prof ? ath_clock_s() : 0.0;

@@ -295,18 +295,18 @@ static ath_status mlp(fwd *f, const ath_qwen35_layer *L, const ath_tensor *xn, a
     return ATH_OK;
 }
 
-/* One decoder layer, in place on the residual stream x [T, hidden]. Both
- * residual additions round once to the activation dtype, as the reference's. */
-static ath_status layer(fwd *f, int32_t l, ath_tensor *x)
+/* One decoder layer, in place on the residual stream x [T, hidden]: L's
+ * params, full attention or Gated DeltaNet. Both residual additions round
+ * once to the activation dtype, as the reference's. */
+static ath_status layer_with(fwd *f, const ath_qwen35_layer *L, bool full_attention, ath_tensor *x)
 {
-    const ath_qwen35_layer *L = &((const ath_qwen35_model *)f->m->family_data)->layer[l];
     const int64_t T = f->T, H = f->c->hidden;
     ath_tensor xn, y;
     ATH_CHECK(tmp(f, &xn, f->act, 2, T, H, 0));
     ATH_CHECK(tmp(f, &y, f->act, 2, T, H, 0));
 
     OP(f, ATH_PROF_NORM, ath_rmsnorm_fast(x, &L->input_norm->t, 1.0f, f->eps, &xn, f->pool));
-    if (f->c->mixer[l] == ATH_QWEN35_ATTENTION)
+    if (full_attention)
         ATH_CHECK(attention(f, L, &xn, &y));
     else
         ATH_CHECK(gated_deltanet(f, L, &xn, &y));
@@ -316,6 +316,12 @@ static ath_status layer(fwd *f, int32_t l, ath_tensor *x)
     ATH_CHECK(mlp(f, L, &xn, &y));
     OP(f, ATH_PROF_ELEMENTWISE, ath_add_fast(x, &y, x, f->pool));
     return ATH_OK;
+}
+
+static ath_status layer(fwd *f, int32_t l, ath_tensor *x)
+{
+    const ath_qwen35_layer *L = &((const ath_qwen35_model *)f->m->family_data)->layer[l];
+    return layer_with(f, L, f->c->mixer[l] == ATH_QWEN35_ATTENTION, x);
 }
 
 /* ---- entry point ------------------------------------------------------------------ */
@@ -354,14 +360,84 @@ ath_status ath_qwen35_forward(const ath_model *m, const ath_batch *b, ath_state 
     if (h && h->on_residual)
         h->on_residual(h->u, c->n_layers, &x);
 
+    /* every token's output after the final norm, for the draft head (step
+     * C6), straight into b->hidden: the norm of a row has the same bits
+     * whatever the rows around it (norm.c), so the logits too */
+    if (b->hidden)
+        OP(&f, ATH_PROF_NORM, ath_rmsnorm_fast(&x, &q->norm->t, 1.0f, f.eps, b->hidden, f.pool));
     if (!b->logits)
         return ATH_OK;
     /* final norm and output projection on the rows that need logits */
-    ath_tensor rows = x, xn;
+    ath_tensor rows = b->hidden ? *b->hidden : x, xn;
     if (b->logits->shape[0] == 1)
-        ATH_CHECK(ath_tensor_slice(&x, 0, T - 1, 1, &rows));
-    ATH_CHECK(tmp(&f, &xn, f.act, 2, rows.shape[0], H, 0));
-    OP(&f, ATH_PROF_NORM, ath_rmsnorm_fast(&rows, &q->norm->t, 1.0f, f.eps, &xn, f.pool));
+        ATH_CHECK(ath_tensor_slice(b->hidden ? b->hidden : &x, 0, T - 1, 1, &rows));
+    if (b->hidden) {
+        xn = rows;
+    } else {
+        ATH_CHECK(tmp(&f, &xn, f.act, 2, rows.shape[0], H, 0));
+        OP(&f, ATH_PROF_NORM, ath_rmsnorm_fast(&rows, &q->norm->t, 1.0f, f.eps, &xn, f.pool));
+    }
     OP(&f, ATH_PROF_HEAD, ath_matmul_fast_w(&xn, &q->head_mm, b->logits, f.pool, f.a));
     return ATH_OK;
+}
+
+/* ---- the draft head (multi-token prediction, step C6) ------------------------------
+
+ * Row i is position p = pos0 + i of the main model: the token after it,
+ * t = tokens[i], and the main model's output there, h = hidden row i (vLLM
+ * 0.34.0, qwen3_5_mtp.py; contract qwen35-0.8b.md, MTP head):
+ *
+ *   x = fc([rmsnorm_e(embed(t)); rmsnorm_h(h)])      [2 hidden] -> [hidden]
+ *   x = layer(x)          full attention (its own cache, at position p) and
+ *                         its MLP
+ *   logits = rmsnorm(x) · headᵀ                      the main model's head
+ *
+ * The guess only decides how many tokens a decode step keeps, never which
+ * (src/infer/spec.c), so its arithmetic is free; it follows the main
+ * layers' code, with the same ops. */
+ath_status ath_qwen35_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, ath_pool *pool)
+{
+    const ath_qwen35_model *q = m->family_data;
+    const ath_qwen35_config *c = &q->c;
+    if (!q->n_draft)
+        return ATH_ERR_UNSUPPORTED;
+    fwd f = {
+        .m = m, .c = c, .s = s, .a = scratch, .pool = pool, .act = s->act,
+        .T = d->n_tokens, .P = d->pos0, .eps = (float)c->rms_eps,
+    };
+    const int64_t T = f.T, H = c->hidden;
+    ath_tensor ids, e, en, hn, cat, x;
+    ATH_CHECK(wrap(&ids, ATH_DTYPE_I32, (void *)d->tokens, 1, T, 0, 0));
+    ATH_CHECK(tmp(&f, &f.pos, ATH_DTYPE_I32, 1, T, 0, 0));
+    for (int64_t i = 0; i < T; i++)
+        ((int32_t *)f.pos.data)[i] = (int32_t)(f.P + i);
+
+    /* fc of the two normalized halves side by side, the embedding's first */
+    ATH_CHECK(tmp(&f, &e, f.act, 2, T, H, 0));
+    ATH_CHECK(ath_embed_ref(&q->embed->t, &ids, &e));
+    ATH_CHECK(tmp(&f, &en, f.act, 2, T, H, 0));
+    ATH_CHECK(tmp(&f, &hn, f.act, 2, T, H, 0));
+    ATH_CHECK(ath_rmsnorm_fast(&e, &q->d_enorm->t, 1.0f, f.eps, &en, f.pool));
+    ATH_CHECK(ath_rmsnorm_fast(d->hidden, &q->d_hnorm->t, 1.0f, f.eps, &hn, f.pool));
+    ATH_CHECK(tmp(&f, &cat, f.act, 2, T, 2 * H, 0));
+    const size_t rb = (size_t)H * ath_dtype_size(f.act);
+    for (int64_t i = 0; i < T; i++) {
+        memcpy((char *)cat.data + (size_t)(2 * i) * rb, (const char *)en.data + (size_t)i * rb, rb);
+        memcpy((char *)cat.data + (size_t)(2 * i + 1) * rb, (const char *)hn.data + (size_t)i * rb, rb);
+    }
+    ATH_CHECK(tmp(&f, &x, f.act, 2, T, H, 0));
+    ATH_CHECK(ath_matmul_fast_w(&cat, &q->d_fc_mm, &x, f.pool, f.a));
+    for (int32_t i = 0; i < q->n_draft; i++) {
+        ath_arena_pos mark = ath_arena_mark(scratch);
+        ath_status st = layer_with(&f, &q->draft[i], true, &x);
+        ath_arena_reset(scratch, mark);
+        ATH_CHECK(st);
+    }
+    if (!d->logits)
+        return ATH_OK;
+    ath_tensor rows, xn;
+    ATH_CHECK(ath_tensor_slice(&x, 0, T - 1, 1, &rows));
+    ATH_CHECK(tmp(&f, &xn, f.act, 2, 1, H, 0));
+    ATH_CHECK(ath_rmsnorm_fast(&rows, &q->d_norm->t, 1.0f, f.eps, &xn, f.pool));
+    return ath_matmul_fast_w(&xn, &q->head_mm, d->logits, f.pool, f.a);
 }

@@ -29,21 +29,21 @@ static ath_status parse_config(ath_arena *a, const tiny *c, ath_qwen35_config *o
     return st ? st : ath_qwen35_config_parse(out, a, root);
 }
 
-/* Params of role r that the text path uses (ATH_P_UNUSED ones are counted
- * with count_flag). */
+/* Params of the main path (not unused, not the draft head) with role r. */
 static uint32_t count_role(const ath_model *m, ath_role r)
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < m->n_params; i++)
-        n += m->params[i].role == r && !(m->params[i].flags & ATH_P_UNUSED);
+        n += m->params[i].role == r && !(m->params[i].flags & (ATH_P_UNUSED | ATH_P_DRAFT));
     return n;
 }
 
+/* Params with flag; the draft head's only when flag is ATH_P_DRAFT. */
 static uint32_t count_flag(const ath_model *m, uint32_t flag)
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < m->n_params; i++)
-        n += (m->params[i].flags & flag) != 0;
+        n += (m->params[i].flags & flag) != 0 && (flag == ATH_P_DRAFT || !(m->params[i].flags & ATH_P_DRAFT));
     return n;
 }
 
@@ -465,8 +465,17 @@ ATH_TEST(qwen35_real_model)
     if (m.n_experts == 0)
         ATH_EXPECT_EQ_INT(count_flag(&m, ATH_P_WRITES_RESIDUAL), 1 + 2 * m.n_layers);
     for (uint32_t i = 0; i < m.n_params; i++) {
-        ATH_EXPECT(m.params[i].layer >= -1 && m.params[i].layer < m.n_layers);
+        const bool draft = m.params[i].flags & ATH_P_DRAFT;
+        ATH_EXPECT(draft ? m.params[i].layer >= m.n_layers && m.params[i].layer < m.n_layers + m.n_draft_layers
+                         : m.params[i].layer >= -1 && m.params[i].layer < m.n_layers);
         ATH_EXPECT(m.params[i].t.data != NULL);
+    }
+    /* the MTP head, as the draft head (step C6): fc, three norms, and one
+     * full-attention layer (2 norms, 6 attention params, 3 MLP params) */
+    if (m.n_draft_layers) {
+        ATH_EXPECT_EQ_INT(m.n_draft_layers, 1);
+        ATH_EXPECT_EQ_INT(count_flag(&m, ATH_P_DRAFT), 4 + 11);
+        ATH_EXPECT_STR_EQ(m.layers[m.n_layers].mixer, "attention");
     }
     ath_model_close(&m);
     ath_arena_free(&a);

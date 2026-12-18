@@ -362,6 +362,7 @@ static void fmt_flags(char *out, size_t cap, uint32_t flags)
         {ATH_P_SENSITIVE, "sensitive"},
         {ATH_P_SHARED_EXPERT, "shared"},
         {ATH_P_UNUSED, "unused"},
+        {ATH_P_DRAFT, "draft"},
     };
     size_t n = 0;
     out[0] = '\0';
@@ -387,12 +388,13 @@ typedef struct {
 
 /* Totals per layer (index 0 holds the global params, layer -1) and per role,
  * over the params selected by --filter that the text path uses; the
- * ATH_P_UNUSED params are counted apart. */
+ * ATH_P_UNUSED params and the draft head's (ATH_P_DRAFT) are counted apart. */
 typedef struct {
     param_total *layer;   /* [n_layers + 1] */
     param_total  role[ATH_ROLE_COUNT];
     param_total  all;
     param_total  unused;
+    param_total  draft;
     uint32_t     ignored_tensors;
 } roles_totals;
 
@@ -408,9 +410,10 @@ static ath_status roles_totals_compute(ath_arena *a, const options *opt, const a
         if (!selected(opt, p->name))
             continue;
         uint64_t b = ath_tensor_nbytes(&p->t);
-        if (p->flags & ATH_P_UNUSED) {
-            t->unused.params++;
-            t->unused.bytes += b;
+        if (p->flags & (ATH_P_UNUSED | ATH_P_DRAFT)) {
+            param_total *apart = p->flags & ATH_P_UNUSED ? &t->unused : &t->draft;
+            apart->params++;
+            apart->bytes += b;
             continue;
         }
         param_total *bins[] = {&t->layer[p->layer + 1], &t->role[p->role], &t->all};
@@ -499,7 +502,8 @@ static void print_roles_text(const options *opt, const ath_model *m, const roles
     }
 
     if (opt->filter)
-        printf("\nfilter '%s': %u of %u params\n", opt->filter, t->all.params + t->unused.params, m->n_params);
+        printf("\nfilter '%s': %u of %u params\n", opt->filter, t->all.params + t->unused.params + t->draft.params,
+               m->n_params);
     printf("\n%-10s  %8s  %14s\n", "role", "params", "bytes");
     for (int r = 0; r < ATH_ROLE_COUNT; r++) {
         if (!t->role[r].params)
@@ -511,6 +515,11 @@ static void print_roles_text(const options *opt, const ath_model *m, const roles
     fmt_bytes(b1, sizeof b1, t->all.bytes);
     printf("%-10s  %8u  %14llu  %s\n", opt->filter ? "matched" : "total", t->all.params,
            (unsigned long long)t->all.bytes, b1);
+    if (t->draft.params) {
+        fmt_bytes(b1, sizeof b1, t->draft.bytes);
+        printf("%-10s  %8u  %14llu  %s  (the draft head, layers %d+; not in the totals above)\n", "draft",
+               t->draft.params, (unsigned long long)t->draft.bytes, b1, m->n_layers);
+    }
     if (t->unused.params) {
         fmt_bytes(b1, sizeof b1, t->unused.bytes);
         printf("%-10s  %8u  %14llu  %s  (not in the totals above)\n", "unused", t->unused.params,
@@ -611,6 +620,8 @@ static void print_roles_json(const options *opt, const ath_model *m, const roles
             (unsigned long long)t->all.bytes);
     fprintf(o, "  \"unused\": {\"params\": %u, \"bytes\": %llu},\n", t->unused.params,
             (unsigned long long)t->unused.bytes);
+    fprintf(o, "  \"draft\": {\"params\": %u, \"bytes\": %llu},\n", t->draft.params,
+            (unsigned long long)t->draft.bytes);
     fprintf(o, "  \"checkpoint_tensors\": %u,\n  \"bound_tensors\": %u,\n  \"ignored_tensors\": %u,\n"
                "  \"n_params\": %u\n}\n",
             m->ckpt.n_tensors, m->n_bound, t->ignored_tensors, m->n_params);

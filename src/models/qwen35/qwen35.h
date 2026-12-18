@@ -53,6 +53,10 @@ typedef struct {
     int32_t     shared_inter;     /* shared_expert_intermediate_size  */
 
     ath_qwen35_mixer *mixer;      /* [n_layers], the layer schedule   */
+
+    /* multi-token prediction head (step C6): mtp_num_hidden_layers, full
+     * attention layers after the main ones; 0 if the config has none */
+    int32_t     n_draft;
 } ath_qwen35_config;
 
 /* The matmul weights of a layer, in ath_qwen35_layer.mm. */
@@ -96,6 +100,14 @@ typedef struct {
     const ath_param  *norm;     /* final norm                                        */
     const ath_param  *head;     /* output projection: lm_head, or embed when tied    */
     ath_mm_weight     head_mm;  /* head for ath_matmul_fast_w (step C4)               */
+    /* The draft head (multi-token prediction, step C6), when the checkpoint
+     * has it (n_draft > 0): x = fc([norm_e(embed(t + 1)); norm_h(h_t)]), its
+     * layers, then norm and the main head (contract, MTP head). */
+    int32_t           n_draft;
+    ath_qwen35_layer *draft;    /* [n_draft], params of layers n_layers + i           */
+    const ath_param  *d_fc, *d_enorm, *d_hnorm, *d_norm;
+    ath_mm_weight     d_fc_mm;
+    int32_t           d_hidden; /* index of the ATH_STATE_HIDDEN state, or -1         */
 } ath_qwen35_model;
 
 /* config.c */
@@ -112,6 +124,9 @@ ath_status ath_qwen35_config_parse(ath_qwen35_config *c, ath_arena *a, const ath
 ath_status ath_qwen35_bind(ath_model *m, ath_arena *a, ath_qwen35_model *q);
 
 /* forward.c: the family's forward (model.h, ath_family.forward). */
+/* forward.c: the draft head (model.h, ath_family.draft; step C6). */
+ath_status ath_qwen35_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, ath_pool *pool);
+
 /* family.c: the matmul weights' packed copies (the family's prepare). */
 ath_status ath_qwen35_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
 

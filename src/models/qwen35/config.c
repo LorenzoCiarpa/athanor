@@ -259,6 +259,8 @@ ath_status ath_qwen35_config_parse(ath_qwen35_config *c, ath_arena *a, const ath
     c->prefix = vl ? "model.language_model." : "model.";
 
     ATH_CHECK(get_int(&k, "num_hidden_layers", 1, &c->n_layers));
+    if (get(&k, "mtp_num_hidden_layers", false))   /* step C6: the draft head */
+        ATH_CHECK(get_int(&k, "mtp_num_hidden_layers", 0, &c->n_draft));
     ATH_CHECK(get_int(&k, "hidden_size", 1, &c->hidden));
     ATH_CHECK(get_int(&k, "vocab_size", 1, &c->vocab));
     ATH_CHECK(get_positive_double(&k, "rms_norm_eps", &c->rms_eps));

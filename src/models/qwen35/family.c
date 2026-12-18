@@ -9,13 +9,16 @@
 
 /* The state one sequence needs (contract, State per layer): per attention
  * layer the keys and values of every token; per Gated DeltaNet layer the last
- * K − 1 inputs of the convolution and the fp32 recurrent state. */
+ * K − 1 inputs of the convolution and the fp32 recurrent state; then the
+ * draft head's (step C6): the keys and values of its layers, and its input
+ * waiting for the next token. */
 static ath_status declare_states(ath_model *m, ath_arena *a, ath_qwen35_model *q)
 {
     const ath_qwen35_config *c = &q->c;
     uint32_t n = 0;
     for (int32_t l = 0; l < c->n_layers; l++)
         n += c->mixer[l] == ATH_QWEN35_ATTENTION ? 1 : 2;
+    n += q->n_draft ? (uint32_t)q->n_draft + 1 : 0;
     m->states = ath_arena_alloc(a, (n ? n : 1) * sizeof *m->states, _Alignof(ath_state_spec));
     if (!m->states)
         return ATH_ERR_NOMEM;
@@ -37,6 +40,14 @@ static ath_status declare_states(ath_model *m, ath_arena *a, ath_qwen35_model *q
                 .kind = ATH_STATE_RECURRENT, .layer = l,
                 .fixed = (int64_t)c->lin_v_heads * c->lin_k_dim * c->lin_v_dim};
         }
+    }
+    for (int32_t i = 0; i < q->n_draft; i++) {
+        q->draft[i].kv = (int32_t)m->n_states;
+        m->states[m->n_states++] = (ath_state_spec){.kind = ATH_STATE_KV, .layer = c->n_layers + i, .per_token = 2 * kv};
+    }
+    if (q->n_draft) {
+        q->d_hidden = (int32_t)m->n_states;
+        m->states[m->n_states++] = (ath_state_spec){.kind = ATH_STATE_HIDDEN, .layer = c->n_layers, .fixed = c->hidden};
     }
     return ATH_OK;
 }
@@ -83,21 +94,31 @@ static ath_status load(ath_model *m, ath_arena *a)
     m->n_experts = c->n_experts;
     m->n_experts_active = c->n_experts_active;
 
+    /* the draft head's layers (step C6) after the main ones, when bound */
+    const int32_t nd = c->n_draft > 0 ? c->n_draft : 0, nl = c->n_layers + nd;
     m->n_layers = c->n_layers;
-    m->layers = ath_arena_alloc(a, (size_t)c->n_layers * sizeof *m->layers, _Alignof(ath_layer));
+    m->layers = ath_arena_alloc(a, (size_t)nl * sizeof *m->layers, _Alignof(ath_layer));
     q->layer = ath_arena_zalloc(a, (size_t)c->n_layers * sizeof *q->layer, _Alignof(ath_qwen35_layer));
-    if (!m->layers || !q->layer)
+    q->draft = ath_arena_zalloc(a, (size_t)(nd ? nd : 1) * sizeof *q->draft, _Alignof(ath_qwen35_layer));
+    if (!m->layers || !q->layer || !q->draft)
         return ATH_ERR_NOMEM;
-    for (int32_t i = 0; i < c->n_layers; i++) {
-        m->layers[i].mixer = c->mixer[i] == ATH_QWEN35_ATTENTION ? "attention" : "gated_deltanet";
+    for (int32_t i = 0; i < nl; i++) {
+        const bool draft = i >= c->n_layers;
+        m->layers[i].mixer = draft || c->mixer[i] == ATH_QWEN35_ATTENTION ? "attention" : "gated_deltanet";
         m->layers[i].ffn = c->moe ? "moe" : "mlp";
         m->layers[i].n_experts = c->n_experts;
-        q->layer[i].kv = q->layer[i].conv_state = q->layer[i].recurrent = -1;
+        ath_qwen35_layer *L = draft ? &q->draft[i - c->n_layers] : &q->layer[i];
+        L->kv = L->conv_state = L->recurrent = -1;
     }
+    q->d_hidden = -1;
     ATH_CHECK(ath_qwen35_bind(m, a, q));
+    m->n_draft_layers = q->n_draft;
     for (int32_t i = 0; i < c->n_layers; i++)
         ATH_CHECK(mm_weights(&q->layer[i], c));
+    for (int32_t i = 0; i < q->n_draft; i++)
+        ATH_CHECK(mm_weights(&q->draft[i], c));
     q->head_mm = (ath_mm_weight){.w = &q->head->t};
+    q->d_fc_mm = (ath_mm_weight){.w = q->d_fc ? &q->d_fc->t : NULL};
     return declare_states(m, a, q);
 }
 
@@ -129,6 +150,10 @@ ath_status ath_qwen35_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
     for (int32_t l = 0; l < q->c.n_layers; l++)
         for (int i = 0; i < ATH_QWEN35_MM_COUNT; i++)
             ATH_CHECK(pack(m, &q->layer[l].mm[i], a, pool));
+    for (int32_t l = 0; l < q->n_draft; l++)
+        for (int i = 0; i < ATH_QWEN35_MM_COUNT; i++)
+            ATH_CHECK(pack(m, &q->draft[l].mm[i], a, pool));
+    ATH_CHECK(pack(m, &q->d_fc_mm, a, pool));
     return pack(m, &q->head_mm, a, pool);
 }
 
@@ -138,6 +163,7 @@ const ath_family ath_family_qwen35 = {
     .load = load,
     .forward = ath_qwen35_forward,
     .prepare = ath_qwen35_prepare,
+    .draft = ath_qwen35_draft,
     .pretokenize_regex = ath_qwen35_pretokenize_regex,
     .pretokenize = ath_qwen35_pretokenize,
     .chat = ath_qwen35_chat,

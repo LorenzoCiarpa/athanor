@@ -65,6 +65,10 @@ const char *ath_role_name(ath_role r);
                                    * pipelines on the text path skip it, an export copies it
                                    * unchanged. Role other, layer -1, expert -1; it belongs
                                    * to exactly one ignored group                          */
+#define ATH_P_DRAFT          16u  /* part of the draft head (multi-token prediction, step C6,
+                                   * from step 13 on main): read by ath_model_draft, never by
+                                   * the forward pass; its layer index counts on from the
+                                   * main layers (n_layers + i)                            */
 
 typedef struct {
     ath_tensor  t;        /* contiguous view of checkpoint memory, possibly a slice of a
@@ -108,6 +112,9 @@ typedef enum {
                             * size; activation dtype                                 */
     ATH_STATE_RECURRENT,   /* the recurrent state of a linear-attention layer; fixed
                             * size; always fp32                                      */
+    ATH_STATE_HIDDEN,      /* the draft head's input waiting for the next token: the
+                            * main model's output at n_past − 1 (step C6); fixed
+                            * size (hidden_size); activation dtype                   */
     ATH_STATE_KIND_COUNT
 } ath_state_kind;
 
@@ -196,8 +203,10 @@ typedef struct {
     ath_param        *params;            /* global params and each layer's params, in
                                           * forward order; then the ATH_P_UNUSED ones */
     uint32_t          n_params;
-    ath_layer        *layers;
+    ath_layer        *layers;            /* [n_layers + n_draft_layers]                */
     int32_t           n_layers;
+    int32_t           n_draft_layers;    /* the draft head's layers after the main ones
+                                          * (step C6); 0 without a draft head          */
     ath_ignored      *ignored;
     uint32_t          n_ignored;
     uint32_t          n_bound;           /* checkpoint tensors viewed by some param:
@@ -223,6 +232,7 @@ typedef struct {
                              * reference runs) or ATH_DTYPE_F32 (an exact forward pass)   */
     int32_t   capacity;     /* tokens the KV buffers hold                                 */
     int32_t   n_past;       /* tokens processed so far: the position of the next token    */
+    int32_t   n_draft;      /* positions the draft head has run: [0, n_draft) (step C6)   */
     void    **buf;          /* [n_states]: buf[i] holds m->states[i]                      */
 } ath_state;
 
@@ -232,7 +242,26 @@ typedef struct {
     int32_t        n_tokens;
     ath_tensor    *logits;  /* NULL (no output), or f32 [n_tokens, vocab_size] (every
                              * token) or [1, vocab_size] (the last token only)            */
+    ath_tensor    *hidden;  /* NULL, or [n_tokens, hidden_size] in the state's activation
+                             * dtype: every token's output after the final norm, the input
+                             * of the output projection, which the draft head reads
+                             * (step C6)                                                 */
 } ath_batch;
+
+/* Rows for the draft head (multi-token prediction, step C6, from step 13 on
+ * main). Row i is the main model's position pos0 + i: the head reads the
+ * token after it, tokens[i], and the main model's output there, hidden row i
+ * (ath_batch.hidden), and guesses the token after tokens[i]. It writes its
+ * own cache at pos0 + i (the state's draft layers) and reads it at earlier
+ * positions, so the rows of a sequence must have been run in order, each
+ * position once (or again, to replace it with another next token). */
+typedef struct {
+    const int32_t    *tokens;  /* [n_tokens]: the token after each row's position          */
+    const ath_tensor *hidden;  /* [n_tokens, hidden_size], activation dtype                */
+    int32_t           n_tokens;
+    int32_t           pos0;    /* pos[i] = pos0 + i                                        */
+    ath_tensor       *logits;  /* NULL, or f32 [1, vocab_size]: the guess of the last row   */
+} ath_draft;
 
 /* Kinds of work in a forward pass, for a profile. */
 typedef enum {
@@ -298,6 +327,10 @@ struct ath_family {
      * forward pass gives the same bits with or without it. NULL if the
      * family has nothing to prepare. */
     ath_status (*prepare)(ath_model *m, ath_arena *a, ath_pool *pool);
+    /* The draft head's rows (ath_draft), through ath_model_draft, which has
+     * checked every argument; the state's n_past and n_draft are the
+     * caller's. NULL if the family has no draft head (step C6). */
+    ath_status (*draft)(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, ath_pool *pool);
 
     /* ---- text (step 5); NULL if the family has none ---- */
 
@@ -365,6 +398,13 @@ ath_status ath_state_copy(ath_state *dst, const ath_state *src, const ath_model 
  * it; tools that run the model call it once after ath_model_open, tools that
  * only read it (inspect) do not. */
 ath_status ath_model_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
+
+/* Run the draft head's rows d (ath_draft): its cache at their positions, and
+ * the guess of the last row if d->logits (step C6). Checks the arguments as
+ * ath_model_forward; ATH_ERR_UNSUPPORTED without a draft head. Leaves n_past
+ * and n_draft to the caller. */
+ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch,
+                           ath_pool *pool);
 
 /* Run one batch through the model. Checks the arguments (ATH_ERR_INVALID_ARG,
  * ATH_ERR_TYPE; ATH_ERR_RANGE for a token id outside the vocabulary or a

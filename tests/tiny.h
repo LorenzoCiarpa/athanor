@@ -41,10 +41,12 @@ typedef struct {
     const char *types;       /* one char per layer, 'l' linear or 'f' full; NULL omits layer_types */
     const char *first;       /* raw JSON members put first in the text config (first key wins)    */
     const char *drop;        /* text-config key left out                                         */
+    bool        mtp;         /* mtp_num_hidden_layers 1 and the whole MTP head: a draft head     */
 } tiny;
 
 static const tiny DENSE = {.vl = true, .tie = true, .layers = 4, .types = "lllf"};
 static const tiny MOE = {.moe = true, .vl = true, .tie = false, .layers = 4, .types = "lllf"};
+static const tiny DRAFT = {.vl = true, .tie = true, .layers = 4, .types = "lllf", .mtp = true};
 
 typedef struct {
     char  *buf;
@@ -117,6 +119,8 @@ static inline void config_json(sbuf *s, const tiny *c)
         snprintf(v + n, sizeof v - n, "]");
         member(s, c, "layer_types", v);
     }
+    if (c->mtp)
+        member(s, c, "mtp_num_hidden_layers", "1");
     put(s, "\"max_position_embeddings\": 64}");
     if (c->vl)
         put(s, "}");
@@ -231,6 +235,21 @@ static inline void model_tensors(ckpt *k, const tiny *c)
         tensor(k, "model.visual.merger.linear_fc2.weight", 2, H, 4, 0);
         tensor(k, "mtp.fc.weight", 2, H, 2 * H, 0);
         tensor(k, "mtp.norm.weight", 1, H, 0, 0);
+    }
+    if (c->vl && c->mtp) {   /* the rest of the MTP head: a full-attention layer and its MLP */
+        tensor(k, "mtp.pre_fc_norm_embedding.weight", 1, H, 0, 0);
+        tensor(k, "mtp.pre_fc_norm_hidden.weight", 1, H, 0, 0);
+        layer_tensor(k, "mtp.", 0, "input_layernorm.weight", 1, H, 0, 0);
+        layer_tensor(k, "mtp.", 0, "post_attention_layernorm.weight", 1, H, 0, 0);
+        layer_tensor(k, "mtp.", 0, "self_attn.q_proj.weight", 2, 2 * NH * HD, H, 0);
+        layer_tensor(k, "mtp.", 0, "self_attn.k_proj.weight", 2, NKV * HD, H, 0);
+        layer_tensor(k, "mtp.", 0, "self_attn.v_proj.weight", 2, NKV * HD, H, 0);
+        layer_tensor(k, "mtp.", 0, "self_attn.q_norm.weight", 1, HD, 0, 0);
+        layer_tensor(k, "mtp.", 0, "self_attn.k_norm.weight", 1, HD, 0, 0);
+        layer_tensor(k, "mtp.", 0, "self_attn.o_proj.weight", 2, H, NH * HD, 0);
+        layer_tensor(k, "mtp.", 0, "mlp.gate_proj.weight", 2, I, H, 0);
+        layer_tensor(k, "mtp.", 0, "mlp.up_proj.weight", 2, I, H, 0);
+        layer_tensor(k, "mtp.", 0, "mlp.down_proj.weight", 2, H, I, 0);
     }
 }
 
