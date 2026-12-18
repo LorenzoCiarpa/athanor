@@ -129,6 +129,14 @@ ath_status ath_qwen4_bind(ath_model *m, ath_arena *a, ath_qwen4_model *q);
 /* family.c: the bf16 matmul weights' packed copies (the family's prepare) */
 ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
 
+/* text.c */
+extern const char ath_qwen4_pretokenize_regex[];
+ath_status ath_qwen4_pretokenize(const char *s, size_t n, ath_spans *out);
+ath_status ath_qwen4_chat(const ath_msg *msgs, int32_t n, const ath_tool_def *tools, int32_t n_tools, uint32_t opts,
+                          ath_buf *b);
+ath_status ath_qwen4_parse(ath_parse_state *st, const char *piece, size_t n, ath_out_event *events, int32_t cap,
+                           int32_t *n_events);
+
 /* forward.c */
 ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                              ath_arena *scratch, ath_pool *pool);

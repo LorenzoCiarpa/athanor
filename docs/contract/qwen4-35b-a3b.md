@@ -158,6 +158,23 @@ The convolution reads the normalized gated values of tokens t, t − 3, t − 6,
 
 Per Gated DeltaNet layer (30): the convolution's last 3 inputs [3, 8192] and the recurrent state [32, 128, 128] f32. Per attention layer (10): keys and values [2, 256] each per token; the compressed keys [128] per group of 4 tokens; the unfinished group (up to 3 raw keys of 128, the cos and sin of its first position). Layer 1's n-grams: the last 2 token ids, and the convolution's last 9 rows of 8192.
 
+### Chat encoding (`encoding_qwen4.py`, sha256 in `tests/golden/data/qwen4-35b-a3b/text.json`)
+
+The checkpoint ships its own encoder instead of a Jinja template (`tokenizer-compat/chat_template.jinja` is for compatibility). For text messages, `Qwen4ChatEncoder.encode` renders:
+
+    <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n      always first: high (ATH_CHAT_THINKING) or off;
+                                                                       with tools: "\n\n# Tools ..." before <|im_end|>
+    <|im_start|>system\nCONTENT<|im_end|>\n                               a system message, anywhere, as given
+    <|im_start|>user\nCONTENT<|im_end|>\n                                 as given (no strip)
+    <|im_start|>assistant\n<think>R</think>C[calls]<|im_end|>\n           R and C stripped (str.strip); every turn keeps its reasoning
+    <|im_start|>tool\nCONTENT\n<|im_end|>\n                              a run of them in the order of the last assistant's calls
+                                                                       when each names one (tool_call_id), else as given
+    <|im_start|>assistant\n<think>                                       generation; off: <think></think>
+
+A call is `<tool_call>\n<function=NAME>\n` then `<parameter=K>\nV\n</parameter>\n` per argument (a string's text, anything else json.dumps) and `</function>\n</tool_call>`, right after the content. The encoder tokenizes the messages' text with control tokens not recognized; athanor renders one string and its tokenizer recognizes them everywhere, as the compat template with a Hugging Face tokenizer does: the ids differ only for text that spells a control token (README-tokenizer.md, Compatibility). The tokenizer is `tokenizer-compat/tokenizer.json`, Qwen3.5's BPE vocabulary.
+
+The output parser follows `parse_assistant_response_ids`: the thinking up to `</think>` (the prompt opened it), the answer up to `<tool_call>`, then the calls; nothing stripped; a parameter value is the JSON value `json.loads` gives, or else the string. Text between or after calls, which the reference drops, comes out as text.
+
 ### The MTP head (step C10; `MtpLayerHC`, `modeling_layers.py` line 335)
 
 The checkpoint's names, as `mapping["MtpModel"]` renames them: `mtp.pre_fc_norm_embedding` → `enorm` [2048], `mtp.fc_embedding` → `e_proj` [2048, 2048], `mtp.pre_fc_norm_hidden` → `hnorm` [8192] (groups of 2048), `mtp.fc_hidden` → `h_proj` [2048, 2048], `mtp.hyper_connection_mixer` → its mixer (no injection), `mtp.layers.0.*` → `mtp_block`, a decoder layer of the MTP config (`get_mtp_config`: layer type `indexed_attention`, no n-gram layer, the MoE): gated residuals, sparse attention with its indexer, MoE with FP8 experts.

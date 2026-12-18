@@ -135,4 +135,9 @@ const ath_family ath_family_qwen4 = {
     .forward = ath_qwen4_forward,
     .prepare = ath_qwen4_prepare,
     .draft = ath_qwen4_draft,
+    .pretokenize_regex = ath_qwen4_pretokenize_regex,
+    .tokenizer_json = "tokenizer-compat/tokenizer.json",
+    .pretokenize = ath_qwen4_pretokenize,
+    .chat = ath_qwen4_chat,
+    .parse = ath_qwen4_parse,
 };

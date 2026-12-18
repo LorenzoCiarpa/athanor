@@ -7,12 +7,17 @@
  * the forward pass all at once = in pieces = token by token, bit for bit,
  * with and without threads. On the real checkpoint (ATH_QWEN4_DIR, default
  * models/Qwen4-35B-A3B-FP8; skipped without it): the binding and its
- * coverage.
+ * coverage. Against the golden data of tests/golden/dump_qwen4.py and
+ * text_qwen4.py (ATH_QWEN4_GOLDEN_DIR): the forward pass and the draft
+ * head, the chat encoding byte for byte (and its token ids, with the
+ * checkpoint's tokenizer) and the output parser.
  */
 #include "test.h"
 #include "tiny_qwen4.h"
 #include "util.h"
 
+#include "core/file.h"
+#include "core/json.h"
 #include "core/safetensors.h"
 #include "model/model.h"
 #include "models/qwen4/qwen4.h"
@@ -426,6 +431,203 @@ ATH_TEST(qwen4_real_golden)
     ath_arena_free(&a);
 }
 
+/* ---- the chat encoding and the output parser (text_qwen4.py) --------------------- */
+
+static ath_model qwen4_family_only(void)
+{
+    ath_model m;
+    memset(&m, 0, sizeof m);
+    for (size_t i = 0; ath_family_at(i); i++)
+        if (!strcmp(ath_family_at(i)->name, "qwen4"))
+            m.family = ath_family_at(i);
+    return m;
+}
+
+static const char *json_str(const ath_json *o, const char *key)
+{
+    const char *s = NULL;
+    ath_json_to_str(ath_json_get(o, key), &s, NULL);
+    return s;
+}
+
+/* A template record's messages and tools, as ath_msg and ath_tool_def. */
+static void template_inputs(ath_arena *a, const ath_json *rec, ath_msg **msgs, int32_t *n_msgs, ath_tool_def **tools,
+                            int32_t *n_tools)
+{
+    const ath_json *jm = ath_json_get(rec, "messages"), *jt = ath_json_get(rec, "tools");
+    *n_msgs = (int32_t)ath_json_count(jm);
+    *n_tools = (int32_t)ath_json_count(jt);
+    *msgs = ath_arena_zalloc(a, (size_t)(*n_msgs + 1) * sizeof **msgs, _Alignof(ath_msg));
+    *tools = ath_arena_zalloc(a, (size_t)(*n_tools + 1) * sizeof **tools, _Alignof(ath_tool_def));
+    int32_t i = 0;
+    for (const ath_json *m = ath_json_first(jm); m; m = m->next, i++) {
+        ath_msg *g = &(*msgs)[i];
+        const char *role = json_str(m, "role");
+        g->role = !strcmp(role, "system") ? ATH_MSG_SYSTEM : !strcmp(role, "user") ? ATH_MSG_USER
+                : !strcmp(role, "assistant") ? ATH_MSG_ASSISTANT : ATH_MSG_TOOL;
+        g->content = json_str(m, "content");
+        g->reasoning = json_str(m, "reasoning");
+        g->tool_call_id = json_str(m, "tool_call_id");
+        const ath_json *calls = ath_json_get(m, "tool_calls");
+        g->n_tool_calls = (int32_t)ath_json_count(calls);
+        ath_tool_call *tc = ath_arena_zalloc(a, (size_t)(g->n_tool_calls + 1) * sizeof *tc, _Alignof(ath_tool_call));
+        int32_t k = 0;
+        for (const ath_json *c = ath_json_first(calls); c; c = c->next, k++)
+            tc[k] = (ath_tool_call){.id = json_str(c, "id"), .name = json_str(c, "name"),
+                                    .arguments = json_str(c, "arguments")};
+        g->tool_calls = tc;
+    }
+    i = 0;
+    for (const ath_json *t = ath_json_first(jt); t; t = t->next, i++)
+        (*tools)[i] = (ath_tool_def){.name = json_str(t, "name"), .description = json_str(t, "description"),
+                                     .json_schema = json_str(t, "json_schema")};
+}
+
+/* The parser over output in pieces of step bytes (0: whole): the thinking,
+ * the text and the calls ("name(args)" each, joined by ';'). */
+static bool parse_all(const ath_model *m, ath_arena *a, const char *out, size_t n, bool think, size_t step,
+                      ath_buf *thinking, ath_buf *text, ath_buf *calls)
+{
+    ath_parse_state st = {.opts = think ? ATH_CHAT_THINKING : 0, .a = a};
+    ath_out_event ev[64];
+    for (size_t at = 0;;) {
+        const size_t len = at >= n ? 0 : step && n - at > step ? step : n - at;
+        int32_t ne = 0;
+        if (ath_model_parse(m, &st, at >= n ? NULL : out + at, len, ev, 64, &ne) != ATH_OK)
+            return false;
+        for (int32_t i = 0; i < ne; i++) {
+            const ath_out_event *e = &ev[i];
+            if (e->kind == ATH_OUT_THINKING)
+                ath_buf_append(thinking, e->data, e->len);
+            else if (e->kind == ATH_OUT_TEXT)
+                ath_buf_append(text, e->data, e->len);
+            else if (e->kind == ATH_OUT_TOOL_CALL_BEGIN)
+                ath_buf_puts(calls, e->tool_name), ath_buf_putc(calls, '(');
+            else if (e->kind == ATH_OUT_TOOL_CALL_ARGS)
+                ath_buf_append(calls, e->data, e->len);
+            else
+                ath_buf_puts(calls, ");");
+        }
+        if (at >= n)
+            return true;
+        at += len;
+    }
+}
+
+ATH_TEST(qwen4_text_golden)
+{
+    char path[1024];
+    ath_arena a, scratch;
+    ath_arena_init(&a, 0);
+    ath_arena_init(&scratch, 0);
+    ath_file mf = {.fd = -1};
+    if (ath_path_join(path, sizeof path, golden4_dir(), "text.json") != ATH_OK || !ath_file_exists(path) ||
+        ath_file_open(&mf, path) != ATH_OK) {
+        ath_arena_free(&scratch);
+        ath_arena_free(&a);
+        ATH_SKIP("no Qwen4 text golden data (tests/golden/text_qwen4.py, ATH_QWEN4_GOLDEN_DIR)");
+    }
+    const ath_json *g;
+    ATH_REQUIRE_OK(ath_json_parse(&a, mf.data, mf.size, &g, NULL));
+    ath_model m = qwen4_family_only();
+    ATH_REQUIRE(m.family);
+    /* the tokenizer, when the checkpoint is here */
+    ath_tokenizer tok;
+    const bool have_tok = ath_model_tokenizer(&m, qwen4_dir(), &tok, &a) == ATH_OK;
+
+    int rendered = 0, same_ids = 0;
+    const ath_json *templates = ath_json_get(g, "templates");
+    for (const ath_json *rec = ath_json_first(templates); rec; rec = rec->next) {
+        const char *name = json_str(rec, "name"), *want = json_str(rec, "text");
+        bool gen = false, think = false;
+        ath_json_to_bool(ath_json_get(rec, "generate"), &gen);
+        ath_json_to_bool(ath_json_get(rec, "thinking"), &think);
+        ath_msg *msgs;
+        ath_tool_def *tools;
+        int32_t n_msgs, n_tools;
+        template_inputs(&a, rec, &msgs, &n_msgs, &tools, &n_tools);
+        ath_buf b;
+        ath_buf_init(&b, &a);
+        const ath_status st = ath_model_chat(&m, msgs, n_msgs, tools, n_tools,
+                                             (gen ? ATH_CHAT_GENERATE : 0) | (think ? ATH_CHAT_THINKING : 0), &b);
+        if (!want) {   /* the reference raises */
+            if (st != ATH_ERR_INVALID_ARG)
+                printf("  template '%s': the reference raises, athanor returns %s\n", name, ath_status_str(st));
+            ATH_EXPECT_STATUS(st, ATH_ERR_INVALID_ARG);
+            continue;
+        }
+        const size_t nw = strlen(want);
+        if (st != ATH_OK || b.len != nw || memcmp(b.data, want, nw) != 0) {
+            size_t k = 0;
+            while (k < b.len && k < nw && b.data[k] == want[k])
+                k++;
+            printf("  template '%s' (%s): differs at byte %zu of %zu\n    got  ...%.70s\n    want ...%.70s\n", name,
+                   ath_status_str(st), k, nw, ath_buf_str(&b) + (k > 20 ? k - 20 : 0), want + (k > 20 ? k - 20 : 0));
+            ath_test_fail_(t_, __FILE__, __LINE__, name);
+            continue;
+        }
+        rendered++;
+        const ath_json *ids = ath_json_get(rec, "ids");
+        if (have_tok && ids) {
+            ath_tokens out;
+            ath_tokens_init(&out, &a);
+            ATH_EXPECT_OK(ath_tokenizer_encode(&tok, b.data, b.len, &out, &scratch));
+            bool same = out.n == ath_json_count(ids);
+            size_t k = 0;
+            for (const ath_json *v = ath_json_first(ids); v && same; v = v->next, k++) {
+                int64_t id = -1;
+                ath_json_to_int(v, &id);
+                same = out.ids[k] == id;
+            }
+            if (!same)
+                printf("  template '%s': token ids differ\n", name);
+            ATH_EXPECT(same);
+            same_ids += same;
+        }
+    }
+
+    int parsed = 0;
+    for (const ath_json *rec = ath_json_first(ath_json_get(g, "parse")); rec; rec = rec->next) {
+        const char *name = json_str(rec, "name"), *out = json_str(rec, "output");
+        bool think = false;
+        ath_json_to_bool(ath_json_get(rec, "thinking"), &think);
+        /* generation stops at <|im_end|>: the parser never sees it */
+        const char *end = strstr(out, "<|im_end|>");
+        const size_t n = end ? (size_t)(end - out) : strlen(out);
+        /* the reference's calls in the same form */
+        ath_buf want_calls;
+        ath_buf_init(&want_calls, &a);
+        for (const ath_json *c = ath_json_first(ath_json_get(rec, "tool_calls")); c; c = c->next) {
+            ath_buf_puts(&want_calls, json_str(c, "name"));
+            ath_buf_putc(&want_calls, '(');
+            ath_buf_puts(&want_calls, json_str(c, "arguments"));
+            ath_buf_puts(&want_calls, ");");
+        }
+        const char *want_r = json_str(rec, "reasoning"), *want_c = json_str(rec, "content");
+        bool ok = true;
+        for (size_t step = 0; step <= 1; step++) {   /* whole, then byte by byte */
+            ath_buf th, tx, ca;
+            ath_buf_init(&th, &a), ath_buf_init(&tx, &a), ath_buf_init(&ca, &a);
+            ATH_REQUIRE(parse_all(&m, &a, out, n, think, step, &th, &tx, &ca));
+            const bool same = !strcmp(ath_buf_str(&th), want_r ? want_r : "") &&
+                              !strcmp(ath_buf_str(&tx), want_c ? want_c : "") &&
+                              !strcmp(ath_buf_str(&ca), ath_buf_str(&want_calls));
+            if (!same)
+                printf("  parse '%s' (pieces of %zu): thinking [%s] text [%s] calls [%s]\n    want thinking [%s] "
+                       "text [%s] calls [%s]\n", name, step, ath_buf_str(&th), ath_buf_str(&tx), ath_buf_str(&ca),
+                       want_r ? want_r : "", want_c ? want_c : "", ath_buf_str(&want_calls));
+            ok = ok && same;
+        }
+        ATH_EXPECT(ok);
+        parsed += ok;
+    }
+    printf("  %d prompts byte-identical to encoding_qwen4.py (%d with the same token ids%s), %d outputs parsed as "
+           "its parser does\n", rendered, same_ids, have_tok ? "" : ", no tokenizer here", parsed);
+    ath_file_close(&mf);
+    ath_arena_free(&scratch);
+    ath_arena_free(&a);
+}
+
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(qwen4_tiny_binding),
     ATH_TEST_ENTRY(qwen4_tiny_pieces),
@@ -433,6 +635,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(qwen4_tiny_draft_pieces),
     ATH_TEST_ENTRY(qwen4_real_binding),
     ATH_TEST_ENTRY(qwen4_real_golden),
+    ATH_TEST_ENTRY(qwen4_text_golden),
 };
 
 int main(int argc, char **argv)

@@ -369,6 +369,9 @@ struct ath_family {
     /* The Split regex of tokenizer.json that pretokenize implements; the
      * tokenizer refuses a file with another one. */
     const char *pretokenize_regex;
+    /* Where tokenizer.json is, relative to the checkpoint's directory; NULL:
+     * "tokenizer.json" (step C9: Qwen4 keeps it in tokenizer-compat/). */
+    const char *tokenizer_json;
     /* Split text into the pieces BPE merges within (src/text/bpe.h). */
     ath_status (*pretokenize)(const char *text, size_t n, ath_spans *out);
     /* Append the prompt for msgs (and the tool definitions, if n_tools > 0)
