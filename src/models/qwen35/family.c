@@ -42,18 +42,30 @@ static ath_status declare_states(ath_model *m, ath_arena *a, ath_qwen35_model *q
 }
 
 /* The layer's matmul weights for ath_matmul_fast_w, not packed yet. */
-static void mm_weights(ath_qwen35_layer *L)
+static ath_status mm_weights(ath_qwen35_layer *L, const ath_qwen35_config *c)
 {
     const ath_param *p[ATH_QWEN35_MM_COUNT] = {
         [ATH_QWEN35_MM_Q] = L->q_proj,       [ATH_QWEN35_MM_K] = L->k_proj,
         [ATH_QWEN35_MM_V] = L->v_proj,       [ATH_QWEN35_MM_O] = L->o_proj,
-        [ATH_QWEN35_MM_QKV] = L->qkv_proj,   [ATH_QWEN35_MM_Z] = L->z_proj,
+        [ATH_QWEN35_MM_Z] = L->z_proj,
         [ATH_QWEN35_MM_A] = L->a_proj,       [ATH_QWEN35_MM_B] = L->b_proj,
         [ATH_QWEN35_MM_OUT] = L->out_proj,   [ATH_QWEN35_MM_GATE] = L->gate_proj,
         [ATH_QWEN35_MM_UP] = L->up_proj,     [ATH_QWEN35_MM_DOWN] = L->down_proj,
     };
     for (int i = 0; i < ATH_QWEN35_MM_COUNT; i++)
         L->mm[i] = (ath_mm_weight){.w = p[i] ? &p[i]->t : NULL};
+    if (!L->qkv_proj || !L->conv)
+        return ATH_OK;
+    /* q, k, v: rows of qkv_proj and channels of the convolution, in the
+     * contract's order (Gated DeltaNet layer, Projections) */
+    const int64_t key_dim = (int64_t)c->lin_k_heads * c->lin_k_dim, value_dim = (int64_t)c->lin_v_heads * c->lin_v_dim;
+    const int64_t start[3] = {0, key_dim, 2 * key_dim}, len[3] = {key_dim, key_dim, value_dim};
+    for (int i = 0; i < 3; i++) {
+        ATH_CHECK(ath_tensor_slice(&L->qkv_proj->t, 0, start[i], len[i], &L->qkv_part[i]));
+        ATH_CHECK(ath_tensor_slice(&L->conv->t, 0, start[i], len[i], &L->conv_part[i]));
+        L->mm[ATH_QWEN35_MM_LQ + i] = (ath_mm_weight){.w = &L->qkv_part[i]};
+    }
+    return ATH_OK;
 }
 
 static ath_status load(ath_model *m, ath_arena *a)
@@ -84,7 +96,7 @@ static ath_status load(ath_model *m, ath_arena *a)
     }
     ATH_CHECK(ath_qwen35_bind(m, a, q));
     for (int32_t i = 0; i < c->n_layers; i++)
-        mm_weights(&q->layer[i]);
+        ATH_CHECK(mm_weights(&q->layer[i], c));
     q->head_mm = (ath_mm_weight){.w = &q->head->t};
     return declare_states(m, a, q);
 }

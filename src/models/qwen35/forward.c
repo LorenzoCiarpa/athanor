@@ -23,7 +23,9 @@
  *
  * The state buffers (model.h, state specs declared in family.c):
  *   KV         [capacity, n_kv_heads, head_dim] keys, then the same for values
- *   CONV       [K − 1, conv_dim], the last inputs of the convolution
+ *   CONV       the last K − 1 inputs of the convolution, per part (step C4):
+ *              [K − 1, key_dim] for q, then the same for k, then
+ *              [K − 1, value_dim] for v
  *   RECURRENT  [n_v_heads, k_dim, v_dim] fp32
  *
  * Working tensors come from the scratch arena and are released after every
@@ -214,26 +216,27 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     const ath_qwen35_config *c = f->c;
     const int64_t T = f->T;
     const int64_t nk = c->lin_k_heads, nv = c->lin_v_heads, dk = c->lin_k_dim, dv = c->lin_v_dim;
-    const int64_t key_dim = nk * dk, value_dim = nv * dv, conv_dim = 2 * key_dim + value_dim;
+    const int64_t key_dim = nk * dk, value_dim = nv * dv;
     const ath_dtype act = f->act;
 
-    ath_tensor qkv, z, a, b;
-    ATH_CHECK(tmp(f, &qkv, act, 2, T, conv_dim, 0));
+    /* the projections, q, k and v apart (step C4: three row ranges of
+     * qkv_proj, the same sums), then the convolution with SiLU per part, each
+     * continuing from its part of the conv state; q, k, v come out separate,
+     * as the reference splits them after the convolution */
+    ath_tensor qp, kp, vp, z, a, b;
+    ATH_CHECK(tmp(f, &qp, act, 2, T, key_dim, 0));
+    ATH_CHECK(tmp(f, &kp, act, 2, T, key_dim, 0));
+    ATH_CHECK(tmp(f, &vp, act, 2, T, value_dim, 0));
     ATH_CHECK(tmp(f, &z, act, 2, T, value_dim, 0));
     ATH_CHECK(tmp(f, &a, act, 2, T, nv, 0));
     ATH_CHECK(tmp(f, &b, act, 2, T, nv, 0));
     {
-        const ath_mm_weight w[4] = {L->mm[ATH_QWEN35_MM_QKV], L->mm[ATH_QWEN35_MM_Z], L->mm[ATH_QWEN35_MM_A],
-                                    L->mm[ATH_QWEN35_MM_B]};
-        ath_tensor *o[4] = {&qkv, &z, &a, &b};
-        OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 4, f->pool, f->a));
+        const ath_mm_weight w[6] = {L->mm[ATH_QWEN35_MM_LQ], L->mm[ATH_QWEN35_MM_LK], L->mm[ATH_QWEN35_MM_LV],
+                                    L->mm[ATH_QWEN35_MM_Z],  L->mm[ATH_QWEN35_MM_A],  L->mm[ATH_QWEN35_MM_B]};
+        ath_tensor *o[6] = {&qp, &kp, &vp, &z, &a, &b};
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(xn, w, o, 6, f->pool, f->a));
     }
-
-    /* convolution over all conv_dim channels, then the split into q, k, v */
-    ath_tensor conv_state, mixed, q, k, v, q2, k2, v2;
-    ATH_CHECK(wrap(&conv_state, act, f->s->buf[L->conv_state], 2, c->conv_kernel - 1, conv_dim, 0));
-    ATH_CHECK(tmp(f, &mixed, act, 2, T, conv_dim, 0));
-    OP(f, ATH_PROF_CONV, ath_conv_fast(&qkv, &L->conv->t, &conv_state, ATH_ACT_SILU, &mixed, f->pool));
+    ath_tensor q, k, v, q2, k2, v2;
     ATH_CHECK(tmp(f, &q, act, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &k, act, 3, T, nk, dk));
     ATH_CHECK(tmp(f, &v, act, 3, T, nv, dv));
@@ -241,8 +244,16 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen35_layer *L, const ath_te
     ATH_CHECK(view(&k, &k2, 2, T, key_dim, 0));
     ATH_CHECK(view(&v, &v2, 2, T, value_dim, 0));
     {
-        ath_tensor *dst[3] = {&q2, &k2, &v2};
-        copy_cols(f, &mixed, dst, (const int64_t[]){0, key_dim, 2 * key_dim}, 3);
+        const ath_tensor *in[3] = {&qp, &kp, &vp};
+        ath_tensor *outp[3] = {&q2, &k2, &v2};
+        const int64_t width[3] = {key_dim, key_dim, value_dim};
+        char *st = f->s->buf[L->conv_state];
+        for (int i = 0; i < 3; i++) {
+            ath_tensor part;
+            ATH_CHECK(wrap(&part, act, st, 2, c->conv_kernel - 1, width[i], 0));
+            OP(f, ATH_PROF_CONV, ath_conv_fast(in[i], &L->conv_part[i], &part, ATH_ACT_SILU, outp[i], f->pool));
+            st += ath_tensor_nbytes(&part);
+        }
     }
 
     /* fp32 from here on, as in the reference: L2 norm, gates, recurrence */

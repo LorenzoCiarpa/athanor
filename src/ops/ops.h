@@ -94,7 +94,8 @@ ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *w, ath_te
  * bits of ath_matmul_fast. In a decode step (bf16, fewer than 8 rows, a CPU
  * with AVX512_BF16) the n matmuls run as one run of the pool, which saves
  * the pool's start and end per matmul; otherwise one after the other
- * (step C3). w[i] may be packed (step C4). */
+ * (step C3), with x packed once for all of them in a bf16 prompt (step C4).
+ * w[i] may be packed (step C4). */
 ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *const *out, int32_t n,
                              ath_pool *pool, ath_arena *scratch);
 

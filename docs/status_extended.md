@@ -1163,6 +1163,19 @@ What was implemented:
 - The weights are converted to fp32 `[K][C]` once per call on the caller's stack (at most 32768 values: 128 KiB); a larger weight, or fewer than 16 tokens, keeps the tasks of channels.
 - The copies out of the convolution's output (q, k, v) and out of `q_proj` (query and gate) run on the pool above 256 KiB.
 
+#### C4.5 The matmul kernel
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/matmul.c` | Changed | `job.xp_ready`; `ath_matmul_fast_n` packs x once for its matmuls in a bf16 prompt and runs each against it |
+| `src/ops/ops.h` | Changed | the comment of `ath_matmul_fast_n` |
+
+What was measured (scratch programs, not committed):
+
+- Same tile kernel inside athanor, standalone on synthetic matrices and in a microbenchmark: about 1.8 VDPBF16PS per cycle on one core in all three, near the 2 per cycle the CPU issues. Two other shapes (2 panels of 16 outputs × 8 rows, with fewer loads; the broadcast as the instruction's memory operand, with fewer instructions) ran no faster on one core.
+- A first version of the microbenchmark gave twice that rate: GCC had removed one of the two kernel calls per iteration, which wrote the same outputs. The disassembly showed one call per iteration; with distinct outputs the rate matched athanor's.
+- Hot weights and activations (the same panel and tile reused), a prefetch of the next panel, and the panel and tile loops swapped changed nothing: memory does not limit the prompt's tiles.
+
 #### C4.8 Prompt attention
 
 | File | Kind | What it is for |
@@ -1184,6 +1197,15 @@ What was implemented:
 What was implemented:
 
 - The statistic is a sum of squares in order of the row's elements, one chain of additions per row, as in the reference. One row at a time it waited on every addition. With 16 rows in the 16 lanes (the rows' blocks of 16 elements transposed in registers), the 16 chains advance together, each in its row's order; sqrt and the division are correctly rounded in scalar and vector code, so the bits are the same.
+
+Gated DeltaNet without copies:
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/models/qwen35/qwen35.h`, `family.c` | Changed | `ATH_QWEN35_MM_LQ`, `_LK`, `_LV` in place of the whole `qkv_proj`; `qkv_part` and `conv_part`, views of the q, k, v rows and channels, made at load |
+| `src/models/qwen35/forward.c` | Changed | six matmuls of xn in one `ath_matmul_fast_n` call; three convolutions, each on its part of the conv state; the conv state's layout per part |
+
+- At 4096 tokens the copies of q, k and v out of the convolution's output moved about 2.2 GB per prompt at about 45 GB/s, 49 ms (temporary timer). Each output is the same sum as before (the same weight rows and channels), so the bits are the same; the conv state has the same size, its three parts one after the other.
 
 ## Files by step
 

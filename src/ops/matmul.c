@@ -240,6 +240,7 @@ typedef struct {
     void             *xp;          /* tiles paths: x packed                            */
     void             *wp;          /* tiles paths: weights packed                      */
     const uint32_t   *wpk;         /* the weight's packed copy (step C4), or NULL      */
+    bool              xp_ready;    /* tiles paths: xp already holds x packed (C4)      */
 } job;
 
 /* Tasks for `units` units of work on pool: several per thread, at most one
@@ -647,12 +648,14 @@ static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
         j->tiles = (j->N + TILE - 1) / TILE;
         j->panels = j->M / PANEL;
         const int64_t steps = pairs ? j->kp : j->K;   /* 4-byte values per row of a packed tile */
-        j->xp = ath_arena_alloc(scratch, (size_t)(j->tiles * steps * TILE) * 4, 64);
+        if (!j->xp_ready)
+            j->xp = ath_arena_alloc(scratch, (size_t)(j->tiles * steps * TILE) * 4, 64);
         j->wp = j->wpk ? (void *)j->wpk : ath_arena_alloc(scratch, (size_t)(j->panels * steps * PANEL) * 4, 64);
         if (!j->xp || !j->wp)
             return false;
         plan_groups(j, pool, steps * TILE * 4);
-        ath_pool_run(pool, tasks_for(j, pool, j->tiles), pairs ? pack_x_pairs_task : pack_x_task, j);
+        if (!j->xp_ready)
+            ath_pool_run(pool, tasks_for(j, pool, j->tiles), pairs ? pack_x_pairs_task : pack_x_task, j);
         if (!j->wpk)
             ath_pool_run(pool, tasks_for(j, pool, j->panels), pairs ? pack_w_pairs_task : pack_w_task, j);
         ath_pool_run(pool, (int32_t)(j->groups * j->pgroups), pairs ? pairs_tiles_task : tiles_task, j);
@@ -735,6 +738,33 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_te
             if (jobs[i].M % 16)
                 one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
         return ATH_OK;
+    }
+    /* a prompt in bf16 (step C4): x packed once for all n matmuls, which
+     * read the same x, instead of once per matmul */
+    bool tiles = scratch && n > 1 && ops_avx512_bf16();
+    for (int32_t i = 0; i < n && tiles; i++)
+        tiles = pairs_order(x, w[i].w) && jobs[i].N >= TILE_MIN_ROWS && jobs[i].M >= PANEL;
+    if (tiles) {
+        const ath_arena_pos mark0 = ath_arena_mark(scratch);
+        job *t0 = &jobs[0];
+        t0->tiles = (t0->N + TILE - 1) / TILE;
+        void *xp = ath_arena_alloc(scratch, (size_t)(t0->tiles * t0->kp * TILE) * 4, 64);
+        if (xp) {
+            t0->xp = xp;
+            ath_pool_run(pool, tasks_for(t0, pool, t0->tiles), pack_x_pairs_task, t0);
+            for (int32_t i = 0; i < n; i++) {
+                jobs[i].xp = xp;
+                jobs[i].xp_ready = true;
+                const ath_arena_pos mark = ath_arena_mark(scratch);
+                const bool ran = run_vector(&jobs[i], pool, scratch);
+                ath_arena_reset(scratch, mark);
+                if (!ran)   /* not expected: the checks above are run_vector's */
+                    ATH_CHECK(ath_matmul_fast_w(x, &w[i], out[i], pool, scratch));
+            }
+            ath_arena_reset(scratch, mark0);
+            return ATH_OK;
+        }
+        ath_arena_reset(scratch, mark0);
     }
 #endif
     for (int32_t i = 0; i < n; i++)

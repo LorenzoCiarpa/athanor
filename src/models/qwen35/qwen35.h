@@ -58,7 +58,9 @@ typedef struct {
 /* The matmul weights of a layer, in ath_qwen35_layer.mm. */
 typedef enum {
     ATH_QWEN35_MM_Q, ATH_QWEN35_MM_K, ATH_QWEN35_MM_V, ATH_QWEN35_MM_O,
-    ATH_QWEN35_MM_QKV, ATH_QWEN35_MM_Z, ATH_QWEN35_MM_A, ATH_QWEN35_MM_B, ATH_QWEN35_MM_OUT,
+    /* Gated DeltaNet: the q, k and v rows of qkv_proj, three views (C4) */
+    ATH_QWEN35_MM_LQ, ATH_QWEN35_MM_LK, ATH_QWEN35_MM_LV,
+    ATH_QWEN35_MM_Z, ATH_QWEN35_MM_A, ATH_QWEN35_MM_B, ATH_QWEN35_MM_OUT,
     ATH_QWEN35_MM_GATE, ATH_QWEN35_MM_UP, ATH_QWEN35_MM_DOWN,
     ATH_QWEN35_MM_COUNT
 } ath_qwen35_mm;
@@ -80,6 +82,10 @@ typedef struct {
      * the params' tensors (NULL where the layer has none), and their packed
      * copies after prepare (step C4; NULL before). */
     ath_mm_weight    mm[ATH_QWEN35_MM_COUNT];
+    /* Gated DeltaNet (step C4): the q, k, v parts of qkv_proj's rows and of
+     * the convolution's channels, views of the checkpoint's tensors, so that
+     * q, k and v are computed apart and never copied out of one tensor */
+    ath_tensor       qkv_part[3], conv_part[3];
 } ath_qwen35_layer;
 
 /* family_data of a qwen35 model. */
