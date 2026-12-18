@@ -521,7 +521,7 @@ Obiettivo: superare il limite della decodifica a un token per lettura dei pesi. 
 2. `src/models/qwen35/weights.c` (`bind_draft`) e `forward.c` (`ath_qwen35_draft`): fc di [norma(embedding); norma(h)], uno strato di attenzione con MLP, norma e la testa del modello principale.
 3. `src/infer/spec.c`: il cuore. `ath_spec_step` fa una passata, sceglie il token dalla prima riga come farebbe la decodifica normale e, se coincide con l'ipotesi, prende il successivo dalla seconda riga. Se l'ipotesi è sbagliata, ripristina lo stato ricorrente e della convoluzione da una copia (la cache KV non serve ripristinarla: le righe oltre `n_past` non vengono lette).
 4. Il numero casuale del secondo token si estrae solo quando la decodifica normale lo estrarrebbe (`next` in `ath_spec_step`): dopo una fine del testo non si estrae, e il turno successivo di una conversazione resta identico.
-5. La testa MTP legge per ogni ipotesi tutta la proiezione d'uscita (509 MB su 550): 8,9 ms su 36 per passata. `ath_spec_head` la limita ai primi 32768 id (le fusioni BPE più frequenti) più gli id già comparsi nella conversazione. Così un'ipotesi legge 66 MB, cioè 1,7 ms. `ath_matmul_rows_fast` calcola gli id extra con gli stessi bit della matmul.
+5. La testa MTP legge per ogni ipotesi tutta la proiezione d'uscita (509 MB su 550): 8,9 ms su 36 per passata. `ath_spec_head` la limita ai primi 32768 id (le fusioni BPE più frequenti) più gli id già comparsi nella conversazione. Così un'ipotesi legge 108 MB, cioè 1,7 ms. `ath_matmul_rows_fast` calcola gli id extra con gli stessi bit della matmul.
 6. `docs/results/2026-12-18-cpu-mtp/README.md`: i numeri contro llama.cpp con il suo `--spec-type draft-mtp`.
 
 ```

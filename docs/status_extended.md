@@ -1362,7 +1362,7 @@ What was implemented:
 
 What was implemented:
 
-- A guess read 550 MB (the head's 509): 8.9 ms of a 36 ms pass. The first n ids of a byte-level BPE are its first merges, the frequent ones; on six chat answers ids below 32768 were 85.5 % of the tokens, 91.8 % with the ids of the prompt and of the answer so far. With n = 32768 a guess reads 66 MB: 1.7 ms. Chat prompts, greedy, 256 tokens: 37.9 → 54.5 tokens/s on average (45.0 with the whole vocabulary); the sweep in `docs/results/2026-12-18-cpu-mtp/`.
+- A guess read 550 MB (the head's 509): 8.9 ms of a 36 ms pass. The first n ids of a byte-level BPE are its first merges, the frequent ones; on six chat answers ids below 32768 were 85.5 % of the tokens, 91.8 % with the ids of the prompt and of the answer so far. With n = 32768 a guess reads about 108 MB (67 of the head, 41 of its layer and fc): 1.7 ms. Chat prompts, greedy, 256 tokens: 37.9 → 54.5 tokens/s on average (45.0 with the whole vocabulary); the sweep in `docs/results/2026-12-18-cpu-mtp/`.
 
 ## Files by step
 
