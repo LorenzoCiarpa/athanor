@@ -22,6 +22,7 @@
 #include "ops/simd.h"
 
 #include <math.h>
+#include <string.h>
 
 /* torch.nn.functional.softplus with beta 1 and threshold 20. */
 static float softplus(float x)
@@ -138,13 +139,25 @@ ath_status ath_gdn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tenso
  * recurrence needs.
  *
  * With AVX-512 (step C2), and dv a multiple of 16: one task per value head
- * and block of 16 columns of its state. Columns never interact, at any
- * token, so a block runs every token of the sequence on its own, with the
+ * and group of columns of its state. Columns never interact, at any token,
+ * so a group runs every token of the sequence on its own, with the
  * reference's arithmetic for each column (run_head) in the 16 lanes of a
- * register: the same operations in the same order, so the same bits. The
- * block's 16 columns of S (dk × 64 bytes) stay in L1 for the whole sequence.
+ * register: the same operations in the same order, so the same bits.
+ *
+ * Prompts (step C4): a group is 4 blocks of 16 columns where dv allows,
+ * copied for the call into a contiguous buffer of the task's own. Each
+ * block's u and o are one chain of additions in order of i, as in the
+ * reference, so one block alone waits on the latency of every addition; 4
+ * blocks interleave 4 independent chains. In the state, the group's rows
+ * are 256 bytes every dv · 4 bytes: they crowd a few sets of L1, and two
+ * cores writing the two halves of the same rows slowed each other (a
+ * 512-token prompt: 53 ms in C2's tasks of one block, 26 ms with 4 blocks
+ * in place and the two halves of a head never at the same time, 100 ms
+ * when they were). The private copy (32 KiB at dk = 128) removes both and
+ * costs two passes over the group per call: 17 ms. Decode (fewer than 8
+ * tokens) keeps C2's tasks of one block in place, where the copy would
+ * double the state's traffic.
  */
-
 /* Multiply-adds below which waking the pool costs more than it saves (the
  * threshold of ath_matmul_fast). */
 #define MIN_WORK_PER_RUN 262144.0
@@ -159,56 +172,100 @@ static void task(void *ctx, int32_t h, int32_t n)
 #include <immintrin.h>
 #define HAVE_COLS 1
 
-enum { COLS = 16, COLS_MAX_DK = 512 };
+enum { COLS = 16, COLS_MAX_DK = 512, MAX_BLOCKS = 4, LOCAL_MAX_DK = 128, LOCAL_MIN_T = 8 };
 
-/* Columns c0 .. c0 + 15 of value head h over every token: run_head's
- * arithmetic, one column per lane. */
-__attribute__((target("avx512f")))
-static void run_cols(const job *j, int64_t h, int64_t c0)
+/* Columns c0 .. c0 + 16 nb − 1 of value head h over every token: run_head's
+ * arithmetic, one column per lane, nb blocks of 16 at once; with local, on
+ * a private copy of the group's rows, written back at the end. */
+__attribute__((target("avx512f"), always_inline))
+static inline void run_cols(const job *j, int64_t h, int64_t c0, const int nb, const bool local)
 {
     const ath_tensor *q = j->q, *k = j->k, *v = j->v, *g = j->g, *beta = j->beta, *out = j->out;
     const int64_t nk = j->nk, dk = j->dk, nv = j->nv, dv = j->dv;
     const int64_t group = nv / nk;
-    float *S = (float *)j->state->data + h * dk * dv + c0;
-    float kf[COLS_MAX_DK], qs[COLS_MAX_DK];
-    _Alignas(64) float buf[COLS];
+    float *const Sg = (float *)j->state->data + h * dk * dv + c0;
+    _Alignas(64) float kf[COLS_MAX_DK], qs[COLS_MAX_DK];
+    _Alignas(64) float Sl[LOCAL_MAX_DK * COLS * MAX_BLOCKS];   /* 32 KiB, used with local */
+    const int64_t ls = local ? COLS * nb : dv;   /* row stride of S */
+    float *const S = local ? Sl : Sg;
+    if (local)
+        for (int64_t r = 0; r < dk; r++)
+            memcpy(Sl + r * ls, Sg + r * dv, sizeof(float) * (size_t)(COLS * nb));
+    const __m512 q_scale = _mm512_set1_ps(j->q_scale);
     for (int64_t t = 0; t < j->T; t++) {
         const int64_t qk = (t * nk + h / group) * dk;
         const int64_t vb = (t * nv + h) * dv + c0;
         const __m512 alpha = _mm512_set1_ps(ops_expf(ld(g, t * nv + h)));
         const __m512 b = _mm512_set1_ps(ld(beta, t * nv + h));
-        for (int64_t i = 0; i < dk; i++) {
+        /* k as fp32, and q times the scale rounded per element as run_head
+         * rounds it */
+        int64_t i = 0;
+        for (; i + 16 <= dk; i += 16) {
+            _mm512_store_ps(kf + i, ops_load16(k, qk + i));
+            _mm512_store_ps(qs + i, _mm512_mul_ps(ops_load16(q, qk + i), q_scale));
+        }
+        for (; i < dk; i++) {
             kf[i] = ld(k, qk + i);
             qs[i] = ld(q, qk + i) * j->q_scale;
         }
-        __m512 u = _mm512_setzero_ps();
-        for (int64_t i = 0; i < dk; i++) {
-            const __m512 si = _mm512_mul_ps(_mm512_loadu_ps(S + i * dv), alpha);
-            _mm512_storeu_ps(S + i * dv, si);
-            u = _mm512_add_ps(u, _mm512_mul_ps(si, _mm512_set1_ps(kf[i])));
+        __m512 u[MAX_BLOCKS], delta[MAX_BLOCKS], o[MAX_BLOCKS];
+        _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++)
+            u[c] = _mm512_setzero_ps();
+        for (i = 0; i < dk; i++) {
+            const __m512 ki = _mm512_set1_ps(kf[i]);
+            float *row = S + i * ls;
+            _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
+                const __m512 si = _mm512_mul_ps(_mm512_loadu_ps(row + 16 * c), alpha);
+                _mm512_storeu_ps(row + 16 * c, si);
+                u[c] = _mm512_add_ps(u[c], _mm512_mul_ps(si, ki));
+            }
         }
-        for (int l = 0; l < COLS; l++)
-            buf[l] = ld(v, vb + l);
-        const __m512 delta = _mm512_mul_ps(_mm512_sub_ps(_mm512_load_ps(buf), u), b);
-        __m512 o = _mm512_setzero_ps();
-        for (int64_t i = 0; i < dk; i++) {
-            const __m512 si =
-                _mm512_add_ps(_mm512_loadu_ps(S + i * dv), _mm512_mul_ps(_mm512_set1_ps(kf[i]), delta));
-            _mm512_storeu_ps(S + i * dv, si);
-            o = _mm512_add_ps(o, _mm512_mul_ps(si, _mm512_set1_ps(qs[i])));
+        _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
+            delta[c] = _mm512_mul_ps(_mm512_sub_ps(ops_load16(v, vb + 16 * c), u[c]), b);
+            o[c] = _mm512_setzero_ps();
         }
-        _mm512_store_ps(buf, o);
-        for (int l = 0; l < COLS; l++)
-            st(out, vb + l, buf[l]);
+        for (i = 0; i < dk; i++) {
+            const __m512 ki = _mm512_set1_ps(kf[i]), qi = _mm512_set1_ps(qs[i]);
+            float *row = S + i * ls;
+            _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
+                const __m512 si = _mm512_add_ps(_mm512_loadu_ps(row + 16 * c), _mm512_mul_ps(ki, delta[c]));
+                _mm512_storeu_ps(row + 16 * c, si);
+                o[c] = _mm512_add_ps(o[c], _mm512_mul_ps(si, qi));
+            }
+        }
+        _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++)
+            ops_store16(out, vb + 16 * c, o[c]);
     }
+    if (local)
+        for (int64_t r = 0; r < dk; r++)
+            memcpy(Sg + r * dv, Sl + r * ls, sizeof(float) * (size_t)(COLS * nb));
 }
 
+/* Blocks of 16 columns per task: for a prompt 4 where dv allows (else 2,
+ * else 1), on a private copy; for decode 1, in place. */
+static int blocks_per_task(const job *j)
+{
+    if (j->T < LOCAL_MIN_T || j->dk > LOCAL_MAX_DK)
+        return 1;
+    return j->dv % (4 * COLS) == 0 ? 4 : j->dv % (2 * COLS) == 0 ? 2 : 1;
+}
+
+__attribute__((target("avx512f")))
 static void cols_task(void *ctx, int32_t t, int32_t n)
 {
     (void)n;
     const job *j = ctx;
-    const int64_t blocks = j->dv / COLS;
-    run_cols(j, t / blocks, (t % blocks) * COLS);
+    const int nb = blocks_per_task(j);
+    const bool local = j->T >= LOCAL_MIN_T && j->dk <= LOCAL_MAX_DK;
+    const int64_t groups = j->dv / (COLS * nb), h = t / groups, c0 = (t % groups) * COLS * nb;
+    if (!local)
+        run_cols(j, h, c0, 1, false);
+    else if (nb == 4)
+        run_cols(j, h, c0, 4, true);
+    else if (nb == 2)
+        run_cols(j, h, c0, 2, true);
+    else
+        run_cols(j, h, c0, 1, true);
 }
 
 #endif
@@ -224,7 +281,7 @@ ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tens
         pool = NULL;
 #ifdef HAVE_COLS
     if (j.dv % COLS == 0 && j.dk <= COLS_MAX_DK && ops_avx512()) {
-        ath_pool_run(pool, (int32_t)(j.nv * (j.dv / COLS)), cols_task, &j);
+        ath_pool_run(pool, (int32_t)(j.nv * (j.dv / (COLS * blocks_per_task(&j)))), cols_task, &j);
         return ATH_OK;
     }
 #endif

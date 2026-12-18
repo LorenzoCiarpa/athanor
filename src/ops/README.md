@@ -86,7 +86,7 @@ The rule stays the one of step 4: a fast path gives its reference's bits, with a
 | matmul, fp32 tiles | x or w f32, AVX-512, at least 8 rows, a scratch arena | 16 outputs of one row; multiply by a broadcast of x, then add |
 | attention, prefill | AVX-512, at least 16 queries, a scratch arena | 16 queries; score tiles of 16 keys, keys and values converted to fp32 once per call; the scaled scores kept per thread (`ath_pool_self`); exp on 16 lanes |
 | attention, decode (step C3) | AVX-512, fewer than 16 queries, d and dv multiples of 16, a scratch arena | 16 keys, from 16 key rows transposed in registers. Three runs: scores per KV head and 256 keys for every query head of the group, the softmax per pair, the weighted values per KV head and 16 dimensions, so a KV head's keys and values are read once for its group |
-| Gated DeltaNet | AVX-512, dv a multiple of 16 | 16 columns of a head's state, over every token |
+| Gated DeltaNet | AVX-512, dv a multiple of 16 | 16 columns of a head's state, over every token. For a prompt (step C4: at least 8 tokens, dk at most 128) a task runs 4 blocks of 16 columns, their chains interleaved, on a private contiguous copy of its rows written back at the end |
 | norms, activations, convolution | AVX-512 | 16 elements (16 channels for the convolution); the statistic of a norm stays one chain per row |
 
 - The paths are chosen at run time (`simd.h`); the build has no `-march`. `ATH_NO_AVX512=1` turns them off (the tests use it to check the scalar paths).
@@ -95,6 +95,8 @@ The rule stays the one of step 4: a fast path gives its reference's bits, with a
 - `tests/test_ops.c` checks every path against its reference (`*_fast_same_bits`, `expf_same_bits`); `tests/test_golden.c` runs the matmul records through both the rows and the tiles path.
 
 At 8192 tokens the prefill went from 40.6 to 1480 tokens/s, against llama.cpp's 1257 in the same session (report `docs/results/2026-12-17-c2-cpu-compare/`).
+
+Step C4 (the CPU prefill above vLLM) changes the speed of these paths and nothing else; `docs/STATUS.md` lists its tasks.
 
 `ath_matmul_fast_n` (step C3) takes the matmuls that read the same activations (q, k, v; qkv, z, a, b; gate, up). In a bf16 decode step it runs the blocks of all of them in one run of the pool, each output with `ath_matmul_fast`'s bits; otherwise it calls `ath_matmul_fast` once per matmul. With it and the decode path of attention, decode went from 32.4 to 35.7 tokens/s after a short prompt and from 17.1 to 32.0 after 8192 tokens, against llama.cpp's 35.4 and 31.4 on the same 8 threads (report `docs/results/2026-12-17-c3-cpu-decode/`).
 

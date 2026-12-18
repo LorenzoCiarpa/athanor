@@ -1116,6 +1116,20 @@ What was implemented:
 - Without a profile the forward pass reads no clock; a profile changes no result (chat md5 unchanged).
 - The step's first profile was taken with temporary timers in a scratch copy, before this task (report `docs/results/2026-12-18-cpu-suite/`); `--profile` gives the same split.
 
+#### C4.3 The Gated DeltaNet recurrence
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/gdn.c` | Changed | `run_cols` takes 1, 2 or 4 blocks of 16 columns and works in place or on a private copy; `blocks_per_task` |
+| `tests/test_ops.c` | Changed | `gdn_fast_same_bits`: q and k in both dtypes; dk not a multiple of 16, in place and on a copy; 4 blocks per task; dk too large for a copy |
+
+What was implemented:
+
+- Each block's u and o are one chain of additions in order of i, as in the reference; with one block per task (C2) every addition waited for the previous one. 4 blocks per task interleave 4 chains.
+- q and k are converted to fp32 (q times the scale, rounded per element) with vector loads once per token, instead of one `ld()` per element.
+- In place, 4 blocks per task ran slower than 1 (100 ms against 39 for a 512-token prompt): a group's rows are 256 bytes every 512 in the state, and two cores writing the two halves of the same rows at once slowed each other; with the halves of a head kept apart in time it took 26 ms. A private copy of the group's rows (32 KiB at dk = 128, contiguous in L1) removes both effects: 17 ms. Measured with temporary switches, then removed.
+- Decode (fewer than 8 tokens) keeps C2's tasks of one block in place: a copy would add two passes over the state per token. dk above 128 too (the copy's buffer is on the stack).
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

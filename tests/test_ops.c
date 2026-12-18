@@ -803,14 +803,17 @@ ATH_TEST(gdn_fast_same_bits)
     static const int64_t shapes[][5] = {   /* T, nk, nv, dk, dv */
         {1, 1, 1, 4, 3}, {5, 2, 4, 4, 3}, {20, 4, 8, 32, 32}, {3, 2, 6, 64, 64}, {1, 16, 16, 128, 128},
         {40, 2, 4, 128, 48},
+        /* C4.3: dk not a multiple of 16, in place and on a private copy; 4
+         * blocks per task on a copy; dk too large for a copy */
+        {7, 2, 4, 20, 64}, {9, 2, 4, 20, 64}, {12, 2, 4, 128, 128}, {10, 1, 2, 160, 64},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)
         for (int c = 0; c < 2; c++) {   /* dtype of v and out */
             const int64_t T = shapes[i][0], nk = shapes[i][1], nv = shapes[i][2], dk = shapes[i][3];
             const int64_t dv = shapes[i][4];
-            ath_tensor q = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){T, nk, dk});
-            ath_tensor k = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){T, nk, dk});
+            ath_tensor q = random_tensor(dt[1 - c], 3, (const int64_t[]){T, nk, dk});   /* both dtypes of q, k */
+            ath_tensor k = random_tensor(dt[1 - c], 3, (const int64_t[]){T, nk, dk});
             ath_tensor v = random_tensor(dt[c], 3, (const int64_t[]){T, nv, dv});
             ath_tensor g = random_tensor(ATH_DTYPE_F32, 2, (const int64_t[]){T, nv});
             ath_tensor beta = random_tensor(dt[c], 2, (const int64_t[]){T, nv});
