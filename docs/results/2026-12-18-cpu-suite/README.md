@@ -127,3 +127,37 @@ The model's six matmul shapes, 8 threads, an idle machine, TFLOP/s:
 | 512 × 1024 | 3.77 | 4.63 | 3.95 | 4.70 |
 
 One thread: oneDNN 0.64 TFLOP/s, athanor's tiles 0.57, the blocks of C4.10 0.63. Summed over the six shapes, in one session: tiles 4.38 and 34.1 ms at 512 and 4096 rows, blocks 4.05 and 30.3, oneDNN 3.54 and 30.1; with the pool spinning the blocks reached 3.62 ms at 512 rows.
+
+## run4 and run5 (2026-12-18 19:46 and 19:50, athanor `f706954`, end of step C5's code)
+
+After step C5: the recurrence in one pass per token and its gates on the pool, the matmuls of one input in one run of the pool, the pool's threads yielding while they spin (and spinning from 16-token calls), gate, up and SwiGLU in one pass, the convolution with the L2 norms of q and k. The machine was in use (load average 3 to 4.8); llama.cpp's 128-token prefill was disturbed in both runs (849 ± 37 and 441 ± 364 tokens/s), so its column is shown for 512 and 4096 only.
+
+| Test | athanor run4 | athanor run5 | llama.cpp run5 | vLLM run4 | vLLM run5 |
+| --- | --- | --- | --- | --- | --- |
+| pp128 | 2167 | 2196 | (disturbed) | 2225 | 2115 |
+| pp512 | 2859 | 2865 | 1778 | 2920 | 3062 |
+| pp4096 | 3075 | 3030 | 1542 | 2606 | 2610 |
+| tg64@d0 | 38.1 | 37.8 | 36.9 | 32.9 | 32.2 |
+| tg64@d4096 | 35.3 | 35.3 | 35.8 | 31.5 | 31.5 |
+
+The suite's pp512 for athanor (about 2860) did not reproduce right after: the same command, after a 10 s pause, gave pp128 2206, pp512 3221, pp4096 3037, and the A/B runs of the step gave 3200 to 3270 at 512 tokens. Within these sessions: at 4096 tokens athanor is 16 to 18 % ahead of vLLM and about twice llama.cpp; at 512 the two are within vLLM's spread; decode is above llama.cpp at d0 and level at d4096.
+
+### Step C5 in A/B (alternating with the previous commit; ms per call unless stated)
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `17742f8` | the recurrence in one pass per token; the gates on the pool | recurrence 142 → 120 at 4096 tokens, 18.7 → 14.5 at 512 |
+| `843f39d` | spinning threads yield every 64 pauses | with one core busy: pp512 1600 → 2463 tokens/s (sleeping workers 2416); idle: pp4096 +1.5 to 2 % |
+| `40a0c76` | a long prompt's matmuls of one input in one run | matmuls 137.7 → 128.8 at 512 tokens, 992 → 979 at 4096 |
+| `318e6ac` | spinning from 16-token calls | pp128 +4.5 % idle, +2.5 % with one core busy |
+| `c30ab45` | a short prompt's matmuls: one packing of x, one run | matmuls 37.1 → 35.2 at 128 tokens |
+| `526eece` | gate, up and SwiGLU in one pass | elementwise 64 → 25 at 4096, matmuls +25; pp4096 about +2 % |
+| `f706954` | the convolution with the L2 norms of q and k | at 4096: convolution 52 → 68, norms 78 → 33; pp4096 about +2 % |
+
+Measured and dropped: the residual addition fused with the next RMSNorm (norms and elementwise together 103 ms at 4096 tokens before and after; the separate addition was already a fast streaming pass).
+
+What the measurements showed:
+
+- **The recurrence** alone runs at about 2.3 TSC cycles per token, row and block of 16 columns on one thread, near the 2 its 4 multiplies need: its loop was already close to its limit; a third of the profile's "recurrence" was the gates, on the calling thread.
+- **The L2 norms** take 0.23 ms per call alone and took about 1.2 ms in the model, where q and k, just written by the convolution, come back from memory (a Gated DeltaNet layer's tensors at 4096 tokens do not fit L3). That is where a fusion pays; the residual addition and norm work on a tensor 8 times smaller.
+- **Spinning** is fragile when another process wants a core: the pool's 8 threads then fight it, and pure spinning lost a third at 512 tokens. Yielding every 64 pauses keeps the gain on an idle machine and loses nothing under load.

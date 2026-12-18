@@ -1,0 +1,7 @@
+athanor bench: qwen35 on the CPU, 8 threads, bf16 activations, context 4161, 3 runs after 1 warm-up
+pp128              2167.0 tok/s  (min 2121.1, max 2247.4)  TTFT 59.2 ms
+pp512              2859.2 tok/s  (min 2755.3, max 2934.4)  TTFT 179.2 ms
+pp4096             3074.6 tok/s  (min 3048.1, max 3092.6)  TTFT 1332.3 ms
+tg64@d0              38.1 tok/s  (min 38.0, max 38.1)  26.260 ms/token
+tg64@d4096           35.3 tok/s  (min 35.2, max 35.4)  28.362 ms/token
+report: docs/results/2026-12-18-cpu-suite/run4/athanor.json

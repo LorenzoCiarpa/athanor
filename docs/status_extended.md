@@ -1251,6 +1251,16 @@ What was implemented:
 
 Started on 2026-12-18 on branch `c5-cpu-fusion`, from `c4-cpu-prefill` (`STATUS.md`).
 
+#### C5.1 The matmul at oneDNN's rate in the model
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/matmul.c` | Changed | `plan_blocks_want`, `plan_groups_want`; `multi_blocks`, `blocks_multi_task`, `tiles_multi_task`; `run_blocks_n` and `run_tiles_n`: a prompt's matmuls of one input in one run, the tasks shared out by work, x packed once in the tiles path |
+| `src/core/threads.c` | Changed | `SPIN_YIELD`: a spinning thread calls `sched_yield` every 64 pauses |
+| `src/model/state.c` | Changed | spinning from 16-token calls |
+| `tools/dev/gemm_bench.c` | Changed | `--cold`: weights rotated through 256 MB of copies |
+| `tests/test_ops.c` | Changed | `matmul_fast_n_same_bits` with 260 rows |
+
 #### C5.2 The recurrence in one pass per token
 
 | File | Kind | What it is for |
@@ -1264,6 +1274,28 @@ What was implemented:
 
 - Token 0's decay and prediction run alone; then each token's pass computes, per row, S + k_t δ_t, adds its product with q_t to o_t, multiplies it by α_{t+1} and adds that times k_{t+1} to u_{t+1}, and stores it; the last token stores S + k_t δ_t. Every element sees the operations of the two passes of `run_head` in the same order, and o and u still sum in order of rows.
 - The gates (−exp(a_log) softplus(a + dt_bias), sigmoid(b)) cost three exp and a log1p per element; on the calling thread a 4096-token prompt's gates took about 2.6 ms per layer (estimate). `ath_gdn_gates_fast` runs the reference's loop over ranges of tokens.
+
+#### C5.3 Fused row-wise ops
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/matmul.c`, `src/ops/ops.h` | Changed | `block_rv` modes 1 and 2 (gate's outputs kept, up's combined by SwiGLU), `block_swiglu`, `swiglu_task`, `ath_matmul_swiglu_fast` (the composition otherwise) |
+| `src/ops/conv.c`, `src/ops/ops.h` | Changed | `conv_l2_rows16`, `ath_conv_l2norm_fast` (the composition otherwise) |
+| `src/models/qwen35/forward.c` | Changed | the MLP through `ath_matmul_swiglu_fast`; Gated DeltaNet's q and k through `ath_conv_l2norm_fast` |
+| `tests/test_ops.c` | Changed | `matmul_swiglu_same_bits`; the convolution with the L2 norms in `rows_fast_same_bits` |
+
+What was implemented:
+
+- SwiGLU: a task computes a block of gate's outputs, keeps them rounded as a store would round them, computes the same block of up's, rounds them, and stores silu(gate) · up as `ath_swiglu_fast` computes it.
+- The convolution's row of a part (q or k) stays in a buffer, rounded to the activation dtype; its 16 heads of 128 are 16 rows of a 16 × 16 transpose, so the sums of squares run one head per lane, in order, as `ath_l2norm_ref`.
+- The residual addition fused with the next RMSNorm was written, measured (no change) and removed.
+
+#### C5.4 Report and documentation
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `docs/results/2026-12-18-cpu-suite/README.md`, `run4/`, `run5/` | Changed, new | the suite at the end of step C5 and the step's A/B table |
+| `docs/STATUS.md`, `docs/PLAN.md`, `README.md`, `docs/GUIDA-CPU.md`, module READMEs | Changed | step C5 |
 
 ## Files by step
 

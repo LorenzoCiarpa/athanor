@@ -1,4 +1,4 @@
-# Guida al codice di athanor, versione solo CPU (step 1–5, C1, C2, C3 e C4)
+# Guida al codice di athanor, versione solo CPU (step 1–5, C1–C5)
 
 Questa guida accompagna il branch `cpu-only` e serve a capire **in quale file è implementata ogni cosa** e **come i pezzi si parlano**. Il codice è quello della fine dello step 5, più gli step C1 (il prefill su tutti i core) C2 (il prefill alla velocità di llama.cpp: AVX-512, il prodotto scalare bf16, `athanor bench`) e C3 (il decode alla velocità di llama.cpp): niente GPU, tutto in C11 su CPU.
 
@@ -295,7 +295,9 @@ Ogni `_ref` calcola una coppia, o una testa, con la stessa funzione della sua `_
 
 Su una CPU senza AVX-512 tutto questo resta scalare, con gli stessi bit; `ATH_NO_AVX512=1` lo simula.
 
-**Lo step C4** (in corso) riprende il prefill per avvicinarsi a vLLM: da 1934 a circa 2630 token/s a 512 token e da 1791 a circa 2270 a 4096, sempre con i bit dei riferimenti, e il decode sale a circa 38 token/s grazie ai pesi impacchettati una volta sola (report in `docs/results/2026-12-18-cpu-suite/`). Il dettaglio è nella sezione dello step C4 più sotto.
+**Lo step C5** chiude l'ultimo quarto: la ricorrenza in un passaggio per token e i suoi gate sul pool, le matmul di uno stesso ingresso in una sola esecuzione del pool, un pool che attende attivo ma cede il core, e due fusioni (gate/up con SwiGLU; convoluzione con le norme L2). A fine giornata circa 3200 token/s a 512 token e 3050 a 4096, contro i 3060 e 2610 di vLLM.
+
+**Lo step C4** riprende il prefill per avvicinarsi a vLLM: da 1934 a circa 2630 token/s a 512 token e da 1791 a circa 2270 a 4096, sempre con i bit dei riferimenti, e il decode sale a circa 38 token/s grazie ai pesi impacchettati una volta sola (report in `docs/results/2026-12-18-cpu-suite/`). Il dettaglio è nella sezione dello step C4 più sotto.
 
 **Lo step C3** fa lo stesso per il decode, cioè un token alla volta: da 32,4 a 35,7 token/s dopo un prompt corto e da 17,1 a 32,0 dopo 8192 token, contro i 35,4 e 31,4 di llama.cpp sugli stessi 8 thread (report in `docs/results/2026-12-17-c3-cpu-decode/`).
 
@@ -497,6 +499,18 @@ Obiettivo: il prefill più veloce di vLLM, il più rapido dei tre motori su ques
 ```
 ./build/athanor bench models/Qwen3.5-0.8B -p 512,4096 -n 0 --profile   # dove va il tempo, per tipo di op
 tools/dev/cpu_suite.sh /tmp/suite                                       # il confronto con llama.cpp e vLLM
+```
+
+### Step C5: l'ultimo quarto del prefill
+
+1. `src/ops/gdn.c`: `run_cols` (un passaggio per token: l'aggiornamento del token t e la previsione del token t+1 insieme) e `ath_gdn_gates_fast`.
+2. `src/ops/matmul.c`: `run_blocks_n`, `run_tiles_n` (le matmul di un ingresso in un'esecuzione), `ath_matmul_swiglu_fast`.
+3. `src/core/threads.c`: lo spin con `sched_yield` ogni 64 pause, e perché.
+4. `src/ops/conv.c`: `ath_conv_l2norm_fast`.
+5. `docs/results/2026-12-18-cpu-suite/README.md`: la tabella A/B dello step e cosa è stato scartato.
+
+```
+make gemm-bench && ./build/gemm_bench -n 512 --cold   # la matmul da sola, pesi freddi
 ```
 
 ---

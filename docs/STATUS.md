@@ -6,7 +6,7 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C5: the last quarter of the prefill** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c5-cpu-fusion`, from `c4-cpu-prefill`, at the maintainer's request (all four tasks of the preview).
+**Step C5: the last quarter of the prefill** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c5-cpu-fusion`, from `c4-cpu-prefill`, at the maintainer's request (all four tasks of the preview). **Done 2026-12-18** (committed locally, not pushed).
 
 Goal: closer to the CPU's ceiling with the references' bits. At the end of step C4 athanor prefilled at about 70 % of the theoretical ceiling (about 4200 tokens/s at 512 and 4096 tokens: the bf16 rate of about 4.9 TFLOP/s on 8 cores, the recurrence on the multiply units, the head from memory). Profile of 2026-12-18 on an idle machine (`e3c6596`, ms per call): pp512 177 = matmul 125, recurrence 17, head 9, norms 8, elementwise 8, convolution 6, attention 3; pp4096 1459 = matmul 957, recurrence 143, attention 129, norms 86, elementwise 71, convolution 49, rest 14.
 
@@ -14,8 +14,8 @@ Goal: closer to the CPU's ceiling with the references' bits. At the end of step 
 
 - [x] **C5.1 The matmul at oneDNN's rate in the model.** (a, b) A prompt's matmuls of one input in one run of the pool, the tasks shared out by work, so that a task has several blocks of 64 outputs and the next one's prefetch works: the matmuls of a 512-token prompt 137.7 → 128.8 ms, of a 4096-token one 992 → 979 ms (16 tasks per thread stayed best of 4 to 32). (c) A spinning pool thread yields its core every 64 pauses: with one core busy (`yes > /dev/null`) pure spinning made a 512-token prompt a third slower than sleeping workers (1600 against 2406 tokens/s); with the yield it is as fast as sleeping under load and as fast as spinning on an idle machine, and spinning now starts at 16 tokens (a 128-token prompt +4.5 %). (d) Prompts of 8 to 255 rows: x packed once for all the matmuls of one input and their tiles in one run: the matmuls of a 128-token prompt 37.1 → 35.2 ms. In the model the matmuls now run at about 4.0–4.1 TFLOP/s at 512 tokens and 4.2 at 4096 (machine with a browser open); `gemm_bench --cold` puts cold weights at about 3 % at 512 rows.
 - [x] **C5.2 The recurrence in one pass per token.** Token t's update and output and token t + 1's decay and prediction in one pass over the rows (`run_cols`): half the loads and stores, the same operations per element. Alone, the recurrence then runs at about 2.3 TSC cycles per token, row and block of 16 columns on one thread, near the 2 cycles its 4 multiplies need on two units (a scratch program); in the model it took about 50 % more, because the profile's "recurrence" also holds the gates, which ran on the calling thread: `ath_gdn_gates_fast` runs them on the pool with the reference's function. A/B (a machine with a browser using about half a core): recurrence 142 → 120 ms at 4096 tokens, 18.7 → 14.5 ms at 512; one pass alone gave 142 → 135.
-- [ ] **C5.3 Fused row-wise ops.** The residual addition and the next RMSNorm; gate and up with SwiGLU in the matmul's epilogue; the convolution with SiLU and the L2 norms of q and k; attention's output gate.
-- [ ] **C5.4 Report and documentation.** The suite and the profile before and after; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
+- [x] **C5.3 Fused row-wise ops.** Gate, up and SwiGLU in one pass in long bf16 prompts (`ath_matmul_swiglu_fast`: each block's outputs rounded as stored, then SwiGLU, only h written): elementwise 64 → 25 ms at 4096 tokens, the matmuls +25, pp4096 about +2 %. The convolution with the L2 norms of q and k (`ath_conv_l2norm_fast`, one pass per token, the row kept in a buffer): convolution 52 → 68 ms, norms 78 → 33, pp4096 about +2 %. Measured and dropped: the residual addition with the next RMSNorm (no change; the addition was already a fast streaming pass). Not done: attention's output gate (6 layers, a few ms) and the gated RMSNorm (about 18 ms at 4096 tokens; the recurrence's tasks hold half a head, the norm needs a whole one).
+- [x] **C5.4 Report and documentation.** `docs/results/2026-12-18-cpu-suite/` (run4, run5, the step's A/B table); `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
 ### Acceptance criteria
 
@@ -24,6 +24,16 @@ Goal: closer to the CPU's ceiling with the references' bits. At the end of step 
 3. Prefill measured with the suite and the profile before and after, each task in an A/B against the previous commit; decode no slower.
 4. `make test` green with zero warnings, also with `DEBUG=1`; the pool and op tests clean under ThreadSanitizer; `ldd` unchanged.
 5. Documentation listed in C5.4 updated.
+
+Result (2026-12-18; a machine in use, report `docs/results/2026-12-18-cpu-suite/`):
+
+| # | Criterion | Result |
+| --- | --- | --- |
+| 1 | new paths = reference | `gdn_gates_hand` (the fast gates), `matmul_fast_n_same_bits` (260 rows: one run of blocks; 20 rows: one run of tiles), `matmul_swiglu_same_bits` (new: 3 to 300 rows, packed and not, K odd, partial blocks, both dtypes of x and h), `rows_fast_same_bits` (the convolution with the L2 norms: 3 to 300 tokens, heads of 12 to 128, both dtypes), `pool_runs_every_task_once` with spinning; also with `ATH_NO_AVX512=1` |
+| 2 | forward unchanged | `test_golden` and `test_forward` as at the end of C4 (mean KL 2.129e-04); chat md5 `9a39e093…` after every commit, with and without `ATH_NO_AVX512=1` |
+| 3 | measured | the A/B table of the report; suite run5: pp128 2196, pp512 2865 (3221 in a check right after), pp4096 3030 tokens/s against vLLM's 2115, 3062, 2610; decode 37.8 and 35.3 against llama.cpp's 36.9 and 35.8 |
+| 4 | tests | 24 + 11 + 24 + 1 + 8 + 12 tests pass, zero warnings, also with `DEBUG=1`; `test_core` and `test_ops` under ThreadSanitizer: no report; `ldd`: `libm`, `libc` only |
+| 5 | documentation | as listed |
 
 ## Completed steps
 
@@ -569,3 +579,4 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
 - 2026-12-18: step C4 started on branch `c4-cpu-prefill`, from `c3-cpu-decode`: the maintainer chose the prefill first, to pass vLLM, with the references' bits; attention with VDPBF16PS and a chunked Gated DeltaNet, which change the numerics, to be discussed after the step.
 - 2026-12-18: step C4's tasks C4.2 to C4.8 done (`b8e9ac8` to `99a09c3`), each with the references' bits (chat md5 `36b52865…` after every commit). Prefill +37 % at 512 tokens and +27 % at 4096 against the end of C3 in the suite's sessions (run1 → run2), +58 % at 128; decode +11 % from the packed weights. vLLM still ahead at 512 and 4096 tokens (run2). Measured and dropped: other matmul tile shapes, a prefetch of the next weight panel, the tile loops swapped, a prompt fed in pieces. A microbenchmark error (GCC removed one of two kernel calls) first suggested the matmul kernel ran at half the CPU's rate; corrected the same day.
 - 2026-12-18: the maintainer approved attention with VDPBF16PS and a chunked Gated DeltaNet, and asked why athanor's GEMM lost to vLLM's. C4.10: `gemm_bench` against vLLM's oneDNN showed it 25 % faster on 8 cores; its kernel shape (6 rows × 64 outputs, x read in place) and a spinning pool closed the gap (`8064adc`, `184934e`). C4.11: attention in the bf16 dot product's order (`a82b05f`, KL 1.907e-04 → 2.129e-04, chat md5 `9a39e093…`). C4.12 (chunked Gated DeltaNet) left undone after an estimate showed no gain on this CPU. Run3: above vLLM at 128 and 4096 tokens, within its spread at 512.
+- 2026-12-18: step C4 closed; step C5 started and done on branch `c5-cpu-fusion` (all four proposed tasks, the maintainer's request). The profile showed the recurrence alone near its limit and its gates on one thread; the L2 norms five times slower in the model than alone (q and k back from memory); spinning threads fighting another process for a core. Commits `17742f8` to `f706954`. The maintainer paused the measurements for a while in the evening and resumed them.
