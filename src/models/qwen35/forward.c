@@ -439,5 +439,16 @@ ath_status ath_qwen35_draft(const ath_model *m, const ath_draft *d, ath_state *s
     ATH_CHECK(ath_tensor_slice(&x, 0, T - 1, 1, &rows));
     ATH_CHECK(tmp(&f, &xn, f.act, 2, 1, H, 0));
     ATH_CHECK(ath_rmsnorm_fast(&rows, &q->d_norm->t, 1.0f, f.eps, &xn, f.pool));
-    return ath_matmul_fast_w(&xn, &q->head_mm, d->logits, f.pool, f.a);
+    if (!d->head_rows)
+        return ath_matmul_fast_w(&xn, &q->head_mm, d->logits, f.pool, f.a);
+    /* part of the vocabulary (step C6.5): the first head_rows rows of the
+     * head are its first head_rows / 16 panels packed, then one dot product
+     * per extra id with its row of the checkpoint */
+    ath_tensor wpart, lpart;
+    ATH_CHECK(ath_tensor_slice(&q->head->t, 0, 0, d->head_rows, &wpart));
+    ATH_CHECK(wrap(&lpart, ATH_DTYPE_F32, d->logits->data, 2, 1, d->head_rows, 0));
+    const ath_mm_weight part = {.w = &wpart, .pairs = q->head_mm.pairs};
+    ATH_CHECK(ath_matmul_fast_w(&xn, &part, &lpart, f.pool, f.a));
+    return ath_matmul_rows_fast(&xn, &q->head->t, d->extra, d->n_extra, (float *)d->logits->data + d->head_rows,
+                                f.pool);
 }

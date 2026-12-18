@@ -274,6 +274,50 @@ ATH_TEST(matmul_packed_same_bits)
     ATH_EXPECT_STATUS(ath_matmul_fast_w(&x, NULL, &out, NULL, NULL), ATH_ERR_INVALID_ARG);
 }
 
+/* ath_matmul_rows_fast (step C6.5) gives the bits of the chosen columns of
+ * the matmul of one row, and of a packed prefix of the weight's rows: the
+ * draft head's guess over part of the vocabulary. */
+ATH_TEST(matmul_rows_same_bits)
+{
+    static const int64_t shapes[][2] = {{48, 33}, {320, 1024}, {64, 7}, {16, 1}};   /* M, K */
+    for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++) {
+        const int64_t M = shapes[i][0], K = shapes[i][1];
+        ath_tensor x = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){1, K});
+        ath_tensor w = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){M, K});
+        ath_tensor ref = mk(ATH_DTYPE_F32, 2, (const int64_t[]){1, M}, NULL);
+        ATH_EXPECT_OK(ath_matmul_ref(&x, &w, &ref));
+        const float *r = ref.data;
+        int32_t rows[64];
+        int32_t n = 0;
+        for (int64_t m = M - 1; m >= 0 && n < 64; m -= 3)
+            rows[n++] = (int32_t)m;
+        for (int v = 0; v < 2; v++) {
+            float out[64];
+            ATH_EXPECT_OK(ath_matmul_rows_fast(&x, &w, rows, n, out, v ? &pool : NULL));
+            bool same = true;
+            for (int32_t k = 0; k < n; k++)
+                same = same && memcmp(&out[k], &r[rows[k]], 4) == 0;
+            ATH_EXPECT(same);
+        }
+        /* the first 16 rows of the packed copy: the prefix of the panels */
+        const size_t bytes = ath_matmul_pack_bytes(&w);
+        if (bytes) {
+            void *pairs = ath_arena_alloc(&arena, bytes, 64);
+            ATH_REQUIRE(pairs != NULL);
+            ATH_EXPECT_OK(ath_matmul_pack(&w, pairs, NULL));
+            ath_tensor w16, o16 = mk(ATH_DTYPE_F32, 2, (const int64_t[]){1, 16}, NULL);
+            ATH_EXPECT_OK(ath_tensor_slice(&w, 0, 0, 16, &w16));
+            ATH_EXPECT_OK(ath_matmul_fast_w(&x, &(ath_mm_weight){.w = &w16, .pairs = pairs}, &o16, &pool, &arena));
+            ATH_EXPECT(memcmp(o16.data, r, 16 * 4) == 0);
+        }
+    }
+    ath_tensor x = B(SHAPE(1, 8), NULL), w = B(SHAPE(16, 8), NULL), wf = F(SHAPE(16, 8), NULL);
+    float out[2];
+    ATH_EXPECT_STATUS(ath_matmul_rows_fast(&x, &w, (const int32_t[]){3, 16}, 2, out, NULL), ATH_ERR_RANGE);
+    ATH_EXPECT_STATUS(ath_matmul_rows_fast(&x, &wf, (const int32_t[]){3}, 1, out, NULL), ATH_ERR_TYPE);
+    ATH_EXPECT_OK(ath_matmul_rows_fast(&x, &w, NULL, 0, NULL, NULL));
+}
+
 /* ath_matmul_swiglu_fast (step C5) gives the bits of the two matmuls'
  * references into tensors of h's dtype, then swiglu's: in one pass (bf16,
  * at least 256 rows, packed weights or not, partial blocks, K odd) and in
@@ -1008,6 +1052,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(matmul_small),
     ATH_TEST_ENTRY(matmul_fast_same_bits),
     ATH_TEST_ENTRY(matmul_packed_same_bits),
+    ATH_TEST_ENTRY(matmul_rows_same_bits),
     ATH_TEST_ENTRY(matmul_swiglu_same_bits),
     ATH_TEST_ENTRY(rmsnorm_hand),
     ATH_TEST_ENTRY(rmsnorm_gated_hand),

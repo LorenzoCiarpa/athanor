@@ -195,9 +195,18 @@ ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s,
         if (d->tokens[i] < 0 || d->tokens[i] >= m->vocab_size)
             return bad(ATH_ERR_RANGE, "draft token %d at index %d is outside the vocabulary", d->tokens[i], i);
     ATH_CHECK(check_hidden(m, s, d->hidden, d->n_tokens, "draft"));
+    if (d->head_rows < 0 || d->head_rows > m->vocab_size || d->head_rows % 16 || d->n_extra < 0 ||
+        (d->n_extra && (!d->head_rows || !d->extra)) || d->n_extra > m->vocab_size - d->head_rows)
+        return bad(ATH_ERR_INVALID_ARG, "draft: head rows %d (a multiple of 16) and %d extra ids", d->head_rows,
+                   d->n_extra);
+    for (int32_t i = 0; i < d->n_extra; i++)
+        if (d->extra[i] < d->head_rows || d->extra[i] >= m->vocab_size)
+            return bad(ATH_ERR_RANGE, "draft: extra id %d outside [%d, %d)", d->extra[i], d->head_rows,
+                       m->vocab_size);
+    const int64_t cols = d->head_rows ? (int64_t)d->head_rows + d->n_extra : m->vocab_size;
     if (d->logits && (d->logits->dtype != ATH_DTYPE_F32 || d->logits->ndim != 2 || d->logits->shape[0] != 1 ||
-                      d->logits->shape[1] != m->vocab_size || !d->logits->data))
-        return bad(ATH_ERR_INVALID_ARG, "draft logits: expected f32 [1, %d]", m->vocab_size);
+                      d->logits->shape[1] != cols || !d->logits->data))
+        return bad(ATH_ERR_INVALID_ARG, "draft logits: expected f32 [1, %lld]", (long long)cols);
     ath_arena_pos mark = ath_arena_mark(scratch);
     ath_status st = m->family->draft(m, d, s, scratch, pool);
     ath_arena_reset(scratch, mark);

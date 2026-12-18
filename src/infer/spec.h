@@ -25,6 +25,16 @@
  * chosen after a rejected guess is not run at once: the next pass runs it
  * with the token before it and the next guess (three tokens).
  *
+ * A cheaper guess (step C6.5, ath_spec_head): the draft head's output
+ * projection reads the whole vocabulary (509 MB of Qwen3.5-0.8B's 550 MB a
+ * guess reads), but the guess only has to be right often. With head rows
+ * n it scores the ids [0, n), the most frequent ones (a byte-level BPE
+ * numbers its tokens in the order of its merges), and every id of the
+ * sequence so far from n up (names, identifiers, rare words come back): a
+ * token outside both is never guessed. The draft's logits of those ids
+ * have the bits of the whole head's, so the guess is the same whenever the
+ * whole head's guess is among them.
+ *
  * Bookkeeping in the state: the main model has run [0, n_past); the draft
  * head has run positions [0, n_draft), each with the token after it; the
  * state's ATH_STATE_HIDDEN holds the main model's output at n_past − 1.
@@ -55,6 +65,10 @@ typedef struct {
     int32_t          pend[2];        /* chosen, not run yet: 1, or 2 after a rejection   */
     int32_t          n_pend;
     int32_t          guess;          /* the draft's guess at the token after pend        */
+    int32_t          head_rows;      /* 0, or the guess over ids [0, head_rows) and extra */
+    uint8_t         *in_extra;       /* [vocab]: ids of the sequence from head_rows up    */
+    int32_t         *extra;          /* [vocab]: those ids, in the order they came        */
+    int32_t          n_extra;
     /* counts since ath_spec_open */
     uint64_t         passes, guesses, accepted, reruns;
     double           t_main, t_draft; /* seconds in the main model's passes of the steps
@@ -68,6 +82,13 @@ typedef struct {
 ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, ath_pool *pool, const ath_sampler *p,
                          int32_t chunk, ath_arena *a);
 void       ath_spec_close(ath_spec *sp);
+
+/* The guess over part of the vocabulary: the ids [0, rows) and those of
+ * the sequence from rows up (rows rounded down to a multiple of 16; 0 or
+ * rows at least the vocabulary: every id). Ids of the sequence are noted
+ * from here on (ath_spec_feed, the tokens chosen). Activations other than
+ * bf16: every id. */
+void ath_spec_head(ath_spec *sp, int32_t rows);
 
 /* Run ids[0 .. n) through the main model and the draft head, from the
  * state's n_past, in passes of at most chunk tokens; the last token's

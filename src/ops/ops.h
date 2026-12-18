@@ -90,6 +90,14 @@ ath_status ath_matmul_pack(const ath_tensor *w, void *dst, ath_pool *pool);
 ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *out, ath_pool *pool,
                              ath_arena *scratch);
 
+/* out[i] = x · w[rows[i]]ᵀ for i < n: x [1, K] and w [M, K], both bf16,
+ * out n floats (step C6.5: a guess over part of the vocabulary reads the
+ * rows of its extra ids). Each the contract's bf16 dot product, in pairs,
+ * so the bits of those columns of ath_matmul_fast. ATH_ERR_TYPE for other
+ * dtypes, ATH_ERR_RANGE for a row outside w. */
+ath_status ath_matmul_rows_fast(const ath_tensor *x, const ath_tensor *w, const int32_t *rows, int32_t n, float *out,
+                                ath_pool *pool);
+
 /* out[i] = x · w[i]ᵀ for i < n (n at most 8), each with the contract and the
  * bits of ath_matmul_fast. In a decode step (bf16, fewer than 8 rows, a CPU
  * with AVX512_BF16) the n matmuls run as one run of the pool, which saves

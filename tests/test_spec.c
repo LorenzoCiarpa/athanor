@@ -75,13 +75,15 @@ static bool plain(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *pool
  * tokens: the tokens, and the counts in *sp (closed by the caller). */
 static bool speculative(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *pool, const int32_t *ids,
                         int32_t n, int32_t chunk, const ath_sampler *p, const double *u, int32_t ng, int32_t *out,
-                        ath_spec *sp, ath_arena *a)
+                        ath_spec *sp, ath_arena *a, int32_t head_rows)
 {
     float *lg = ath_arena_alloc(a, (size_t)m->vocab_size * sizeof(float), 64);
     ath_tensor l;
     bool ok = lg && ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, m->vocab_size}, lg, ATH_TIER_RAM) == ATH_OK;
     ath_state_reset(s, m);
     ok = ok && ath_spec_open(sp, m, s, pool, p, chunk, a) == ATH_OK;
+    if (ok)
+        ath_spec_head(sp, head_rows);
     draws d = {.u = u, .n = ng};
     ok = ok && ath_spec_feed(sp, ids, n, lg) == ATH_OK;
     ok = ok && ath_sample_ref(&l, p, next_u(&d), &sp->scratch, &out[0]) == ATH_OK;
@@ -103,7 +105,7 @@ typedef struct {
 /* Plain and speculative decoding of ids, greedy then sampled: the same
  * tokens; the counts summed over the two. */
 static void compare(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *pool, const int32_t *ids, int32_t n,
-                    int32_t chunk, int32_t ng, const char *where, counts *sum)
+                    int32_t chunk, int32_t ng, const char *where, counts *sum, int32_t head_rows)
 {
     ath_arena a;
     ath_arena_init(&a, 0);
@@ -124,7 +126,7 @@ static void compare(ath_test *t_, const ath_model *m, ath_state *s, ath_pool *po
             break;
         const double t1 = now_s();
         ath_spec sp;
-        const bool ok = speculative(t_, m, s, pool, ids, n, chunk, &ps[k], u, ng, got, &sp, &a);
+        const bool ok = speculative(t_, m, s, pool, ids, n, chunk, &ps[k], u, ng, got, &sp, &a, head_rows);
         const double t2 = now_s();
         int32_t same = 0;
         while (ok && same < ng && got[same] == want[same])
@@ -211,9 +213,9 @@ ATH_TEST(spec_matches_plain_tiny)
     ath_state s;
     ATH_REQUIRE_OK(ath_state_init(&s, &t.m, ATH_DTYPE_BF16, CAP, &t.a));
     counts c1, c2;
-    compare(t_, &t.m, &s, NULL, prompt, NP, 4, NG, "tiny, 1 thread ", &c1);
+    compare(t_, &t.m, &s, NULL, prompt, NP, 4, NG, "tiny, 1 thread ", &c1, 0);
     ATH_EXPECT_OK(ath_model_prepare(&t.m, &t.a, &pool));
-    compare(t_, &t.m, &s, &pool, prompt, NP, 64, NG, "tiny, 3 threads", &c2);
+    compare(t_, &t.m, &s, &pool, prompt, NP, 64, NG, "tiny, 3 threads", &c2, 0);
     /* every path of a step ran */
     ATH_EXPECT(c1.accepted > 0 && c1.accepted < c1.passes && c1.reruns > 0);
     ATH_EXPECT(c2.accepted > 0 && c2.accepted < c2.passes && c2.reruns > 0);
@@ -404,8 +406,11 @@ ATH_TEST(spec_matches_plain_model)
     ath_state s;
     ATH_REQUIRE_OK(ath_state_init(&s, &m, ATH_DTYPE_BF16, MODEL_CAP, &a));
     counts c;
-    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model", &c);
-    ATH_EXPECT(c.accepted > c.passes / 2);   /* step 13 on main: 76 % on a story */
+    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model", &c, 0);
+    ATH_EXPECT(c.accepted > c.passes / 2);   /* step 13 on main: 58 % on a story */
+    /* the guess over the ids [0, 32768) and those of the sequence (C6.5) */
+    compare(t_, &m, &s, &pool, ids.ids, (int32_t)ids.n, 16, MODEL_NG, "model, 32k", &c, 32768);
+    ATH_EXPECT(c.accepted > c.passes / 2);
     ath_arena_free(&work);
     ath_pool_free(&pool);
     ath_model_close(&m);

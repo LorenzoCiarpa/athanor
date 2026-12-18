@@ -58,7 +58,9 @@ ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, ath_poo
     sp->saved = ath_arena_zalloc(a, (m->n_states ? m->n_states : 1) * sizeof *sp->saved, _Alignof(void *));
     sp->logits = ath_arena_alloc(a, (size_t)(ATH_SPEC_ROWS * V) * sizeof(float), 64);
     sp->dlogits = ath_arena_alloc(a, (size_t)V * sizeof(float), 64);
-    if (!sp->hid.data || !sp->dhid.data || !sp->saved || !sp->logits || !sp->dlogits)
+    sp->in_extra = ath_arena_zalloc(a, (size_t)V, 1);
+    sp->extra = ath_arena_alloc(a, (size_t)V * sizeof *sp->extra, 64);
+    if (!sp->hid.data || !sp->dhid.data || !sp->saved || !sp->logits || !sp->dlogits || !sp->in_extra || !sp->extra)
         return ATH_ERR_NOMEM;
     for (uint32_t i = 0; i < m->n_states; i++)
         if (fixed_size(m->states[i].kind) && !(sp->saved[i] = ath_arena_alloc(a, buf_bytes(m, s, i), 64)))
@@ -73,6 +75,26 @@ void ath_spec_close(ath_spec *sp)
         return;
     ath_arena_free(&sp->scratch);
     sp->m = NULL;
+}
+
+void ath_spec_head(ath_spec *sp, int32_t rows)
+{
+    rows = rows / 16 * 16;
+    if (rows <= 0 || rows >= sp->m->vocab_size || sp->s->act != ATH_DTYPE_BF16)
+        rows = 0;
+    sp->head_rows = rows;
+    memset(sp->in_extra, 0, (size_t)sp->m->vocab_size);
+    sp->n_extra = 0;
+}
+
+/* Note ids of the sequence for the guess over part of the vocabulary. */
+static void note(ath_spec *sp, const int32_t *ids, int32_t n)
+{
+    for (int32_t i = 0; sp->head_rows && i < n; i++)
+        if (ids[i] >= sp->head_rows && !sp->in_extra[ids[i]]) {
+            sp->in_extra[ids[i]] = 1;
+            sp->extra[sp->n_extra++] = ids[i];
+        }
 }
 
 static ath_status forward(ath_spec *sp, const ath_batch *b)
@@ -91,13 +113,17 @@ static ath_status draft(ath_spec *sp, const int32_t *tokens, int32_t n, int32_t 
 {
     const double t0 = ath_clock_s();
     ath_tensor l;
-    ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, sp->m->vocab_size}, sp->dlogits, ATH_TIER_RAM));
-    const ath_draft d = {.tokens = tokens, .hidden = rows, .n_tokens = n, .pos0 = pos0, .logits = guess ? &l : NULL};
+    const int64_t cols = sp->head_rows ? (int64_t)sp->head_rows + sp->n_extra : sp->m->vocab_size;
+    ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, cols}, sp->dlogits, ATH_TIER_RAM));
+    const ath_draft d = {.tokens = tokens, .hidden = rows, .n_tokens = n, .pos0 = pos0, .logits = guess ? &l : NULL,
+                         .head_rows = sp->head_rows, .extra = sp->extra, .n_extra = sp->head_rows ? sp->n_extra : 0};
     ath_status st = ath_model_draft(sp->m, &d, sp->s, &sp->scratch, sp->pool);
     if (st == ATH_OK && guess) {
         sp->guesses++;
         static const ath_sampler greedy = {0, 0, 1, 0};
         st = ath_sample_ref(&l, &greedy, 0, &sp->scratch, guess);
+        if (st == ATH_OK && *guess >= sp->head_rows && sp->head_rows)
+            *guess = sp->extra[*guess - sp->head_rows];
     }
     sp->t_draft += ath_clock_s() - t0;
     return st;
@@ -107,6 +133,7 @@ ath_status ath_spec_feed(ath_spec *sp, const int32_t *ids, int32_t n, float *log
 {
     ath_state *s = sp->s;
     sp->n_pend = 0;
+    note(sp, ids, n);
     const size_t rb = row_bytes(sp);
     for (int32_t a = 0; a < n;) {
         const int32_t T = n - a > sp->chunk ? sp->chunk : n - a;
@@ -152,6 +179,7 @@ ath_status ath_spec_begin(ath_spec *sp, int32_t first)
     ath_state *s = sp->s;
     if (s->n_past < 1 || first < 0 || first >= sp->m->vocab_size)
         return ATH_ERR_INVALID_ARG;
+    note(sp, &first, 1);
     const int32_t n = s->n_past;
     memcpy(sp->dhid.data, s->buf[sp->hid_state], row_bytes(sp));
     const ath_tensor rows = first_rows(&sp->dhid, 1);
@@ -210,6 +238,7 @@ ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u, int32_
 
     int32_t x;
     ATH_CHECK(choose(sp, k - 2, u0, &x));
+    note(sp, &x, 1);
     out[0] = x;
     *n_out = 1;
     int32_t rows_tok[ATH_SPEC_ROWS];
@@ -233,6 +262,7 @@ ath_status ath_spec_step(ath_spec *sp, double u0, double (*next)(void *u, int32_
         }
         int32_t y;
         ATH_CHECK(choose(sp, k - 1, u1, &y));
+        note(sp, &y, 1);
         out[1] = y;
         *n_out = 2;
         for (int32_t i = 1; i < k; i++)

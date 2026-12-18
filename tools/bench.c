@@ -75,6 +75,8 @@ void ath_cmd_bench_usage(FILE *out)
             "  --profile             also the time of each kind of op per forward call\n"
             "  --mtp                 decode speculatively with the model's draft head (multi-token\n"
             "                        prediction): guesses kept, main and draft time per pass\n"
+            "  --mtp-vocab <n>       the guess over the ids [0, n) and those of the sequence\n"
+            "                        (default 32768; 0: the whole vocabulary)\n"
             "  --json <file>         write the report there\n",
             MAX_REPS);
 }
@@ -83,7 +85,7 @@ typedef struct {
     const char *model, *json;
     int64_t     prompts[MAX_LIST], depths[MAX_LIST];
     int32_t     n_prompts, n_depths;
-    int32_t     gen, reps, warmup, chunk, threads;
+    int32_t     gen, reps, warmup, chunk, threads, mtp_vocab;
     uint64_t    seed;
     bool        f32, profile, mtp;
 } options;
@@ -432,6 +434,8 @@ static ath_status write_report(const bench *b, const options *o, const result *r
                              b->spec ? "speculative with the draft head (--mtp): the guess verified in one pass "
                                        "with the next token, ath_sample_ref"
                                      : "one forward call per token, ath_sample_ref"));
+    if (b->spec)
+        ATH_CHECK(ath_buf_printf(j, ",\n  \"mtp_vocab\": %d", b->sp.head_rows));
     ATH_CHECK(ath_buf_printf(j,
                              ",\n  \"method\": {\"warmup_runs\": %d, \"measured_runs\": %d, \"statistic\": "
                              "\"median, with min and max\", \"timer\": \"CLOCK_MONOTONIC around whole calls\", "
@@ -496,7 +500,7 @@ static ath_status write_report(const bench *b, const options *o, const result *r
 
 static int parse(int argc, char **argv, options *o)
 {
-    *o = (options){.gen = 128, .reps = 5, .warmup = 1, .seed = 1};
+    *o = (options){.gen = 128, .reps = 5, .warmup = 1, .seed = 1, .mtp_vocab = 32768};
     parse_list("512,4096", false, o->prompts, &o->n_prompts);
     parse_list("0,4096", true, o->depths, &o->n_depths);
     for (int i = 1; i < argc; i++) {
@@ -531,6 +535,8 @@ static int parse(int argc, char **argv, options *o)
             o->profile = true, takes = false;
         else if (!strcmp(a, "--mtp"))
             o->mtp = true, takes = false;
+        else if (!strcmp(a, "--mtp-vocab") && v && parse_int(v, 0, INT32_MAX, &x))
+            o->mtp_vocab = (int32_t)x;
         else if (a[0] != '-' && !o->model)
             o->model = a, takes = false;
         else
@@ -585,6 +591,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
         if (st == ATH_ERR_UNSUPPORTED)
             fprintf(stderr, "athanor bench: --mtp: the model has no draft head\n");
         b.spec = st == ATH_OK;
+        if (b.spec)
+            ath_spec_head(&b.sp, o.mtp_vocab);
     }
     if (st == ATH_OK) {
         float *lg = ath_arena_alloc(a, (size_t)b.m.vocab_size * sizeof(float), 64);
@@ -607,6 +615,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
                "warm-up%s\n",
                b.m.family->name, ath_pool_threads(&b.pool), o.f32 ? "f32" : "bf16", (long long)ctx, o.reps,
                o.warmup, b.spec ? ", decode speculative with the draft head (--mtp)" : "");
+    if (st == ATH_OK && b.spec && b.sp.head_rows)
+        printf("the guess over ids [0, %d) and those of the sequence\n", b.sp.head_rows);
     for (int32_t i = 0; st == ATH_OK && i < o.n_prompts; i++) {
         result *r = &res[n_res++];
         r->n = o.prompts[i];

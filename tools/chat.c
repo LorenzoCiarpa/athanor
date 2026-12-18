@@ -63,7 +63,9 @@ void ath_cmd_chat_usage(FILE *out)
             "  --f32                f32 activations instead of bf16 (slower)\n"
             "  --stats              print prompt and decode speed after each answer (stderr)\n"
             "  --mtp                decode speculatively with the model's draft head (multi-token\n"
-            "                       prediction): the same tokens, faster\n");
+            "                       prediction): the same tokens, faster\n"
+            "  --mtp-vocab <n>      with --mtp, the guess over the ids [0, n) and those of the\n"
+            "                       conversation (default 32768; 0: the whole vocabulary)\n");
 }
 
 typedef struct {
@@ -73,7 +75,7 @@ typedef struct {
     bool         temp_set, top_p_set;
     uint64_t     seed;
     bool         seed_set;
-    int32_t      max_tokens, ctx, threads;
+    int32_t      max_tokens, ctx, threads, mtp_vocab;
 } options;
 
 /* ---- the conversation ------------------------------------------------------------ */
@@ -459,7 +461,7 @@ static bool num(const char *s, double lo, double hi, double *out)
 
 static int parse_options(options *o, int argc, char **argv)
 {
-    *o = (options){.max_tokens = 2048, .ctx = 8192, .sampler = {0.7f, 20, 0.8f, 0}};
+    *o = (options){.max_tokens = 2048, .ctx = 8192, .sampler = {0.7f, 20, 0.8f, 0}, .mtp_vocab = 32768};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -485,6 +487,7 @@ static int parse_options(options *o, int argc, char **argv)
         else if (!strcmp(a, "--max-tokens") && num(v, 1, 1e9, &x)) o->max_tokens = (int32_t)x;
         else if (!strcmp(a, "--ctx") && num(v, 16, 1 << 24, &x)) o->ctx = (int32_t)x;
         else if (!strcmp(a, "--threads") && num(v, 1, 4096, &x)) o->threads = (int32_t)x;
+        else if (!strcmp(a, "--mtp-vocab") && num(v, 0, 1 << 30, &x)) o->mtp_vocab = (int32_t)x;
         else if (a[0] == '-')
             return usage_error("bad option or value:", a);
         else if (!o->dir) {
@@ -601,6 +604,8 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
         s->spec = st == ATH_OK;
         if (st != ATH_OK)
             ath_pool_free(&s->pool);
+        else
+            ath_spec_head(&s->sp, o.mtp_vocab);
     }
     if (st == ATH_OK) {
         ath_tokens_init(&s->seen, a);

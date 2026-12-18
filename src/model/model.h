@@ -260,7 +260,14 @@ typedef struct {
     const ath_tensor *hidden;  /* [n_tokens, hidden_size], activation dtype                */
     int32_t           n_tokens;
     int32_t           pos0;    /* pos[i] = pos0 + i                                        */
-    ath_tensor       *logits;  /* NULL, or f32 [1, vocab_size]: the guess of the last row   */
+    ath_tensor       *logits;  /* NULL, or f32 [1, vocab_size]: the guess of the last row;
+                                * with head_rows, f32 [1, head_rows + n_extra]             */
+    /* The guess over part of the vocabulary (step C6.5): head_rows 0, every id;
+     * otherwise the ids [0, head_rows) (a multiple of 16), then extra[i] at
+     * column head_rows + i (ids from head_rows up, each once) */
+    int32_t           head_rows;
+    const int32_t    *extra;
+    int32_t           n_extra;
 } ath_draft;
 
 /* Kinds of work in a forward pass, for a profile. */

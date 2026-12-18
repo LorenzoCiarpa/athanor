@@ -23,6 +23,7 @@
  */
 #include "ops/check.h"
 #include "ops/ops.h"
+#include "ops/par.h"
 #include "ops/simd.h"
 
 #include <math.h>
@@ -1057,5 +1058,37 @@ ath_status ath_matmul_pack(const ath_tensor *w, void *dst, ath_pool *pool)
 #else
     (void)pool;
 #endif
+    return ATH_OK;
+}
+
+/* ---- chosen rows of a weight (step C6.5) ------------------------------------------ */
+
+typedef struct {
+    const uint16_t *x, *w;
+    const int32_t  *rows;
+    int64_t         K;
+    float          *out;
+} rows_job;
+
+static void rows_range(const void *ctx, int64_t r0, int64_t r1)
+{
+    const rows_job *j = ctx;
+    for (int64_t i = r0; i < r1; i++)
+        j->out[i] = ops_dot_pairs(j->x, j->w + (int64_t)j->rows[i] * j->K, j->K);
+}
+
+ath_status ath_matmul_rows_fast(const ath_tensor *x, const ath_tensor *w, const int32_t *rows, int32_t n, float *out,
+                                ath_pool *pool)
+{
+    if (!x || !w || (n && (!rows || !out)) || n < 0 || x->ndim != 2 || w->ndim != 2 || x->shape[0] != 1 ||
+        x->shape[1] != w->shape[1] || !ath_tensor_is_contiguous(x) || !ath_tensor_is_contiguous(w))
+        return ATH_ERR_INVALID_ARG;
+    if (x->dtype != ATH_DTYPE_BF16 || w->dtype != ATH_DTYPE_BF16)
+        return ATH_ERR_TYPE;
+    for (int32_t i = 0; i < n; i++)
+        if (rows[i] < 0 || rows[i] >= w->shape[0])
+            return ATH_ERR_RANGE;
+    const rows_job j = {.x = x->data, .w = w->data, .rows = rows, .K = w->shape[1], .out = out};
+    ops_par_rows(pool, n, (double)n * (double)j.K, rows_range, &j);
     return ATH_OK;
 }
