@@ -1045,6 +1045,56 @@ ATH_TEST(gdn_fast_same_bits)
     ATH_EXPECT_STATUS(ath_gdn_fast(&q, &q, &v, &g, &g, 1.0f, &sb, &out, &pool), ATH_ERR_TYPE);
 }
 
+/* ath_gdn_steps_fast (step C7): the state after each token but the last,
+ * each with the bits of a pass of the tokens up to it, from the same
+ * state; the output and the final state as ath_gdn_fast's. Short passes in
+ * place, a pass of 9 on a private copy, one block, and dk not a multiple
+ * of 16. */
+ATH_TEST(gdn_steps_same_bits)
+{
+    static const int64_t shapes[][5] = {{2, 2, 4, 32, 32}, {4, 2, 4, 128, 64}, {3, 1, 2, 20, 16}, {9, 2, 4, 64, 128}};
+    for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++) {
+        const int64_t T = shapes[i][0], nk = shapes[i][1], nv = shapes[i][2], dk = shapes[i][3], dv = shapes[i][4];
+        ath_tensor q = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){T, nk, dk});
+        ath_tensor k = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){T, nk, dk});
+        ath_tensor v = random_tensor(ATH_DTYPE_BF16, 3, (const int64_t[]){T, nv, dv});
+        ath_tensor g = random_tensor(ATH_DTYPE_F32, 2, (const int64_t[]){T, nv});
+        ath_tensor beta = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){T, nv});
+        for (int64_t e = 0; e < T * nv; e++) {
+            ath_store_f32(g.data, g.dtype, e, -fabsf(at(&g, e)));
+            ath_store_f32(beta.data, beta.dtype, e, 0.5f + 0.5f * at(&beta, e));
+        }
+        ath_tensor s0 = random_tensor(ATH_DTYPE_F32, 3, (const int64_t[]){nv, dk, dv});
+        for (int p = 0; p < 2; p++) {   /* pool or not */
+            ath_tensor s = F(SHAPE(nv, dk, dv), NULL), s_plain = F(SHAPE(nv, dk, dv), NULL);
+            memcpy(s.data, s0.data, ath_tensor_nbytes(&s0));
+            memcpy(s_plain.data, s0.data, ath_tensor_nbytes(&s0));
+            ath_tensor out = mk(ATH_DTYPE_BF16, 3, (const int64_t[]){T, nv, dv}, NULL);
+            ath_tensor out_plain = mk(ATH_DTYPE_BF16, 3, (const int64_t[]){T, nv, dv}, NULL);
+            ath_tensor steps = mk(ATH_DTYPE_F32, 4, (const int64_t[]){T - 1, nv, dk, dv}, NULL);
+            ATH_EXPECT_OK(ath_gdn_steps_fast(&q, &k, &v, &g, &beta, 0.25f, &s, &out, &steps, p ? &pool : NULL));
+            ATH_EXPECT_OK(ath_gdn_fast(&q, &k, &v, &g, &beta, 0.25f, &s_plain, &out_plain, p ? &pool : NULL));
+            ATH_EXPECT(same_bits(&out, &out_plain) && same_bits(&s, &s_plain));
+            for (int64_t t = 0; t + 1 < T; t++) {   /* tokens 0 .. t alone */
+                ath_tensor qt, kt, vt, gt, bt, ot = mk(ATH_DTYPE_BF16, 3, (const int64_t[]){t + 1, nv, dv}, NULL);
+                ATH_REQUIRE_OK(ath_tensor_slice(&q, 0, 0, t + 1, &qt));
+                ATH_REQUIRE_OK(ath_tensor_slice(&k, 0, 0, t + 1, &kt));
+                ATH_REQUIRE_OK(ath_tensor_slice(&v, 0, 0, t + 1, &vt));
+                ATH_REQUIRE_OK(ath_tensor_slice(&g, 0, 0, t + 1, &gt));
+                ATH_REQUIRE_OK(ath_tensor_slice(&beta, 0, 0, t + 1, &bt));
+                ath_tensor st = F(SHAPE(nv, dk, dv), NULL), want;
+                memcpy(st.data, s0.data, ath_tensor_nbytes(&s0));
+                ATH_EXPECT_OK(ath_gdn_ref(&qt, &kt, &vt, &gt, &bt, 0.25f, &st, &ot));
+                ATH_REQUIRE_OK(ath_tensor_slice(&steps, 0, t, 1, &want));
+                ATH_EXPECT(memcmp(want.data, st.data, ath_tensor_nbytes(&st)) == 0);
+            }
+        }
+    }
+    ath_tensor q = F(SHAPE(2, 1, 2), NULL), v = F(SHAPE(2, 2, 2), NULL), g = F(SHAPE(2, 2), NULL);
+    ath_tensor st = F(SHAPE(2, 2, 2), NULL), out = F(SHAPE(2, 2, 2), NULL), bad = F(SHAPE(2, 2, 2, 2), NULL);
+    ATH_EXPECT_STATUS(ath_gdn_steps_fast(&q, &q, &v, &g, &g, 1.0f, &st, &out, &bad, NULL), ATH_ERR_INVALID_ARG);
+}
+
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(bf16_rounding),
     ATH_TEST_ENTRY(op_argument_checks),
@@ -1053,6 +1103,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(matmul_fast_same_bits),
     ATH_TEST_ENTRY(matmul_packed_same_bits),
     ATH_TEST_ENTRY(matmul_rows_same_bits),
+    ATH_TEST_ENTRY(gdn_steps_same_bits),
     ATH_TEST_ENTRY(matmul_swiglu_same_bits),
     ATH_TEST_ENTRY(rmsnorm_hand),
     ATH_TEST_ENTRY(rmsnorm_gated_hand),

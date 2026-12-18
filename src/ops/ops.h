@@ -268,6 +268,14 @@ ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tens
                         const ath_tensor *g, const ath_tensor *beta, float q_scale,
                         ath_tensor *state, ath_tensor *out, ath_pool *pool);
 
+/* ath_gdn_fast that also leaves the state after each token but the last in
+ * steps, f32 [T − 1, nv, dk, dv] (NULL, or ignored for T = 1): the state a
+ * pass of tokens 0 .. t would leave, bit for bit (step C7: a speculative
+ * pass that keeps only its first tokens). */
+ath_status ath_gdn_steps_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                              const ath_tensor *g, const ath_tensor *beta, float q_scale,
+                              ath_tensor *state, ath_tensor *out, ath_tensor *steps, ath_pool *pool);
+
 /* ---- sample.c (step 5) ----------------------------------------------------- */
 
 /* How the next token is chosen from the logits. The filters apply in the

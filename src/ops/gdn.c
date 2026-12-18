@@ -88,6 +88,7 @@ typedef struct {
     const ath_tensor *q, *k, *v, *g, *beta, *state, *out;
     float             q_scale;
     int64_t           T, nk, dk, nv, dv;
+    float            *steps;   /* NULL, or [T − 1, nv, dk, dv]: the state after each token but the last */
 } job;
 
 static ath_status check(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, const ath_tensor *g,
@@ -147,6 +148,8 @@ static void run_head(const job *j, int64_t h)
             }
             st(out, vb + c, o);
         }
+        if (j->steps && t + 1 < j->T)
+            memcpy(j->steps + (t * nv + h) * dk * dv, S, sizeof(float) * (size_t)(dk * dv));
     }
 }
 
@@ -283,12 +286,16 @@ static inline void run_cols(const job *j, int64_t h, int64_t c0, const int nb, c
             load_qk(j, qk, kn, qn);
             _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++)
                 u[c] = _mm512_setzero_ps();
+            /* the state after token t, before t + 1's decay (step C7) */
+            float *const keep = j->steps ? j->steps + (t * nv + h) * dk * dv + c0 : NULL;
             for (int64_t i = 0; i < dk; i++) {
                 const __m512 ki = _mm512_set1_ps(kf[i]), qi = _mm512_set1_ps(qs[i]);
                 const __m512 kni = _mm512_set1_ps(kn[i]);
                 float *row = S + i * ls;
                 _Pragma("GCC unroll 4") for (int c = 0; c < nb; c++) {
                     const __m512 si = _mm512_add_ps(_mm512_loadu_ps(row + 16 * c), _mm512_mul_ps(ki, delta[c]));
+                    if (keep)
+                        _mm512_storeu_ps(keep + i * dv + 16 * c, si);
                     o[c] = _mm512_add_ps(o[c], _mm512_mul_ps(si, qi));
                     const __m512 sn = _mm512_mul_ps(si, alpha);
                     _mm512_storeu_ps(row + 16 * c, sn);
@@ -348,8 +355,22 @@ ath_status ath_gdn_fast(const ath_tensor *q, const ath_tensor *k, const ath_tens
                         const ath_tensor *g, const ath_tensor *beta, float q_scale,
                         ath_tensor *state, ath_tensor *out, ath_pool *pool)
 {
+    return ath_gdn_steps_fast(q, k, v, g, beta, q_scale, state, out, NULL, pool);
+}
+
+ath_status ath_gdn_steps_fast(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                              const ath_tensor *g, const ath_tensor *beta, float q_scale,
+                              ath_tensor *state, ath_tensor *out, ath_tensor *steps, ath_pool *pool)
+{
     job j;
     ATH_CHECK(check(q, k, v, g, beta, q_scale, state, out, &j));
+    if (steps && j.T > 1) {
+        ATH_CHECK(ops_tensor(steps, ATH_DTYPE_F32, "gdn", "steps"));
+        if (steps->ndim != 4 || steps->shape[0] != j.T - 1 || steps->shape[1] != j.nv || steps->shape[2] != j.dk ||
+            steps->shape[3] != j.dv)
+            return ops_fail(ATH_ERR_INVALID_ARG, "gdn", "steps must be [T - 1, nv, dk, dv]");
+        j.steps = steps->data;
+    }
     /* per token and head, about 4 dk dv multiply-adds */
     if ((double)j.T * (double)j.nv * 4.0 * (double)j.dk * (double)j.dv < MIN_WORK_PER_RUN)
         pool = NULL;
