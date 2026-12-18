@@ -279,6 +279,17 @@ static double score(const float *got, const void *want, ath_dtype wdt, int64_t n
     return worst;
 }
 
+/* ||got − want|| / ||want|| over n values */
+static double rel_rms(const float *got, const void *want, ath_dtype wdt, int64_t n)
+{
+    double e = 0, w2 = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const double w = ath_load_f32(want, wdt, i);
+        e += (got[i] - w) * (got[i] - w), w2 += w * w;
+    }
+    return sqrt(e / (w2 > 0 ? w2 : 1));
+}
+
 static double kl_row(const float *p, const float *q, int64_t V)   /* KL(p || q), logits */
 {
     double pm = -INFINITY, qm = -INFINITY, ps = 0, qs = 0, kl = 0;
@@ -392,25 +403,45 @@ ATH_TEST(qwen4_real_golden)
         ATH_REQUIRE(w16 && w32);
         const double s16 = score(r.res[l], w16->t.data, w16->t.dtype, N * width);
         const double s32 = score(r.res[l], w32->t.data, w32->t.dtype, N * width);
+        /* relative RMS against f32: athanor's and the bf16 reference's */
+        double rr = 0, e = 0, w2 = 0;
+        for (int64_t i = 0; i < N * width; i++) {
+            const double w = ath_load_f32(w32->t.data, w32->t.dtype, i), b = ath_load_f32(w16->t.data, w16->t.dtype, i);
+            e += (b - w) * (b - w), w2 += w * w;
+        }
+        rr = sqrt(e / (w2 > 0 ? w2 : 1));
         if (l < 4 || l % 8 == 0 || l >= L - 1)
-            printf("    %-9s against bf16 %.4f, f32 %.4f\n", l < L ? n16 : "final", s16, s32);
+            printf("    %-9s worst element against bf16 %.4f, f32 %.4f; relative RMS against f32: athanor %.4f, bf16 "
+                   "reference %.4f\n", l < L ? n16 : "final", s16, s32, rel_rms(r.res[l], w32->t.data, w32->t.dtype,
+                   N * width), rr);
     }
     ATH_EXPECT(kl_gate("model", logits, lg32->t.data, lg->t.data, N, V));
 
     /* the draft head (step C10): row p reads the branches at p and the token
      * at p + 1, one row per call (all the rows in one call give the same
-     * bits: qwen4_tiny_draft_pieces) */
+     * bits: qwen4_tiny_draft_pieces). Its rows are first the f32 reference's
+     * (final32 rounded to bf16): the head alone, against the reference's head
+     * on the same rows, gated as the model is; then athanor's own, which
+     * carry the main model's noise as well (printed). */
     const ath_safetensors_entry *ml = ath_safetensors_find(&g, "mtp_logits"), *ml32 = ath_safetensors_find(&g, "mtp_logits32");
     if (m.n_draft_layers && ml && ml32) {
         float *guess = ath_arena_alloc(&a, (size_t)(N * V) * sizeof(float), 64);
         float *r16 = ath_arena_alloc(&a, (size_t)(N * V) * sizeof(float), 64);
         float *r32 = ath_arena_alloc(&a, (size_t)(N * V) * sizeof(float), 64);
         ATH_REQUIRE(guess && r16 && r32);
+        const ath_safetensors_entry *f32rows = ath_safetensors_find(&g, "final32");
+        ATH_REQUIRE(f32rows);
+        uint16_t *refrows = ath_arena_alloc(&a, (size_t)(N * width) * sizeof *refrows, 64);
+        ATH_REQUIRE(refrows);
+        for (int64_t i = 0; i < N * width; i++)
+            ath_store_f32(refrows, ATH_DTYPE_BF16, i, ath_load_f32(f32rows->t.data, f32rows->t.dtype, i));
+        for (int pass = 0; pass < 2; pass++) {
+        const uint16_t *rows_of = pass == 0 ? refrows : hid;
         int64_t n = 0;
         for (int64_t p0 = 0; p0 < N - 1;) {
             const int64_t rows = 1, last = p0;
             ath_tensor hv, l1;
-            ATH_REQUIRE_OK(ath_tensor_init(&hv, ATH_DTYPE_BF16, 2, (int64_t[]){rows, width}, hid + p0 * width,
+            ATH_REQUIRE_OK(ath_tensor_init(&hv, ATH_DTYPE_BF16, 2, (int64_t[]){rows, width}, (void *)(rows_of + p0 * width),
                                            ATH_TIER_RAM));
             ATH_REQUIRE_OK(ath_tensor_init(&l1, ATH_DTYPE_F32, 2, (int64_t[]){1, V}, guess + n * V, ATH_TIER_RAM));
             ATH_REQUIRE_OK(ath_model_draft(&m,
@@ -422,7 +453,11 @@ ATH_TEST(qwen4_real_golden)
             n++;
             p0 += rows;
         }
-        ATH_EXPECT(kl_gate("draft", guess, r32, r16, n, V));
+        if (pass == 0)
+            ATH_EXPECT(kl_gate("draft on the reference's rows", guess, r32, r16, n, V));
+        else
+            kl_gate("draft on athanor's rows", guess, r32, r16, n, V);
+        }
     }
     ath_pool_free(&pool);
     ath_model_close(&m);

@@ -55,10 +55,12 @@ from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextCo
 PINNED_COMMIT = "71c2a8c1ddbffc2890ce51e6bc019d86a9d6f405"
 PREFIX = "model.language_model."
 
-# A chat prompt in the Qwen3.5 template, whose BPE vocabulary Qwen4 keeps
-# (README-tokenizer.md); its ids are recorded in the manifest.
-PROMPT = ("<|im_start|>user\nWhat is the capital of Italy? Answer in one sentence.<|im_end|>\n"
-          "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+# A chat prompt as encoding_qwen4.py renders it with thinking off (athanor's
+# chat renders the same string, tests/test_qwen4.c); its ids are recorded in
+# the manifest.
+PROMPT = ("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+          "<|im_start|>user\nWhat is the capital of Italy? Answer in one sentence.<|im_end|>\n"
+          "<|im_start|>assistant\n<think></think>")
 DECODE_STEPS = 3
 
 
@@ -286,8 +288,7 @@ def main():
     ap.add_argument("model_dir")
     ap.add_argument("--out", default="tests/golden/data/qwen4-35b-a3b")
     ap.add_argument("--decode", type=int, default=DECODE_STEPS)
-    ap.add_argument("--tokenizer", default="models/Qwen3.5-0.8B/tokenizer.json",
-                    help="a tokenizer.json of the Qwen3.5 vocabulary")
+    ap.add_argument("--tokenizer", help="the checkpoint's tokenizer (default: <model_dir>/tokenizer-compat/tokenizer.json)")
     ap.add_argument("--ids", help="the prompt as comma-separated token ids, instead of the chat prompt")
     ap.add_argument("--no-mtp", action="store_true", help="skip the MTP head")
     args = ap.parse_args()
@@ -304,7 +305,8 @@ def main():
         prompt = [int(t) for t in args.ids.split(",")]
     else:
         from tokenizers import Tokenizer
-        prompt = Tokenizer.from_file(args.tokenizer).encode(PROMPT, add_special_tokens=False).ids
+        path = args.tokenizer or os.path.join(args.model_dir, "tokenizer-compat", "tokenizer.json")
+        prompt = Tokenizer.from_file(path).encode(PROMPT, add_special_tokens=False).ids
     print("bf16 run (greedy decode tokens)", flush=True)
     l16, r16, f16, decode = run(cfg, ck, torch.bfloat16, prompt, None, args.decode)
     print("f32 run (the same tokens)", flush=True)
