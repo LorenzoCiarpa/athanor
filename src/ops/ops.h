@@ -326,6 +326,15 @@ ath_status ath_hc_inject_ref(const ath_tensor *x, const ath_tensor *y, const ath
 ath_status ath_hc_inject_fast(const ath_tensor *x, const ath_tensor *y, const ath_tensor *w, int64_t groups,
                               ath_tensor *out, ath_pool *pool);
 
+/* The gate of Qwen4's n-gram embeddings, per row and group g (contract,
+ * N-gram embeddings): s = Σ_i round(k_gi · q_gi) in fp32, rounded, divided
+ * by √D, rounded; s = sign(s) · round(√max(|s|, 1e-6)); out_g = round(
+ * round(sigmoid(s)) · v). k, q, out [..., groups D]; v [..., D]. */
+ath_status ath_ple_gate_ref(const ath_tensor *k, const ath_tensor *q, const ath_tensor *v, int64_t groups,
+                            ath_tensor *out);
+ath_status ath_ple_gate_fast(const ath_tensor *k, const ath_tensor *q, const ath_tensor *v, int64_t groups,
+                             ath_tensor *out, ath_pool *pool);
+
 /* ---- moe.c: the router and FP8 weights (step C9) ------------------------------- */
 
 /* The softmax router: per row of logits [T, E], softmax in fp32 over the E

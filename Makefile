@@ -51,7 +51,7 @@ LIB_OBJ   := $(LIB_SRC:%.c=$(BUILD)/obj/%.o)
 TOOL_SRC := $(wildcard tools/*.c)
 TOOL_OBJ := $(TOOL_SRC:%.c=$(BUILD)/obj/%.o)
 TESTS    := $(BUILD)/test_core $(BUILD)/test_model $(BUILD)/test_ops $(BUILD)/test_golden \
-            $(BUILD)/test_forward $(BUILD)/test_text $(BUILD)/test_spec
+            $(BUILD)/test_forward $(BUILD)/test_text $(BUILD)/test_spec $(BUILD)/test_qwen4
 
 .PHONY: all cpu test check-alloc golden gemm-bench clean FORCE
 .SECONDARY:

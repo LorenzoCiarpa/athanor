@@ -13,6 +13,8 @@
 #include "ops/simd.h"
 #include "ops/par.h"
 
+#include <math.h>
+
 /* ---- act(scale · x) · mult ---------------------------------------------------------- */
 
 typedef struct {
@@ -164,5 +166,63 @@ ath_status ath_hc_inject_fast(const ath_tensor *x, const ath_tensor *y, const at
     hcj j;
     ATH_CHECK(check_inject(x, y, w, groups, out, &j));
     ops_par_rows(pool, ops_rows(x), 2.0 * (double)ath_tensor_numel(x), inject_rows, &j);
+    return ATH_OK;
+}
+
+/* ---- the gate of Qwen4's n-gram embeddings (contract, N-gram embeddings) ---------- */
+
+static void ple_rows(const void *ctx, int64_t r0, int64_t r1)
+{
+    const hcj *j = ctx;   /* a: k, b: q, c: v */
+    const ath_dtype dt = j->out->dtype;
+    const ath_dtype pd = j->a->dtype == ATH_DTYPE_BF16 || j->b->dtype == ATH_DTYPE_BF16 ? ATH_DTYPE_BF16
+                                                                                       : ATH_DTYPE_F32;
+    const float inv_sqrt_d = 1.0f / sqrtf((float)j->D);
+    for (int64_t r = r0; r < r1; r++)
+        for (int64_t g = 0; g < j->G; g++) {
+            float s = 0.0f;
+            for (int64_t i = 0; i < j->D; i++) {
+                const int64_t e = (r * j->G + g) * j->D + i;
+                s += ath_round_to(pd, ld(j->a, e) * ld(j->b, e));
+            }
+            s = ath_round_to(dt, ath_round_to(dt, s) * inv_sqrt_d);
+            const float mag = ath_round_to(dt, sqrtf(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f));
+            const float gate = s > 0 ? mag : s < 0 ? -mag : 0.0f;
+            const float sig = ath_round_to(dt, 1.0f / (1.0f + ops_expf(-gate)));
+            for (int64_t i = 0; i < j->D; i++)
+                st(j->out, (r * j->G + g) * j->D + i, sig * ld(j->c, r * j->D + i));
+        }
+}
+
+static ath_status check_ple(const ath_tensor *k, const ath_tensor *q, const ath_tensor *v, int64_t groups,
+                            const ath_tensor *out, hcj *j)
+{
+    static const char op[] = "ple_gate";
+    ATH_CHECK(ops_float(k, op, "k"));
+    ATH_CHECK(ops_float(q, op, "q"));
+    ATH_CHECK(ops_float(v, op, "v"));
+    ATH_CHECK(ops_float(out, op, "out"));
+    if (groups < 1 || !ath_tensor_same_shape(k, q) || !ath_tensor_same_shape(k, out) ||
+        ops_last(k) != groups * ops_last(v) || ops_rows(k) != ops_rows(v))
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "k, q, out [..., groups D] and v [..., D]");
+    *j = (hcj){.a = k, .b = q, .c = v, .out = out, .G = groups, .D = ops_last(v)};
+    return ATH_OK;
+}
+
+ath_status ath_ple_gate_ref(const ath_tensor *k, const ath_tensor *q, const ath_tensor *v, int64_t groups,
+                            ath_tensor *out)
+{
+    hcj j;
+    ATH_CHECK(check_ple(k, q, v, groups, out, &j));
+    ple_rows(&j, 0, ops_rows(v));
+    return ATH_OK;
+}
+
+ath_status ath_ple_gate_fast(const ath_tensor *k, const ath_tensor *q, const ath_tensor *v, int64_t groups,
+                             ath_tensor *out, ath_pool *pool)
+{
+    hcj j;
+    ATH_CHECK(check_ple(k, q, v, groups, out, &j));
+    ops_par_rows(pool, ops_rows(v), 3.0 * (double)ath_tensor_numel(k), ple_rows, &j);
     return ATH_OK;
 }

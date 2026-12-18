@@ -80,4 +80,5 @@ const ath_family ath_family_qwen4 = {
     .name = "qwen4",
     .match = ath_qwen4_match,
     .load = load,
+    .forward = ath_qwen4_forward,
 };

@@ -114,4 +114,8 @@ ath_status ath_qwen4_config_parse(ath_qwen4_config *c, ath_arena *a, const ath_j
 /* weights.c */
 ath_status ath_qwen4_bind(ath_model *m, ath_arena *a, ath_qwen4_model *q);
 
+/* forward.c */
+ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
+                             ath_arena *scratch, ath_pool *pool);
+
 #endif /* ATH_MODELS_QWEN4_H */

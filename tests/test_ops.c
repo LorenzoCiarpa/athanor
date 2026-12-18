@@ -1216,6 +1216,13 @@ ATH_TEST(qwen4_hc_ops)
     ATH_EXPECT_NEAR(at(&hx, 2), 201, 0);
     ATH_EXPECT_NEAR(at(&hx, 3), 301, 0);
     ATH_EXPECT_STATUS(ath_hc_mix_ref(&m, &n, 3, &mx), ATH_ERR_INVALID_ARG);
+    /* ple gate, f32, one group of 2: k · q = 8, / √2: 5.657, √ → 2.378; sigmoid → 0.9151 */
+    ath_tensor pk = F(SHAPE(1, 2), VALS(2, 2)), pq = F(SHAPE(1, 2), VALS(2, 2)), pv = F(SHAPE(1, 2), VALS(1, -2));
+    ath_tensor po = F(SHAPE(1, 2), NULL);
+    ATH_REQUIRE_OK(ath_ple_gate_ref(&pk, &pq, &pv, 1, &po));
+    const double sg = 1.0 / (1.0 + exp(-sqrt(8.0 / sqrt(2.0))));
+    ATH_EXPECT_NEAR(at(&po, 0), sg, 1e-6);
+    ATH_EXPECT_NEAR(at(&po, 1), -2 * sg, 1e-6);
     for (int c = 0; c < 2; c++) {
         const ath_dtype dt = c ? ATH_DTYPE_F32 : ATH_DTYPE_BF16;
         ath_tensor a = random_tensor(dt, 2, (const int64_t[]){7, 4 * 64}), b = random_tensor(dt, 2, (const int64_t[]){7, 4 * 64});
@@ -1228,6 +1235,10 @@ ATH_TEST(qwen4_hc_ops)
         ATH_EXPECT_OK(ath_hc_inject_ref(&a, &yy, &ww, 4, &ri));
         ATH_EXPECT_OK(ath_hc_inject_fast(&a, &yy, &ww, 4, &fi, &pool));
         ATH_EXPECT(same_bits(&ri, &fi));
+        ath_tensor rp = mk(dt, 2, (const int64_t[]){7, 4 * 64}, NULL), fp = mk(dt, 2, (const int64_t[]){7, 4 * 64}, NULL);
+        ATH_EXPECT_OK(ath_ple_gate_ref(&a, &b, &yy, 4, &rp));
+        ATH_EXPECT_OK(ath_ple_gate_fast(&a, &b, &yy, 4, &fp, &pool));
+        ATH_EXPECT(same_bits(&rp, &fp));
         ath_tensor ra = mk(dt, 2, (const int64_t[]){7, 4 * 64}, NULL), fa = mk(dt, 2, (const int64_t[]){7, 4 * 64}, NULL);
         ATH_EXPECT_OK(ath_act_ref(&a, ATH_ACT_SIGMOID, 0.25f, 2.0f, &ra));
         ATH_EXPECT_OK(ath_act_fast(&a, ATH_ACT_SIGMOID, 0.25f, 2.0f, &fa, &pool));
