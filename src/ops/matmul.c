@@ -243,15 +243,19 @@ enum { TILE = 16, PANEL = 16, TILE_MIN_ROWS = 8 };
 
 /* Groups of tiles that fit GROUP_BYTES, and enough ranges of panels for
  * TASKS_PER_THREAD tasks per thread. */
-static void plan_groups(job *j, ath_pool *pool, int64_t bytes_per_tile)
+static void plan_groups_want(job *j, int64_t want, int64_t bytes_per_tile)
 {
-    const int64_t threads = ath_pool_threads(pool);
     j->group_tiles = (int64_t)(GROUP_BYTES / (double)bytes_per_tile);
     j->group_tiles = j->group_tiles < 1 ? 1 : j->group_tiles;
     j->groups = (j->tiles + j->group_tiles - 1) / j->group_tiles;
-    const int64_t want = threads > 1 ? threads * TASKS_PER_THREAD : 1;
     j->pgroups = (want + j->groups - 1) / j->groups;
     j->pgroups = j->pgroups > j->panels ? j->panels : j->pgroups;
+}
+
+static void plan_groups(job *j, ath_pool *pool, int64_t bytes_per_tile)
+{
+    const int64_t threads = ath_pool_threads(pool);
+    plan_groups_want(j, threads > 1 ? threads * TASKS_PER_THREAD : 1, bytes_per_tile);
 }
 
 /* The tiles and panels of task t of a run planned by plan_groups. */
@@ -558,6 +562,16 @@ static void blocks_multi_task(void *ctx, int32_t t, int32_t n)
     blocks_task(&mb->jobs[i], t - mb->start[i], n);
 }
 
+__attribute__((target("avx512f,avx512bf16")))
+static void tiles_multi_task(void *ctx, int32_t t, int32_t n)
+{
+    const multi_blocks *mb = ctx;
+    int32_t i = 0;
+    while (t >= mb->start[i + 1])
+        i++;
+    pairs_tiles_task(&mb->jobs[i], t - mb->start[i], n);
+}
+
 /* Rows of x (fewer than TILE_MIN_ROWS) against blocks of 16 weight rows in
  * the checkpoint layout: per 16 pairs, the 16 rows' pairs transposed so that
  * register q holds pair q of the 16 outputs, then one VDPBF16PS per row of x
@@ -807,6 +821,46 @@ static bool run_blocks_n(job *jobs, int32_t n, ath_pool *pool, ath_arena *scratc
 }
 #endif
 
+/* A bf16 prompt of TILE_MIN_ROWS to BLOCKS_MIN_ROWS − 1 rows (step C5):
+ * x packed once for every matmul of it, then their tiles in one run, the
+ * tasks shared out by work. */
+static bool run_tiles_n(job *jobs, int32_t n, ath_pool *pool, ath_arena *scratch)
+{
+    job *j0 = &jobs[0];
+    j0->tiles = (j0->N + TILE - 1) / TILE;
+    void *xp = ath_arena_alloc(scratch, (size_t)(j0->tiles * j0->kp * TILE) * 4, 64);
+    if (!xp)
+        return false;
+    j0->xp = xp;
+    ath_pool_run(pool, tasks_for(j0, pool, j0->tiles), pack_x_pairs_task, j0);
+    double total = 0;
+    for (int32_t i = 0; i < n; i++) {
+        job *j = &jobs[i];
+        j->tiles = j0->tiles;
+        j->xp = xp;
+        j->panels = j->M / PANEL;
+        j->wp = j->wpk ? (void *)j->wpk : ath_arena_alloc(scratch, (size_t)(j->panels * j->kp * PANEL) * 4, 64);
+        if (!j->wp)
+            return false;
+        if (!j->wpk)
+            ath_pool_run(pool, tasks_for(j, pool, j->panels), pack_w_pairs_task, j);
+        total += (double)j->M * (double)j->K;
+    }
+    const int64_t threads = ath_pool_threads(pool), want = threads > 1 ? threads * TASKS_PER_THREAD : 1;
+    multi_blocks mb = {.jobs = jobs, .n = n};
+    for (int32_t i = 0; i < n; i++) {
+        job *j = &jobs[i];
+        const int64_t share = (int64_t)((double)want * (double)j->M * (double)j->K / total + 0.5);
+        plan_groups_want(j, share < 1 ? 1 : share, j->kp * TILE * 4);
+        mb.start[i + 1] = mb.start[i] + (int32_t)(j->groups * j->pgroups);
+    }
+    ath_pool_run(pool, mb.start[n], tiles_multi_task, &mb);
+    for (int32_t i = 0; i < n; i++)
+        if (jobs[i].M % 16)
+            one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
+    return true;
+}
+
 ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *const *out, int32_t n,
                              ath_pool *pool, ath_arena *scratch)
 {
@@ -826,12 +880,13 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_te
 #endif
     }
 #ifdef HAVE_TILES
-    bool blocks = scratch && n > 1 && ops_avx512_bf16();
-    for (int32_t i = 0; i < n && blocks; i++)
-        blocks = pairs_order(x, w[i].w) && jobs[i].N >= BLOCKS_MIN_ROWS && jobs[i].M >= PANEL;
-    if (blocks) {   /* a long prompt: every matmul in one run (step C5) */
+    bool prompt = scratch && n > 1 && ops_avx512_bf16();
+    for (int32_t i = 0; i < n && prompt; i++)
+        prompt = pairs_order(x, w[i].w) && jobs[i].N >= TILE_MIN_ROWS && jobs[i].M >= PANEL;
+    if (prompt) {   /* a prompt: every matmul in one run (step C5) */
         const ath_arena_pos mark = ath_arena_mark(scratch);
-        const bool ran = run_blocks_n(jobs, n, pool, scratch);
+        const bool ran = jobs[0].N >= BLOCKS_MIN_ROWS ? run_blocks_n(jobs, n, pool, scratch)
+                                                      : run_tiles_n(jobs, n, pool, scratch);
         ath_arena_reset(scratch, mark);
         if (ran)
             return ATH_OK;

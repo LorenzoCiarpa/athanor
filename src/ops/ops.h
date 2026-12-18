@@ -95,8 +95,9 @@ ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *w, ath_te
  * with AVX512_BF16) the n matmuls run as one run of the pool, which saves
  * the pool's start and end per matmul; otherwise one after the other
  * (step C3); a bf16 prompt of at least 256 rows runs them in one run too,
- * in blocks (step C5); shorter prompts one after the other. w[i] may be
- * packed (step C4). */
+ * in blocks, and a bf16 prompt of 8 to 255 rows in tiles with x packed
+ * once for all of them (step C5); otherwise one after the other. w[i] may
+ * be packed (step C4). */
 ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *const *out, int32_t n,
                              ath_pool *pool, ath_arena *scratch);
 
