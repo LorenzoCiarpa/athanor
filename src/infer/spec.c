@@ -16,12 +16,13 @@ static size_t buf_bytes(const ath_model *m, const ath_state *s, uint32_t i)
 /* The buffers a pass changes and leaves after each token (ath_batch.steps). */
 static bool stepped(ath_state_kind k)
 {
-    return k == ATH_STATE_CONV || k == ATH_STATE_RECURRENT;
+    return k == ATH_STATE_CONV || k == ATH_STATE_RECURRENT || k == ATH_STATE_IDS;
 }
 
+/* A hidden row: draft_width values (hidden_size, or Qwen4's branches). */
 static size_t row_bytes(const ath_spec *sp)
 {
-    return (size_t)sp->m->hidden_size * ath_dtype_size(sp->s->act);
+    return (size_t)sp->m->draft_width * ath_dtype_size(sp->s->act);
 }
 
 static void *row(const ath_spec *sp, const ath_tensor *t, int32_t i)
@@ -29,7 +30,7 @@ static void *row(const ath_spec *sp, const ath_tensor *t, int32_t i)
     return (char *)t->data + (size_t)i * row_bytes(sp);
 }
 
-/* The first n rows of t (a [rows, hidden] tensor) as a tensor. */
+/* The first n rows of t (a [rows, draft_width] tensor) as a tensor. */
 static ath_tensor first_rows(const ath_tensor *t, int32_t n)
 {
     ath_tensor v = *t;
@@ -54,7 +55,7 @@ ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, ath_poo
             sp->hid_state = (int32_t)i;
     if (sp->hid_state < 0)
         return ATH_ERR_INVALID_ARG;
-    const int64_t V = m->vocab_size, H = m->hidden_size;
+    const int64_t V = m->vocab_size, H = m->draft_width;
     const size_t rb = row_bytes(sp);
     ATH_CHECK(ath_tensor_init(&sp->hid, s->act, 2, (int64_t[]){ATH_SPEC_ROWS, H},
                               ath_arena_alloc(a, ATH_SPEC_ROWS * rb, 64), ATH_TIER_RAM));
@@ -195,9 +196,9 @@ ath_status ath_spec_feed(ath_spec *sp, const int32_t *ids, int32_t n, float *log
          * waiting at P − 1 (its input in the state) and T − 1 more */
         const int32_t r0 = P > 0 ? 1 : 0, nr = r0 + T - 1;
         ath_tensor h, dh, l;
-        ATH_CHECK(ath_tensor_init(&h, s->act, 2, (int64_t[]){T, sp->m->hidden_size},
+        ATH_CHECK(ath_tensor_init(&h, s->act, 2, (int64_t[]){T, sp->m->draft_width},
                                   ath_arena_alloc(&sp->scratch, (size_t)T * rb, 64), ATH_TIER_RAM));
-        ATH_CHECK(ath_tensor_init(&dh, s->act, 2, (int64_t[]){nr > 0 ? nr : 1, sp->m->hidden_size},
+        ATH_CHECK(ath_tensor_init(&dh, s->act, 2, (int64_t[]){nr > 0 ? nr : 1, sp->m->draft_width},
                                   ath_arena_alloc(&sp->scratch, (size_t)(nr > 0 ? nr : 1) * rb, 64), ATH_TIER_RAM));
         if (!h.data || !dh.data)
             return ATH_ERR_NOMEM;

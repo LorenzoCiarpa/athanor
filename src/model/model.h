@@ -212,6 +212,12 @@ typedef struct {
     int32_t           n_layers;
     int32_t           n_draft_layers;    /* the draft head's layers after the main ones
                                           * (step C6); 0 without a draft head          */
+    int32_t           draft_width;       /* the width of a hidden row (ath_batch.hidden,
+                                          * ath_draft.hidden, hidden_out): hidden_size,
+                                          * or more for a head that reads more (Qwen4:
+                                          * its branches before the final mix, step
+                                          * C10); the registry sets hidden_size when
+                                          * the family leaves it 0                    */
     ath_ignored      *ignored;
     uint32_t          n_ignored;
     uint32_t          n_bound;           /* checkpoint tensors viewed by some param:
@@ -247,12 +253,13 @@ typedef struct {
     int32_t        n_tokens;
     ath_tensor    *logits;  /* NULL (no output), or f32 [n_tokens, vocab_size] (every
                              * token) or [1, vocab_size] (the last token only)            */
-    ath_tensor    *hidden;  /* NULL, or [n_tokens, hidden_size] in the state's activation
-                             * dtype: every token's output after the final norm, the input
-                             * of the output projection, which the draft head reads
-                             * (step C6)                                                 */
+    ath_tensor    *hidden;  /* NULL, or [n_tokens, draft_width] in the state's activation
+                             * dtype: every token's output that the draft head reads
+                             * (step C6): after the final norm, the input of the output
+                             * projection (Qwen3.5), or the branches before the final
+                             * mix (Qwen4, step C10)                                     */
     void *const   *steps;   /* NULL, or [n_states]: for a state buffer of fixed size
-                             * (CONV, RECURRENT) NULL or room for n_tokens − 1 copies of
+                             * (CONV, RECURRENT, IDS) NULL or room for n_tokens − 1 copies of
                              * it; copy i is the buffer after token i, the state a pass
                              * of tokens 0 .. i would leave, bit for bit (step C7: a
                              * speculative pass that keeps only its first tokens)        */
@@ -270,7 +277,7 @@ typedef struct {
  * the row is replaced when the position is run. */
 typedef struct {
     const int32_t    *tokens;  /* [n_tokens]: the token after each row's position          */
-    const ath_tensor *hidden;  /* [n_tokens, hidden_size], activation dtype                */
+    const ath_tensor *hidden;  /* [n_tokens, draft_width], activation dtype                */
     int32_t           n_tokens;
     int32_t           pos0;    /* pos[i] = pos0 + i                                        */
     ath_tensor       *logits;  /* NULL, or f32 [1, vocab_size]: the guess of the last row;
@@ -281,9 +288,10 @@ typedef struct {
     int32_t           head_rows;
     const int32_t    *extra;
     int32_t           n_extra;
-    /* NULL, or [1, hidden_size] in the activation dtype: the last row after the
-     * head's final norm, the input of its output projection, which a guess one
-     * token further takes as its hidden row (step C7; vLLM feeds it back so) */
+    /* NULL, or [1, draft_width] in the activation dtype: the last row's output
+     * that a guess one token further takes as its hidden row (step C7): after
+     * the head's final norm (Qwen3.5; vLLM feeds it back so), or its branches
+     * before its final mix (Qwen4, step C10) */
     ath_tensor       *hidden_out;
 } ath_draft;
 

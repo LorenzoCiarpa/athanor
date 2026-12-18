@@ -163,17 +163,17 @@ ath_status ath_model_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
     return m->family->prepare ? m->family->prepare(m, a, pool) : ATH_OK;
 }
 
-/* A [n, hidden_size] tensor in the state's activation dtype, contiguous. */
+/* A [n, draft_width] tensor in the state's activation dtype, contiguous. */
 static ath_status check_hidden(const ath_model *m, const ath_state *s, const ath_tensor *t, int32_t n,
                                const char *what)
 {
     if (t->dtype != s->act)
         return bad(ATH_ERR_TYPE, "%s hidden rows: %s; the state's activations are %s", what, ath_dtype_name(t->dtype),
                    ath_dtype_name(s->act));
-    if (!t->data || t->ndim != 2 || t->shape[0] != n || t->shape[1] != m->hidden_size ||
+    if (!t->data || t->ndim != 2 || t->shape[0] != n || t->shape[1] != m->draft_width ||
         !ath_tensor_is_contiguous(t))
         return bad(ATH_ERR_INVALID_ARG, "%s hidden rows: expected %s [%d, %d]", what, ath_dtype_name(s->act), n,
-                   m->hidden_size);
+                   m->draft_width);
     return ATH_OK;
 }
 
