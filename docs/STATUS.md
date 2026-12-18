@@ -6,17 +6,42 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C7: more tokens per pass** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c7-cpu-mtp-chain`, from `c6-cpu-mtp`, at the maintainer's request (C7.1 and C7.2 of the preview). **Done 2026-12-18** (committed locally, not pushed).
+**Step C9: Qwen4-35B-A3B on the CPU** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c9-qwen4`, from `cpu-only` (the end of step C7), at the maintainer's request: larger models, the 35B as Qwen4 (released 2026-12-04), the 9B dropped (step C8 was to run Qwen3.5-9B in bf16; its estimated ceiling, about 3.4 tokens/s in bf16 and 6.5 in Q8_0, did not interest the maintainer).
+
+Goal: Qwen4-35B-A3B (`qwen4_moe`) runs on the CPU through the contract, checked against its reference, from its official FP8 checkpoint (`Qwen/Qwen4-35B-A3B-FP8`: the routed experts and the n-gram table in FP8 e4m3 with scales, every other weight bf16; 60 GB, of which the n-gram table, about 20 GB, can stay on disk: a token reads 16 of its rows). Qwen4 keeps Qwen3.6-35B-A3B's MoE (40 layers, hidden 2048, 256 experts, 8 routed and 1 shared, width 512) and its Gated DeltaNet, and adds four blocks: a residual of 4 branches (hyper-connections: no layer norms, a mixer for the final norm), sparse attention (an indexer picks 512 groups of 4 tokens: dense up to 2051 tokens), n-gram embeddings in layer 1 (hashed bigrams and trigrams, gated, with a dilated convolution), and its own MTP head. Reference: transformers at commit `71c2a8c1ddbf` (`models/qwen4_moe`, 5.26.0.dev0); it has no MTP head (step C10).
+
+### Tasks
+
+- [ ] **C9.1 Reference and contract.** A pinned environment with the reference (`tests/golden/requirements-qwen4.txt`); `docs/contract/qwen4-35b-a3b.md`: the checkpoint (FP8 format, tensors, shapes against the config), the math of every block against the reference, the state of a sequence. Golden data layer by layer, since the model in bf16 (114 GB) does not fit in memory: each layer's reference module with its weights, the FP8 ones dequantized as the reference does.
+- [ ] **C9.2 FP8 in the core.** The `F8_E4M3` dtype in safetensors and tensors, the scales bound with their weights, `inspect`.
+- [ ] **C9.3 The family `qwen4`.** Config, binding (every tensor bound or in an ignored group: the vision encoder, and the MTP head until C10), the state specs, `inspect --roles`.
+- [ ] **C9.4 Ops.** The grouped norm and the hyper-connection mix; the n-gram ids and their rows; the dilated convolution; the router and the FP8 experts (FP8 to bf16 is exact, then the bf16 dot product with one scale per block of 128); attention dense up to the indexer's budget, then the indexer and attention over the tokens it picks. Each with a reference and a fast path with the reference's bits.
+- [ ] **C9.5 The forward pass.** Prefill, pieces and decode with the same bits; against the golden data layer by layer and the KL gate of step 4 on the reference's fp32 run; `athanor chat` on Qwen4.
+- [ ] **C9.6 Speed and report.** Prefill and decode against the estimates (decode about 5.5 GB read per token with the official FP8 checkpoint); against llama.cpp on its GGUF (a llama.cpp new enough for `qwen4_moe`); documentation.
+
+### Acceptance criteria
+
+1. Every Qwen4 checkpoint tensor bound or in a declared ignored group; `inspect --roles` clean.
+2. Every new op equal to its reference (bits for the fast paths); the forward pass against the golden data layer by layer within tolerances justified as in step 3; mean KL against the reference's fp32 run no larger than the bf16 reference's; prefill, pieces and decode the same bits.
+3. The 0.8B unchanged: `test_golden`, `test_forward` (mean KL 2.129e-04), chat md5 `9a39e093…`.
+4. Speed measured and reported (`docs/BENCHMARKS.md`).
+5. `make test` green with zero warnings, also with `DEBUG=1`; ThreadSanitizer clean on the pool and op tests; `ldd` unchanged.
+
+## Completed steps
+
+### Step C7
+
+**Step C7: more tokens per pass** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c7-cpu-mtp-chain`, from `c6-cpu-mtp`, at the maintainer's request (C7.1 and C7.2 of the preview). **Done 2026-12-18** (committed locally, not pushed); `cpu-only` moved to its end at the maintainer's request; step C9 followed (C8, Qwen3.5-9B, dropped).
 
 Goal: more of the tokens of a pass kept, with plain decoding's tokens. At the end of step C6 a pass of the main model costs about 27 ms and yields 1.5 tokens on prose and 1.9 on code; after a second rejection in a row a pass yields nothing new (a rerun), and a pass verifies one guess only.
 
-### Tasks
+#### Tasks
 
 - [x] **C7.1 No reruns.** A pass leaves the convolution and recurrent states after each of its tokens (`ath_batch.steps`; `ath_gdn_steps_fast` for the recurrence, the family for the convolution from the state's rows and the projections); a rejection restores the state after the last token kept, so one token is always pending and no pass runs only tokens already chosen. One guess per pass: 53.6 → 56.8 tokens/s on the six chat prompts (story 46.9 → 50.7, photosynthesis 45.5 → 51.1). The states cost almost nothing: a pass of 2 tokens 27.05 ms against 26.99 in C6.
 - [x] **C7.2 Chained guesses, of adaptive length.** The draft head runs again on its own output (`ath_draft.hidden_out`, its row after its final norm, as vLLM feeds it back) for up to 6 guesses (`--mtp-guesses`), verified in one pass; the chain stops where the head gives it less than 0.3 probability of being right (`--mtp-pmin`, the product of its probabilities of the guesses). Measured against 1 to 6 guesses and thresholds per guess and per chain (the report): 56.8 → 73.1 tokens/s on average, 86.2 on code, 98.1 on JSON, 53–55 on prose.
 - [x] **C7.3 Report and documentation.** The chat prompts and the bench before and after; `docs/PLAN.md` §11; this file, `status_extended.md`, module READMEs, `README.md`, `docs/GUIDA-CPU.md`.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. Speculative decoding gives plain decoding's tokens, bit for bit, greedy and sampled, on the tiny model and on Qwen3.5-0.8B, with chains of every length used; a short pass's states after each token equal a pass of those tokens alone.
 2. Plain decoding and the forward pass unchanged: `test_golden`, `test_forward` (mean KL 2.129e-04), chat md5 `9a39e093…`, with and without `ATH_NO_AVX512=1`.
@@ -33,8 +58,6 @@ Result (2026-12-18, report `docs/results/2026-12-18-cpu-mtp-chain/`):
 | 3 | measured | six chat prompts, greedy: plain 37.5, one guess 56.8, chains 73.1 tokens/s on average; llama.cpp 34.6, with its MTP 41.8 (1 drafted token), 40.0 (3), 41.3 (3, p-min 0.5), best per prompt 44.4; bench tg128 37.8 → 90.6 at depth 0 |
 | 4 | tests | 24 + 11 + 26 + 1 + 8 + 12 + 5 tests pass, zero warnings, also with `DEBUG=1`; `test_ops`' recurrence tests and `test_spec`'s tiny-model tests under ThreadSanitizer: no report; `ldd`: `libm`, `libc` only |
 | 5 | documentation | as listed |
-
-## Completed steps
 
 ### Step C6
 
@@ -675,3 +698,5 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - `ath_model_draft` accepts rows at any position the state holds: a chain's rows are past `n_past`, with the head's own output as hidden row; they are replaced when the position is run.
   - The chain's threshold is on the product of the head's probabilities of its guesses (the head's probability that the next pass keeps them all), not on each guess: the same speed in the sweep, a clearer meaning. The probability is a softmax over the ids the head scores (32768 and the sequence's).
   - A measurement of llama.cpp ran while the sanitizer build was still testing in the background; its numbers were thrown away and taken again on an idle machine.
+- 2026-12-18: at the maintainer's request `cpu-only` moved by fast-forward to the end of step C7 (`abfd6ca`); the branches `c1-…` to `c7-…` stay where each step ended.
+- 2026-12-18: the maintainer chose the larger models: Qwen3.5-9B dropped (step C8: an estimated 3.4 tokens/s in bf16, 6.5 in Q8_0), the 35B as Qwen4-35B-A3B, from its official FP8 checkpoint (downloaded to `models/Qwen4-35B-A3B-FP8`). Step C9 started on `c9-qwen4` from `cpu-only`; step C10 will add its MTP head.
