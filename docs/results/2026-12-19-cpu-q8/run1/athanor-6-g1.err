@@ -1,0 +1,3 @@
+athanor chat: 441 dense weights in q8_0 (2.49 GB)
+athanor chat: stopped after 256 tokens (--max-tokens or --ctx)
+[prompt 34 tokens, 34 run, 0.26 s; answer 256 tokens, 11.68 s, 21.9 tokens/s; 141 passes, 82% of 141 guesses kept]

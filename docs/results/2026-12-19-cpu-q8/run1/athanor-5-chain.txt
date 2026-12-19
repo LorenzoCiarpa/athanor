@@ -1,0 +1,13 @@
+**Oggetto: Richiesta di appuntamento medico**
+
+Gentile Dott./Dott.ssa [Cognome del medico],
+
+Le scrivo la presente per richiedere un appuntamento presso il Suo studio medico.
+
+Il/La sottoscritto/a [Nome e Cognome], nato/a a [città di nascita] il [data di nascita], residente in [indirizzo completo], codice fiscale [codice fiscale], numero di tessera sanitaria [numero], desidera fissare una visita per [specificare la motivazione: es. controllo periodico / visita di specialistica / consultazione relativa a determinati sintomi / rinnovo prescrizione].
+
+Sono attualmente disponibile nei seguenti giorni e fasce orarie: [indicare disponibilità, es. dal lunedì al venerdì, mattina/pomeriggio, oppure specificare giorni e orari preferiti]. Qualora avesse difficoltà a trovare una data compatibile con la mia disponibilità, resto a disposizione per fornire ulteriori informazioni o per adattarmi alle Sue esigenze di agenda.
+
+Le sarei grato/a di ricevere un Suo cortese riscontro, preferibilmente via [telefono: numero / e-mail: indirizzo], per confermare data e orario dell'appuntamento.
+
+La ringrazio anticipatamente per la disponibilità e porgo i miei più

@@ -1,0 +1,14 @@
+```json
+[
+  { "name": "Paris", "country": "France", "population": 2148000 },
+  { "name": "Berlin", "country": "Germany", "population": 3664000 },
+  { "name": "Madrid", "country": "Spain", "population": 3223000 },
+  { "name": "Rome", "country": "Italy", "population": 2873000 },
+  { "name": "London", "country": "United Kingdom", "population": 8982000 },
+  { "name": "Vienna", "country": "Austria", "population": 1897000 },
+  { "name": "Lisbon", "country": "Portugal", "population": 545000 },
+  { "name": "Amsterdam", "country": "Netherlands", "population": 821000 }
+]
+```
+
+**Note:** Populations refer to city proper (municipality) figures and are approximate.

@@ -1,0 +1,30 @@
+# TCP vs UDP
+
+## Core Difference
+
+| Feature | TCP (Transmission Control Protocol) | UDP (User Datagram Protocol) |
+|---------|-------------------------------------|------------------------------|
+| **Reliability** | Reliable — guarantees delivery | Unreliable — "fire and forget" |
+| **Connection** | Connection-oriented (handshake first) | Connectionless (no setup) |
+| **Ordering** | Packets arrive in order | No guaranteed order |
+| **Error checking** | Yes (acknowledgments, retransmissions) | Minimal (basic checksum only) |
+| **Speed** | Slower (overhead from reliability) | Faster (less overhead) |
+| **Flow control** | Yes (congestion & flow control) | No |
+| **Data size** | Stream-oriented (no message boundaries) | Message-oriented (datagrams) |
+
+---
+
+## How They Work
+
+### TCP — Like Certified Mail
+```
+1. Handshake (SYN → SYN-ACK → ACK)
+2. Data transfer with acknowledgments
+3. Missing packets are retransmitted
+4. Connection closed gracefully
+```
+
+### UDP — Like Sending a Postcard
+```
+1. Send the data
+2

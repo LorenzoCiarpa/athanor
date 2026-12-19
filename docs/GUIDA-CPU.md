@@ -561,6 +561,24 @@ Obiettivo: il modello grande, Qwen4-35B-A3B, dal checkpoint FP8 ufficiale (60 GB
 ./build/test_qwen4                                                              # binding, pezzi, golden
 ```
 
+### Step C11: Q8_0, e Qwen4 a 15 token/s
+
+Obiettivo: il decode di Qwen4 legge meno byte per token. In C9 leggeva 5,6 GB per token: i pesi densi in bf16, la testa e gli esperti FP8, questi ultimi a 40 GB/s invece dei 62 della RAM.
+
+1. `src/core/tensor.h`: i due formati Q8_0. `ATH_DTYPE_Q8_0` è quello dei file GGUF: blocchi di 32 valori int8 con una scala f16. `ATH_DTYPE_Q8_0_P16` ha gli stessi byte, riordinati a pannelli di 16 righe: con un solo load si prendono le coppie di 16 righe, l'operando di una VDPBF16PS.
+2. `src/ops/matmul_q8.c`: il prodotto scalare contro un peso Q8_0. Per ogni blocco si sommano i 32 termini in bf16 (gli int8 sono esatti in bf16), poi la somma entra nell'accumulatore con `fma(scala, somma, acc)`. La quantizzazione è quella di GGML, valore per valore.
+3. `src/model/quantize.c`: `ath_model_quantize`, chiamata da `--weights q8_0`. Sceglie i pesi densi per ruolo e flag, senza nominare la famiglia; i pesi marcati sensibili restano in bf16.
+4. `src/ops/moe.c`: gli esperti FP8. Per ogni blocco di scala si costruisce una tabella dei 128 valori bf16 possibili; i pesi si leggono con due permute invece di una moltiplicazione ciascuno, con gli stessi bit. Gli esperti stanno a pannelli come il Q8_0.
+5. `src/models/qwen4/family.c`: i pannelli degli esperti (33 GB) stanno in un file accanto al checkpoint, scritto la prima volta e poi mappato. La prima versione li copiava in RAM e la macchina è finita senza memoria. Le pagine di un file mappato invece il kernel le può buttare e rileggere.
+6. `src/models/qwen4/forward.c`: le tabelle n-gram (20 GB) restano su disco. Le 16 righe di un token si chiedono tutte insieme (`MADV_WILLNEED`) prima di leggerle: a freddo si passa da 5 a 0,4 ms per token.
+7. `docs/results/2026-12-19-cpu-q8/README.md`: decode da 9,1 a 15,4 token/s, chat da 8,6 a 14,7 (22,1 con `--mtp`). La KL è nella stessa fascia del riferimento in bf16.
+
+```
+./build/athanor chat models/Qwen4-35B-A3B-FP8 -p "..." --temp 0 --weights q8_0 --stats         # Q8_0
+./build/athanor bench models/Qwen4-35B-A3B-FP8 -p 0 -n 128 -d 0 --weights q8_0 --profile       # decode
+./build/test_ops q8_0                                                                         # stessi bit
+```
+
 ---
 
 ## 9. Esperimenti utili
@@ -608,7 +626,7 @@ I dati golden (`tests/golden/data/`, ignorati da git) li genera `make golden` co
 | --- | --- |
 | `docs/contract/qwen35-0.8b.md` | la matematica esatta di ogni op, i tensori, il tokenizer e il chat template di Qwen3.5 |
 | `docs/ARCHITECTURE.md` | i livelli e il contratto, con le motivazioni |
-| `docs/status_extended.md` | per ogni task degli step 1–5 e C1–C4: i file creati o modificati e cosa contengono |
+| `docs/status_extended.md` | per ogni task degli step 1–5 e C1–C11: i file creati o modificati e cosa contengono |
 | `docs/STATUS.md` | i task e i criteri di accettazione di ogni step |
 | il `README.md` di ogni cartella | la tabella dei file del modulo |
 

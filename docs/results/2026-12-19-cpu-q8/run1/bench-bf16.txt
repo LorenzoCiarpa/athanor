@@ -1,0 +1,4 @@
+athanor bench: qwen4 on the CPU, 8 threads, bf16 activations, context 129, 2 runs after 1 warm-up
+tg128@d0             10.1 tok/s  (min 10.1, max 10.1)  99.376 ms/token
+  ms per call (384 calls): matmul 78.497, head 16.305, attention 0.280, recurrence 1.337, conv 0.950, norm 0.502, elementwise 0.971, rest 0.384, total 99.225
+report: docs/results/2026-12-19-cpu-q8/run1/bench-bf16.json

@@ -6,11 +6,46 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
-**Step C9: Qwen4-35B-A3B on the CPU** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c9-qwen4`, from `cpu-only` (the end of step C7), at the maintainer's request: larger models, the 35B as Qwen4 (released 2026-12-04), the 9B dropped (step C8 was to run Qwen3.5-9B in bf16; its estimated ceiling, about 3.4 tokens/s in bf16 and 6.5 in Q8_0, did not interest the maintainer).
+**Step C11: Q8_0 on the CPU line, Qwen4 at 15 tokens/s** (the `cpu-only` line, `docs/PLAN.md` §11). Started and done 2026-12-19 on branch `c11-q8`, from `c9-qwen4`, at the maintainer's request: bring Q8_0 to the CPU line, quantize Qwen4's dense part to Q8_0, see decode at about 15 tokens/s. **Done 2026-12-19** (committed locally, not pushed, not merged).
+
+Goal: decode of Qwen4-35B-A3B read 5.6 GB per token at the end of step C9 (9.1 tokens/s): 3.6 GB of bf16 weights packed, 1 GB of the head, 1 GB of FP8 experts at about 40 GB/s. The dense weights and the head in Q8_0 halve their bytes; the experts at the memory's rate save the rest: about 3.4 GB per token, 18 tokens/s at 62.7 GB/s.
+
+### Tasks
+
+- [x] **C11.1 Q8_0 in the core.** `ATH_DTYPE_Q8_0` (GGML's layout, as main's step 12) and `ATH_DTYPE_Q8_0_P16` (the same bytes in panels of 16 rows, the vector paths' layout); block sizes, slices on block boundaries; f16 conversions.
+- [x] **C11.2 The Q8_0 matmul.** The order of a Q8_0 dot product on this line (per block of 32 the bf16 pairs from zero, then `fma(scale, block sum, acc)`), its reference and the vector path on panels; GGML's quantization; every `ath_matmul_*` takes Q8_0 weights, with the reference's bits.
+- [x] **C11.3 Dense weights in Q8_0 on request.** `ath_model_quantize` by role and flag (sensitive params kept, the output head quantized); `--weights q8_0` in `chat` and `bench`; the KL gate on Qwen3.5-0.8B and Qwen4. Qwen4's decay and beta projections, router and shared expert gate flagged sensitive, as Qwen3.5's.
+- [x] **C11.4 The FP8 experts at the memory's rate.** The bf16 values from a table per block of scale, the next rows prefetched as one stream; the experts in panels, in a file beside the checkpoint written once (33 GB) and mapped, not copied into memory (the copy filled the machine and `systemd-oomd` closed the session). The same bits.
+- [x] **C11.5 The n-gram rows prefetched.** A call's rows hashed first and their pages asked for together: cold, 5.0 → 0.4 ms per token, 2.46 s → 51 ms for a 512-token prompt.
+- [x] **C11.6 Report and documentation.** `docs/results/2026-12-19-cpu-q8/`; this file, `status_extended.md`, `PLAN.md`, `ARCHITECTURE.md`, `GUIDA-CPU.md`, `MODELS.md`, module READMEs.
+
+### Acceptance criteria
+
+1. Every new fast path with its reference's bits (Q8_0 both layouts, prompts and decode; FP8 from the table and in panels); prefill, pieces and decode the same bits with `--weights q8_0`.
+2. With `--weights q8_0` the mean KL against the f32 reference within 4 × (Qwen3.5-0.8B) and 8 × (Qwen4) the bf16 reference's; without it nothing changes: `test_golden`, `test_forward` (mean KL 2.129e-04), chat md5 `9a39e093…`, Qwen4's KL 6.019e-02.
+3. Qwen4 decode and chat measured before and after (`docs/BENCHMARKS.md`).
+4. `make test` green with zero warnings, also with `DEBUG=1`; ThreadSanitizer clean on the pool, op and spec tests; `ldd` unchanged.
+
+Result (2026-12-19, report `docs/results/2026-12-19-cpu-q8/`):
+
+| # | Criterion | Result |
+| --- | --- | --- |
+| 1 | the same bits | `test_ops`: `q8_0_quantize_hand`, `q8_0_matmul_same_bits` (both layouts, f32 and bf16 x, 1 to 200 rows), `q8_0_matmul_n_and_swiglu`, `qwen4_moe_ops` (FP8 1 to 30 rows, plain and in panels); `forward_golden_q8` and `qwen4_real_golden` in pieces and whole |
+| 2 | numerics | Qwen3.5-0.8B: 1.853e-03 against 5.005e-04 (3.70 ×); Qwen4: 9.023e-02 against 6.043e-02 (1.49 ×), greedy 31 of 38 as the bf16 reference; without `--weights`: `test_golden`, `test_forward` 2.129e-04, chat md5 `9a39e093…` with and without `ATH_NO_AVX512=1`, Qwen4 6.019e-02 |
+| 3 | measured | tg128@d0 9.1 → 15.4 tokens/s (10.1 with the dense weights in bf16); chat, six prompts, greedy: 8.6 → 14.7, with `--mtp` 14.6 → 22.1 (JSON 33.6); pp512 322 → 342 (346 in bf16), pp4096 239 → 215 (235 in bf16), step C9's binary in the same session |
+| 4 | tests | 27 + 11 + 33 + 1 + 9 + 12 + 7 + 8 tests pass, zero warnings; `DEBUG=1` green with the 35B's tests skipped; ThreadSanitizer: `test_core`, `test_ops`, `test_spec`, `test_qwen4` (tiny checkpoints) without a report; `ldd`: libm, libc |
+
+Left for later: a Q8_0 prefill kernel that converts each panel once per task (`--weights q8_0` costs a 4096-token prompt about 10 %); the dense Q8_0 matmuls at 55 GB/s in the model against 65 alone.
+
+## Completed steps
+
+### Step C9
+
+**Step C9: Qwen4-35B-A3B on the CPU** (the `cpu-only` line, `docs/PLAN.md` §11). Started 2026-12-18 on branch `c9-qwen4`, from `cpu-only` (the end of step C7), at the maintainer's request: larger models, the 35B as Qwen4 (released 2026-12-04), the 9B dropped (step C8 was to run Qwen3.5-9B in bf16; its estimated ceiling, about 3.4 tokens/s in bf16 and 6.5 in Q8_0, did not interest the maintainer). **Done 2026-12-19** (committed locally, not pushed, not merged into `cpu-only`); step C11 followed on `c11-q8`.
 
 Goal: Qwen4-35B-A3B (`qwen4_moe`) runs on the CPU through the contract, checked against its reference, from its official FP8 checkpoint (`Qwen/Qwen4-35B-A3B-FP8`: the routed experts and the n-gram table in FP8 e4m3 with scales, every other weight bf16; 60 GB, of which the n-gram table, about 20 GB, can stay on disk: a token reads 16 of its rows). Qwen4 keeps Qwen3.6-35B-A3B's MoE (40 layers, hidden 2048, 256 experts, 8 routed and 1 shared, width 512) and its Gated DeltaNet, and adds four blocks: a residual of 4 branches (hyper-connections: no layer norms, a mixer for the final norm), sparse attention (an indexer picks 512 groups of 4 tokens: dense up to 2051 tokens), n-gram embeddings in layer 1 (hashed bigrams and trigrams, gated, with a dilated convolution), and its own MTP head. Reference: transformers at commit `71c2a8c1ddbf` (`models/qwen4_moe`; the installed version reports 5.28.0.dev0); its MTP head is the generic `MtpLayerHC` of `modeling_layers.py` (step C10, done on the same branch).
 
-### Tasks
+#### Tasks
 
 - [x] **C9.1 Reference and contract.** A pinned environment with the reference (`tests/golden/requirements-qwen4.txt`); `docs/contract/qwen4-35b-a3b.md`: the checkpoint (FP8 format, tensors, shapes against the config), the math of every block against the reference, the state of a sequence. Golden data layer by layer, since the model in bf16 (114 GB) does not fit in memory: each layer's reference module with its weights, the FP8 ones dequantized as the reference does. Progress (2026-12-19): the environment (`.venv-qwen4`), the contract with the line of every block in the pinned file, `tests/golden/dump_qwen4.py` (a layer built when the pass reaches it, its FP8 weights dequantized as transformers' loader does). It agrees with athanor on tiny checkpoints (dense and sparse); on the real checkpoint once downloaded. Done (2026-12-19): on the real checkpoint the golden data (a 35-token chat prompt, 3 greedy tokens, both runs in about 5 minutes) and the comparison in `test_qwen4` (`qwen4_real_golden`).
 - [x] **C9.2 FP8 in the core.** The `F8_E4M3` dtype in safetensors and tensors, the scales bound with their weights, `inspect`. Done (2026-12-19): `ATH_DTYPE_F8_E4M3` (exact conversion), `ATH_P_SCALE`, `ATH_STATE_IDS`, `inspect`.
@@ -19,12 +54,12 @@ Goal: Qwen4-35B-A3B (`qwen4_moe`) runs on the CPU through the contract, checked 
 - [x] **C9.5 The forward pass.** Prefill, pieces and decode with the same bits; against the golden data layer by layer and the KL gate of step 4 on the reference's fp32 run; `athanor chat` on Qwen4. Progress (2026-12-19): On tiny checkpoints: prefill, pieces and decode the same bits, with packed weights too; against the reference mean KL 3.4e-05 (dense) and 4.3e-05 (sparse) vs 1.1e-03 and 8.3e-04 for its bf16 run. The text side: `encoding_qwen4.py`'s chat encoding (26 prompts byte for byte) and its parser. Pending: the real checkpoint (golden data, `athanor chat`). Done (2026-12-19): on the real checkpoint mean KL against the f32 reference 6.019e-02, the bf16 reference 6.043e-02 (bf16 costs this model 300 times what it costs Qwen3.5-0.8B); greedy 34 of 38 as f32 (reference 31); the residual layer by layer as the bf16 reference; `athanor chat` answers sensibly; the tokenizer on 28.3 million tokens.
 - [x] **C9.6 Speed and report.** Prefill and decode against the estimates (decode about 5.5 GB read per token with the official FP8 checkpoint); against llama.cpp on its GGUF (a llama.cpp new enough for `qwen4_moe`); documentation. Done (2026-12-19), `docs/results/2026-12-19-cpu-qwen4/`: tg128 9.1 tokens/s (estimate 11), 8.7 at depth 4096; pp512 309, pp4096 226 (sparse attention one query at a time: 13.4 s of 18.1); chat 8.6 tokens/s. On the way, the same bits: the experts' pages mapped at load, the FP8 kernel's scales and prefetch, the gated residual's ops on AVX-512, weights of a few rows with 16 rows of x per register (pp512 184 -> 303). llama.cpp not measured: no GGUF downloaded, at the maintainer's request.
 
-### Step C10 (on the same branch): the MTP head
+#### Step C10 (on the same branch): the MTP head
 
 - [x] **C10.1 The draft head.** `mtp.*` bound as the draft head; `ath_qwen4_draft` as the reference's `MtpLayerHC` (the next token's embedding and the main model's four branches into one sparse-attention MoE layer, positions one past the rows', its own mix); the contract's hidden rows `draft_width` wide; the n-gram ids among the states a pass leaves after each token. On tiny checkpoints speculative decoding gives plain decoding's tokens (greedy and sampled, threads, chains of 4, dense and sparse), and the head's guesses agree with the reference's (mean KL 1.3e-05 dense, 1.9e-05 sparse, below its bf16 run's).
 - [x] **C10.2 Speed.** Tokens per pass and tokens/s with chains on the real checkpoint. Done (2026-12-19): chat 8.6 -> 12.8 tokens/s with one guess per pass, 14.6 with the chains (code 18.5, JSON 23.5; on prose chains fall below one guess: a pass of k tokens reads the experts of all of them); the same text.
 
-### Acceptance criteria
+#### Acceptance criteria
 
 1. Every Qwen4 checkpoint tensor bound or in a declared ignored group; `inspect --roles` clean.
 2. Every new op equal to its reference (bits for the fast paths); the forward pass against the golden data layer by layer within tolerances justified as in step 3; mean KL against the reference's fp32 run no larger than the bf16 reference's; prefill, pieces and decode the same bits.
@@ -33,8 +68,6 @@ Goal: Qwen4-35B-A3B (`qwen4_moe`) runs on the CPU through the contract, checked 
 5. `make test` green with zero warnings, also with `DEBUG=1`; ThreadSanitizer clean on the pool and op tests; `ldd` unchanged.
 
 Checked 2026-12-19: 1, 2 (`test_ops` fast = ref bits; the real checkpoint's KL as above), 3 (`test_golden`, `test_forward` 2.129e-04, chat md5 `9a39e093…` with and without `ATH_NO_AVX512=1`), 4 (`docs/results/2026-12-19-cpu-qwen4/`), 5 (`make test` green; `DEBUG=1` green with the 35B's tests skipped; ThreadSanitizer clean on `test_core`, `test_ops`, `test_qwen4`, `test_spec`; `ldd`: libm, libc). Left for later: a golden run past 2051 tokens on the real checkpoint; the prefill's sparse attention one query at a time; the FP8 experts in a packed layout.
-
-## Completed steps
 
 ### Step C7
 
@@ -553,6 +586,14 @@ Result (2026-11-23, Qwen3.5-0.8B revision `2fc0636`, gcc 15.2, glibc 2.43):
 
 ## Next step (preview)
 
+**Next step on the `cpu-only` line: not chosen yet** (written in step C11). Where Qwen4-35B-A3B stands with `--weights q8_0`: decode 65 ms per token against the 54 ms of reading about 3.4 GB at 62.7 GB/s (84 %); chat 14.7 tokens/s, 22.1 with MTP chains. Candidates:
+
+- **The dense Q8_0 matmuls at the memory's rate.** Alone they read 65 GB/s, in the model about 55: a layer runs many small matmuls, each its own run of the pool. Grouping the matmuls of one input (as the bf16 path does in decode, `ath_matmul_fast_n`) and the gate matmuls of the residual's mixer with them. Estimate: 65 → 60 ms.
+- **A Q8_0 prefill kernel.** Each panel's int8 values converted to bf16 once per task and reused by every group of rows, as the bf16 tiles reuse their weights: `--weights q8_0` would stop costing long prompts 10 %.
+- **MTP on prose.** On a MoE a pass of k tokens reads the experts of all of them; chains keep 23–32 % of their guesses on prose, where one guess per pass is faster.
+
+Superseded preview (written in step C7; the maintainer chose the larger models, steps C9 to C11):
+
 **Next step on the `cpu-only` line: not chosen yet.** Where decode stands after step C7: plain decoding 26.4 ms per token against the 24 ms of reading 1505 MB at 62.7 GB/s (91 %); with MTP a pass of about 5 tokens costs 30.6 ms in the main model and 6 ms in the draft head. Candidates:
 
 - **The draft head's share.** A chain step reads the head's layer (41 MB) and 32768 rows of the output head (67 MB): 1.7 ms each, up to 6 per pass. The guesses after the first could score fewer ids (they are kept less often), or ids ranked by frequency in the model's own answers (the preview of step C6, C7.3 there).
@@ -717,4 +758,11 @@ Superseded preview (written in step 1): **Step 2: contract and family loading.**
   - The FP8 experts stay in the checkpoint's mapping, their pages mapped at `prepare` (32 GB): a packed copy would make decode about 10% faster at the price of a 32 GB copy at every start; not done.
   - The draft head's gate runs on the f32 reference's rows (the head alone); on athanor's own rows its KL carries the main model's noise (printed, not gated).
   - The tokenizer's `ignore_merges` is implemented, not refused: on the corpus it changes no id, but the file declares it.
+- 2026-12-19: step C11 started on `c11-q8` from `c9-qwen4`: the maintainer asked to bring Q8_0 to the CPU line and to quantize Qwen4's dense part, to see decode at about 15 tokens/s (step C9's estimate with Q8_0). Decisions:
+  - Q8_0's dot product on this line sums each block in the CPU's bf16 order (VDPBF16PS, the int8 values exact in bf16), then adds it with `fma(scale, s, acc)`; main's step 12 uses 32 fma per block so that a CPU and a GPU agree, and this line has no GPU. The quantization is GGML's, value for value.
+  - `ath_model_quantize` chooses by role and flag: mixers, dense MLP or shared expert, gate matmuls, the output head; a param flagged sensitive keeps its dtype unless it is the output head (`src/quant/README.md` makes the head configurable; `--weights q8_0` asks for it). Qwen4's gate matmuls of the residual's mixer (0.73 GB in bf16, about 6 ms of a token) are not flagged and are quantized; its decay and beta projections, router and shared expert's gate are now flagged as Qwen3.5's.
+  - The first version packed the experts into the process's memory (32 GB). With the checkpoint's pages passing through the page cache it filled the 59 GB machine and `systemd-oomd` closed the session (11:26). The panels now live in a file beside the checkpoint (`athanor-experts-p16.bin`, 33 GB, written once, stale when the checkpoint's stamp or the layout changes), mapped like the checkpoint: the kernel can drop and reread its pages. The maintainer approved writing it into the model's directory.
+  - The maintainer suggested keeping the n-gram tables on the disk: they already were (mapped, never populated), but each token's 16 rows faulted in one after another; they are now asked for together before they are read.
+  - Measurements of this step ran each in its own cgroup capped at 50 GB (`systemd-run --user --scope -p MemoryMax=50G`), so that a run out of memory cannot take the session with it.
+- 2026-12-19: step C11 done (`50797b1`, `61b3262`, `9fd1cc6`): Qwen4-35B-A3B decode 9.1 → 15.4 tokens/s with `--weights q8_0` (10.1 with the checkpoint's weights), chat 8.6 → 14.7, with `--mtp` 22.1. The KL of `--weights q8_0` on Qwen4 moved between 3.7e-02 and 9.0e-02 with small choices (which gate matmuls stay bf16), around the bf16 reference's 6.0e-02: 38 positions of a chaotic 40-layer residual; reported as measured with the final choice. The experts in one pool run slowed long prompts (an expert of hundreds of rows held its threads); experts of more than 8 rows run alone again.
 

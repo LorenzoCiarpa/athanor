@@ -1,0 +1,33 @@
+```python
+import csv
+from typing import Dict, List
+
+
+def compute_column_averages(filepath: str) -> Dict[str, float]:
+    """
+    Parse a CSV file and compute the average of each numeric column.
+
+    Non-numeric values in a column are silently skipped. Columns that
+    contain no valid numeric data at all are excluded from the result.
+
+    Args:
+        filepath: Path to the CSV file. The first row is expected to
+                  contain column headers.
+
+    Returns:
+        A dictionary mapping column names to their computed averages.
+        Only columns with at least one valid numeric value are included.
+
+    Raises:
+        FileNotFoundError: If the specified file does not exist.
+        ValueError: If the CSV file is empty or contains no numeric columns.
+
+    Example:
+        >>> averages = compute_column_averages("data.csv")
+        >>> print(averages)
+        {'age': 30.5, 'salary': 75000.0}
+    """
+    numeric_columns: Dict[str, List[float]] = {}
+
+    with open(filepath, mode="r", newline="", encoding="utf-8") as csvfile:
+        reader = csv

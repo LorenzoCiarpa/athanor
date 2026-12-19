@@ -1474,6 +1474,75 @@ What was implemented:
 | `src/models/qwen4/forward.c` | Changed | `ath_qwen4_draft`, `rope_off`, `layer_with`; the hidden rows are the branches before the final mix |
 | `tests/test_spec.c`, `tests/test_qwen4.c` | Changed | `qwen4_draft_binding_tiny`, `qwen4_spec_matches_plain_tiny`, `qwen4_tiny_draft_pieces`; the draft head against the reference's on its own rows |
 
+### Step C11: Q8_0 on the CPU line, Qwen4 at 15 tokens/s
+
+Started and done on 2026-12-19 on branch `c11-q8`, from `c9-qwen4` (`STATUS.md`).
+
+#### C11.1 Q8_0 in the core
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/core/tensor.{h,c}` | Changed | `ATH_DTYPE_Q8_0` (GGML's layout: blocks of 32, an f16 scale then 32 int8, 34 bytes) and `ATH_DTYPE_Q8_0_P16` (the same bytes per element in panels of 16 rows: per block the 16 scales, then pair p of the 16 rows in one 32-byte load); `ath_dtype_block`, `ath_dtype_bytes`, `ath_dtype_is_quant`; `ath_tensor_init` and `ath_tensor_slice` on block boundaries; `ath_f16_to_f32` and `ath_f32_to_f16` (round to nearest even, as F16C) |
+| `tests/test_core.c` | Changed | `q8_0_blocks`, `f16_conversions` (every f16 bit pattern through f32 and back; ties, subnormals, overflow) |
+
+#### C11.2 The Q8_0 matmul
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/q8_0.h` | New | private to the ops: the byte offset of a scale and of a value in both layouts; `ops_q8_dot`, `ops_q8_rows`, `ops_q8_vector` |
+| `src/ops/matmul_q8.c` | New | the order of a Q8_0 dot product (per block the 32 terms in bf16 pairs from zero, then `fma(d, s, acc)`), the vector path on panels (12 rows of x per pass, one VDPBF16PS per row and pair of 16 outputs, the int8 values exact in bf16), `ath_q8_0_quantize` (GGML's `quantize_row_q8_0_ref`, value for value) |
+| `src/ops/matmul.c`, `src/ops/ops.h` | Changed | `ath_matmul_ref` and the fast paths take Q8_0 weights (`run_q8`: tasks over groups of rows and ranges of panels; decode with the other weights of one input in one run, `ath_matmul_fast_n`; `ath_matmul_rows_fast` for the guess's rows) |
+| `src/ops/simd.c` | Changed | "AVX-512 with BF16" also asks for BW (the 16-bit permutes of the FP8 table) |
+| `tests/test_ops.c` | Changed | quantization against hand-computed blocks and GGML's rule; both layouts the same values; every fast path the reference's bits, prompts and decode |
+
+#### C11.3 Dense weights in Q8_0 on request
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/model/quantize.c` | New | `ath_model_quantize`: the matmul roles a token reads whole (mixers, dense MLP or shared expert, gate matmuls, output head), bf16 [M, K] with M a multiple of 16 and K of 32, not `ATH_P_SENSITIVE` unless it is the output head, copied to Q8_0_P16; by role and flag, no family named |
+| `src/model/model.h` | Changed | `ath_model_quantize`; `ath_model.dir` and `ath_model.cache` (C11.4) |
+| `src/models/qwen4/weights.c` | Changed | the Gated DeltaNet's decay and beta projections, the router and the shared expert's gate flagged `ATH_P_SENSITIVE`, as Qwen3.5's |
+| `tools/chat.c`, `tools/bench.c` | Changed | `--weights q8_0` (before `prepare`, which packs only what stays bf16); the bench's JSON records the weights |
+| `tests/test_forward.c`, `tests/test_qwen4.c` | Changed | `forward_golden_q8` (Qwen3.5-0.8B) and the q8 part of `qwen4_real_golden`: the golden calls in pieces and in one call the same bits, the mean KL against the f32 reference within 4 (0.8B) and 8 (Qwen4) times the bf16 reference's |
+
+What was implemented:
+
+- main's step 12 defines Q8_0's dot product as 32 fma per block, so that a CPU and a GPU agree; this line has no GPU, and sums each block in the bf16 order of the CPU (VDPBF16PS), whose one instruction does 32 products of a block.
+- The quantization is GGML's, so the bytes of a llama.cpp Q8_0 from the same bf16 values.
+
+#### C11.4 The FP8 experts at the memory's rate
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/moe.c`, `src/ops/ops.h` | Changed | `fp8_lut`, `fp8x32_lut`: per block of scale, a table of the 128 bf16 values (fp8 → f32) × s rounds to, read with two 64-entry permutes (the same bits as a multiply per weight); the next 16 rows prefetched as one stream; `ath_fp8_pack_bytes`, `ath_fp8_pack` (the experts in panels, the layout of Q8_0_P16 without scales), `fp8_panel` (12 rows of x per pass, any number of rows: decode and prompts); `ATH_FP8_PACK_LAYOUT` |
+| `src/core/file.{h,c}` | Changed | `ath_file_out_*` (a file written front to back to `<path>.<pid>.tmp`, `sync_file_range` as it goes, `fdatasync` and `rename` at the end); `ath_file_stamp` (device, inode, size, mtime); `ath_file_release` also drops the pages from the page cache (`posix_fadvise` DONTNEED) |
+| `src/core/safetensors.{h,c}` | Changed | `ath_safetensors_stamp` (the shards' stamps), `ath_safetensors_prefetch` |
+| `src/model/registry.c` | Changed | `ath_model.dir`; `ath_model.cache` closed with the model |
+| `src/models/qwen4/family.c`, `qwen4.h`, `forward.c` | Changed | `experts_in_panels`: the panels in `athanor-experts-p16.bin` beside the checkpoint (a header page with the checkpoint's stamp and the layout, then the panels in param order; 33 GB), written once in batches of 64 MB (each weight's pages read in one go, then dropped from the cache), mapped and its pages read at `prepare` from then on; a stale or unreadable file written again, an unwritable one leaves the experts in the checkpoint; `packed8`; the MoE passes the panels, the experts with at most 8 rows in one run and the others alone on every thread (in one run an expert of hundreds of rows held its threads: pp4096 238 → 224, `9fd1cc6`) |
+| `tests/test_ops.c`, `tests/test_core.c`, `tests/test_qwen4.c` | Changed | `qwen4_moe_ops`: the FP8 matmul on 1 to 30 rows, plain and in panels, the reference's bits; `file_out_and_stamp`; the tiny model writes no file (its experts cannot be in panels) |
+
+What was implemented:
+
+- A first version kept the panels in the process's memory: the copy (32 GB of anonymous memory) and the checkpoint's pages passing through the cache filled the 59 GB machine, and `systemd-oomd` closed the session. A mapped file is evictable page cache like the checkpoint: the run that writes it peaks at about 10 GB of anonymous memory and no memory pressure.
+
+#### C11.5 The n-gram rows prefetched
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/core/file.{h,c}` | Changed | `ath_file_prefetch` (`MADV_WILLNEED`) |
+| `src/models/qwen4/forward.c` | Changed | `ple`: every row of the call hashed first and its pages asked for, then read |
+
+What was implemented:
+
+- The tables (20 GB) stay on the disk, read where they lie; a token reads 16 rows. Cold, read one after another, the rows of a token took 5.0 ms and those of a 512-token prompt 2.46 s; asked for together, 0.4 ms and 51 ms.
+
+#### C11.6 Report
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `docs/results/2026-12-19-cpu-q8/` | New | `run.sh` (the six chat prompts and the bench of step C9 with `--weights q8_0`, and the bench with the panels alone), `summary.sh`, `run1/`, the README |
+| `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/GUIDA-CPU.md`, module READMEs | Changed | step C11 |
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

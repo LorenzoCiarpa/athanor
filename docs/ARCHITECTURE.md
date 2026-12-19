@@ -80,7 +80,10 @@ typedef struct {
 typedef struct {
     const ath_family *family;
     const ath_json   *config;
+    const char       *dir;                     /* the checkpoint's directory (step C11) */
     ath_safetensors   ckpt;                    /* params view its memory               */
+    ath_file          cache;                   /* weights prepare repacked, in a file beside
+                                                * the checkpoint, mapped (step C11)      */
     ath_param        *params;   uint32_t n_params;   /* forward order                  */
     ath_layer        *layers;   int32_t  n_layers;   /* [n_layers + n_draft_layers]   */
     int32_t           n_draft_layers;          /* the draft head's, after the main ones (C6) */
@@ -158,6 +161,8 @@ struct ath_family {
 
 ath_status ath_model_open(ath_model *m, ath_arena *a, const char *dir);
 ath_status ath_model_prepare(ath_model *m, ath_arena *a, ath_pool *pool);   /* step C4 */
+ath_status ath_model_quantize(ath_model *m, ath_arena *a, ath_pool *pool, ath_dtype dt,
+                              uint32_t *n_params, size_t *bytes);   /* step C11, before prepare */
 void       ath_model_close(ath_model *m);
 ath_status ath_state_bytes(const ath_model *m, ath_dtype act, int32_t capacity, size_t *bytes);
 ath_status ath_state_init(ath_state *s, const ath_model *m, ath_dtype act, int32_t capacity, ath_arena *a);
@@ -213,6 +218,12 @@ As step 13 did on `main`, the contract carries a draft head for speculative deco
 
 A family may bind a checkpoint's quantized weights as they are, each followed by its scales as a param flagged `ATH_P_SCALE` (role other): Qwen4's official FP8 checkpoint stores its routed experts in F8_E4M3 with one f32 scale per block of 128 × 128. The ops take the weight and its scales (`ath_matmul_fp8_*`) and dequantize as the reference's loader does. Such weights are read where they lie, in the checkpoint's mapping: the family's `prepare` maps their pages at once (`ath_safetensors_populate`), so a forward pass does not fault them in one by one. A state buffer of token ids (`ATH_STATE_IDS`, int32) serves layers that read the last tokens of the sequence (Qwen4's n-gram embeddings).
 
+Since step C11 a family's `prepare` may repack such weights into a file beside the checkpoint (`ath_model.cache`, closed with the model): Qwen4 writes its experts in panels, the layout of its kernel, to `athanor-experts-p16.bin` the first time (33 GB), with the checkpoint's identity (`ath_safetensors_stamp`) and the layout's version in a header, and maps it from then on. A mapped file is page cache the kernel can drop and read again; a copy in the process's memory could only go to swap, and on a 64 GB machine the copy of 32 GB did not fit beside the checkpoint's pages. Weights a token reads a few rows of (the n-gram tables, 20 GB) stay in the checkpoint and are asked for before they are read (`ath_safetensors_prefetch`).
+
+### Dense weights in Q8_0 (step C11 on the `cpu-only` line)
+
+`ath_model_quantize` (`src/model/quantize.c`) replaces the dense matmul weights of an open model with Q8_0 copies (`ATH_DTYPE_Q8_0_P16`: GGML's Q8_0 in panels of 16 rows, the layout of the CPU's vector paths), chosen by role and flag only: the mixers, the dense MLP or shared expert, gate matmuls and the output head; a param flagged `ATH_P_SENSITIVE` keeps its dtype unless it is the output head. Unlike `prepare` it changes results, so tools do it on request (`--weights q8_0`), before `prepare`. The ops take Q8_0 weights wherever they take bf16 ones (`ath_matmul_*`), with their own order of the dot product (`src/ops/matmul_q8.c`).
+
 ### Loading and the coverage rule
 
 `ath_model_open(dir)` parses `config.json`, asks each compiled-in family whether it `match`es, maps the checkpoint, and calls the family's `load`. Then it checks, independently of the family, that every checkpoint tensor is viewed by at least one param, that the tensors of each ignored group are viewed by `ATH_P_UNUSED` params only and belong to no other group, that every `ATH_P_UNUSED` param views a tensor of some group, and that every param is a contiguous view inside the tensor it names. A tensor nobody accounts for fails the load (`ATH_ERR_FORMAT`): a checkpoint that is not what the family thinks it is must not run, and no tensor is ignored silently. Families report missing tensors (`ATH_ERR_NOT_FOUND`) and shapes or dtypes that do not follow from the config (`ATH_ERR_FORMAT`). `athanor inspect <dir> --roles` prints the result.
@@ -265,9 +276,10 @@ athanor/
 │   ├── core/      base.c arena.c buf.c tensor.c file.c json.c safetensors.c threads.c rng.c (each with its .h)
 │   ├── backend/   backend.h compat.h cpu.c gpu.cu
 │   ├── ops/       ops.h, check.h (private); per op a .c reference and a .cu kernel:
-│   │              embed matmul norm rope act attn conv gdn (step 3), sample (step 5), moe quant
+│   │              embed matmul norm rope act attn conv gdn (step 3), sample (step 5), moe quant;
+│   │              on the cpu-only line also matmul_q8.c and q8_0.h (private; step C11)
 │   ├── text/      bpe.c unicode.c, unicode_tables.h (generated, committed)
-│   ├── model/     model.h registry.c state.c text.c
+│   ├── model/     model.h registry.c state.c text.c quantize.c (step C11, cpu-only line)
 │   ├── models/
 │   │   └── qwen35/  qwen35.h family.c config.c weights.c forward.c text.c [backward.c] [fused.cu]
 │   ├── infer/     engine.c state.c sched.c tier.c spec.c
