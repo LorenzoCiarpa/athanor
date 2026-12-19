@@ -24,6 +24,7 @@
 #include "ops/check.h"
 #include "ops/ops.h"
 #include "ops/par.h"
+#include "ops/q8_0.h"
 #include "ops/simd.h"
 
 #include <math.h>
@@ -35,7 +36,7 @@ static ath_status check(const ath_tensor *x, const ath_tensor *w, const ath_tens
                         int64_t *K)
 {
     ATH_CHECK(ops_float(x, op, "x"));
-    ATH_CHECK(ops_float(w, op, "w"));
+    ATH_CHECK(w && ath_dtype_is_quant(w->dtype) ? ops_tensor(w, w->dtype, op, "w") : ops_float(w, op, "w"));
     ATH_CHECK(ops_float(out, op, "out"));
     if (x->ndim < 1 || w->ndim != 2 || out->ndim != x->ndim)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "shapes must be x [..., K], w [M, K], out [..., M]");
@@ -70,6 +71,12 @@ ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *
     int64_t N, M, K;
     ATH_CHECK(check(x, w, out, &N, &M, &K));
 
+    if (ath_dtype_is_quant(w->dtype)) {   /* step C11: the Q8_0 order (matmul_q8.c) */
+        for (int64_t r = 0; r < N; r++)
+            for (int64_t m = 0; m < M; m++)
+                st(out, r * M + m, ops_q8_dot(x, r, w, m));
+        return ATH_OK;
+    }
     if (pairs_order(x, w)) {
         const uint16_t *xb = x->data, *wb = w->data;
         for (int64_t r = 0; r < N; r++)
@@ -746,7 +753,9 @@ static void pairs_rows_multi_task(void *ctx, int32_t t, int32_t n)
         const job *j = &mu->jobs[i];
         if (u0 < base + j->blocks) {
             const int64_t e = u1 < base + j->blocks ? u1 : base + j->blocks;
-            if (j->wpk)
+            if (ath_dtype_is_quant(j->w->dtype))
+                ops_q8_rows(j->x, 0, j->N, j->w, u0 - base, e - base, j->out);
+            else if (j->wpk)
                 pairs_rows_packed(j, u0 - base, e - base);
             else
                 pairs_rows(j, u0 - base, e - base);
@@ -898,6 +907,46 @@ static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
 }
 #endif
 
+/* ---- Q8_0 weights (step C11) ------------------------------------------------------
+ *
+ * Tasks over groups of rows of x and ranges of panels of 16 outputs, each
+ * by ops_q8_rows (matmul_q8.c): decode and short prompts in one group, so
+ * the tasks split the panels and each panel is read once; a prompt in
+ * groups of Q8_GROUP_ROWS rows, whose bf16 rows (K = 4096: 768 KB) stay in
+ * L2 while the task's panels pass over them. */
+enum { Q8_GROUP_ROWS = 96, Q8_SHORT_ROWS = 8 };
+
+typedef struct {
+    const job *j;
+    int64_t    rows, g_n, panels, pg_n;   /* rows per group, groups, panels, panel ranges */
+} q8_run;
+
+static void q8_task(void *ctx, int32_t t, int32_t n)
+{
+    (void)n;
+    const q8_run *q = ctx;
+    const job *j = q->j;
+    const int64_t g = t / q->pg_n, pr = t % q->pg_n;
+    const int64_t r0 = g * q->rows, r1 = r0 + q->rows < j->N ? r0 + q->rows : j->N;
+    const int64_t p0 = q->panels * pr / q->pg_n, p1 = q->panels * (pr + 1) / q->pg_n;
+    if (p0 < p1)
+        ops_q8_rows(j->x, r0, r1, j->w, p0, p1, j->out);
+}
+
+static ath_status run_q8(const job *j, ath_pool *pool)
+{
+    if (j->N == 0 || j->M == 0)
+        return ATH_OK;
+    q8_run q = {.j = j, .panels = (j->M + ATH_Q8_0_PANEL - 1) / ATH_Q8_0_PANEL};
+    q.rows = j->N < Q8_SHORT_ROWS ? j->N : Q8_GROUP_ROWS;
+    q.g_n = (j->N + q.rows - 1) / q.rows;
+    const int64_t want = tasks_for(j, pool, q.panels * q.g_n);
+    q.pg_n = (want + q.g_n - 1) / q.g_n;
+    q.pg_n = q.pg_n < 1 ? 1 : (q.pg_n > q.panels ? q.panels : q.pg_n);
+    ath_pool_run(pool, (int32_t)(q.g_n * q.pg_n), q8_task, &q);
+    return ATH_OK;
+}
+
 /* A packed copy usable for w: the one given, if w is packed at all. */
 static const uint32_t *usable_pairs(const ath_mm_weight *mw)
 {
@@ -918,6 +967,8 @@ ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *mw, ath_t
     const ath_tensor *w = mw->w;
     job j = {.x = x, .w = w, .out = out};
     ATH_CHECK(check(x, w, out, &j.N, &j.M, &j.K));
+    if (ath_dtype_is_quant(w->dtype))
+        return run_q8(&j, pool);
 #ifdef HAVE_TILES
     j.wpk = usable_pairs(mw);
 #endif
@@ -1026,7 +1077,9 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_te
 #ifdef HAVE_TILES
         jobs[i].wpk = usable_pairs(&w[i]);
         jobs[i].kp = (jobs[i].K + 1) / 2;
-        together = together && pairs_order(x, w[i].w) && jobs[i].N < TILE_MIN_ROWS && jobs[i].M >= PANEL;
+        /* decode: bf16 weights, and Q8_0 ones on the vector path (step C11) */
+        together = together && (pairs_order(x, w[i].w) || ops_q8_vector(x, w[i].w)) && jobs[i].N < TILE_MIN_ROWS &&
+                   jobs[i].M >= PANEL;
 #else
         together = false;
 #endif
@@ -1170,17 +1223,35 @@ static void rows_range(const void *ctx, int64_t r0, int64_t r1)
         j->out[i] = ops_dot_pairs(j->x, j->w + (int64_t)j->rows[i] * j->K, j->K);
 }
 
+typedef struct {
+    const ath_tensor *x, *w;
+    const int32_t    *rows;
+    float            *out;
+} rows_q8_job;
+
+static void rows_range_q8(const void *ctx, int64_t r0, int64_t r1)
+{
+    const rows_q8_job *j = ctx;
+    for (int64_t i = r0; i < r1; i++)
+        j->out[i] = ops_q8_dot(j->x, 0, j->w, j->rows[i]);
+}
+
 ath_status ath_matmul_rows_fast(const ath_tensor *x, const ath_tensor *w, const int32_t *rows, int32_t n, float *out,
                                 ath_pool *pool)
 {
     if (!x || !w || (n && (!rows || !out)) || n < 0 || x->ndim != 2 || w->ndim != 2 || x->shape[0] != 1 ||
         x->shape[1] != w->shape[1] || !ath_tensor_is_contiguous(x) || !ath_tensor_is_contiguous(w))
         return ATH_ERR_INVALID_ARG;
-    if (x->dtype != ATH_DTYPE_BF16 || w->dtype != ATH_DTYPE_BF16)
+    if (x->dtype != ATH_DTYPE_BF16 || (w->dtype != ATH_DTYPE_BF16 && !ath_dtype_is_quant(w->dtype)))
         return ATH_ERR_TYPE;
     for (int32_t i = 0; i < n; i++)
         if (rows[i] < 0 || rows[i] >= w->shape[0])
             return ATH_ERR_RANGE;
+    if (ath_dtype_is_quant(w->dtype)) {   /* step C11: each the Q8_0 order */
+        const rows_q8_job q = {.x = x, .w = w, .rows = rows, .out = out};
+        ops_par_rows(pool, n, (double)n * (double)w->shape[1], rows_range_q8, &q);
+        return ATH_OK;
+    }
     const rows_job j = {.x = x->data, .w = w->data, .rows = rows, .K = w->shape[1], .out = out};
     ops_par_rows(pool, n, (double)n * (double)j.K, rows_range, &j);
     return ATH_OK;

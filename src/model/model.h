@@ -203,7 +203,12 @@ typedef struct ath_family ath_family;
 typedef struct {
     const ath_family *family;
     const ath_json   *config;            /* parsed config.json                         */
+    const char       *dir;               /* the checkpoint's directory, as opened      */
     ath_safetensors   ckpt;              /* mapped checkpoint; params view its memory  */
+    ath_file          cache;             /* a file of weights the family's prepare
+                                          * repacked, beside the checkpoint and mapped
+                                          * (step C11); closed by ath_model_close; its
+                                          * data NULL when there is none              */
 
     ath_param        *params;            /* global params and each layer's params, in
                                           * forward order; then the ATH_P_UNUSED ones */
@@ -433,6 +438,24 @@ ath_status ath_state_copy(ath_state *dst, const ath_state *src, const ath_model 
  * it; tools that run the model call it once after ath_model_open, tools that
  * only read it (inspect) do not. */
 ath_status ath_model_prepare(ath_model *m, ath_arena *a, ath_pool *pool);
+
+/* ---- dense weights in Q8_0 (quantize.c, step C11) ------------------------------ */
+
+/* Quantize m's dense matmul weights: every param of role MIX_IN, MIX_OUT,
+ * MLP_IN, MLP_OUT, GATE or LM_HEAD that is a bf16 [M, K] with M a multiple
+ * of 16 and K of 32, not ATH_P_UNUSED, and not ATH_P_SENSITIVE unless it is
+ * the output head, gets a copy in dt (ATH_DTYPE_Q8_0_P16 only, for now)
+ * allocated in a and quantized on the threads of pool as GGML's Q8_0
+ * (ath_q8_0_quantize); from then on the param views the copy, so the
+ * forward pass and the draft head read it. Sensitive gates, routers, norms,
+ * convolutions, embeddings and routed experts keep their dtype. Unlike
+ * ath_model_prepare this changes results (it is quantization): tools do it
+ * on request only (--weights q8_0). Call after ath_model_open and before
+ * ath_model_prepare. *n_params and *bytes (either may be NULL) get the
+ * params quantized and the bytes of their copies. ATH_ERR_UNSUPPORTED for
+ * another dt. */
+ath_status ath_model_quantize(ath_model *m, ath_arena *a, ath_pool *pool, ath_dtype dt, uint32_t *n_params,
+                              size_t *bytes);
 
 /* Run the draft head's rows d (ath_draft): its cache at their positions, and
  * the guess of the last row if d->logits (step C6). Checks the arguments as

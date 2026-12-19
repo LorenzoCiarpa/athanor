@@ -53,7 +53,11 @@ ath_status ath_embed_ref(const ath_tensor *table, const ath_tensor *ids, ath_ten
 
 /* out = x · wᵀ: out[r, m] = Σ_k x[r, k] w[m, k], summed in order of k.
  * x [..., K]; w [M, K] (the layout of the checkpoint); out [..., M] with the
- * leading dimensions of x. */
+ * leading dimensions of x. x and out are f32 or bf16; w is f32, bf16, Q8_0
+ * or Q8_0_P16 (step C11). A Q8_0 weight is summed block by block instead:
+ * per block of 32 the terms in bf16 pairs (bf16 x) or in order (f32 x),
+ * from zero, then acc = fma(scale, block sum, acc) (src/ops/matmul_q8.c);
+ * every path and both layouts give the same bits. */
 ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *out);
 
 /* The same contract and the same bits as ath_matmul_ref, faster: several
@@ -87,7 +91,16 @@ size_t ath_matmul_pack_bytes(const ath_tensor *w);
  * ATH_ERR_INVALID_ARG if w is not packed or dst is not aligned. */
 ath_status ath_matmul_pack(const ath_tensor *w, void *dst, ath_pool *pool);
 
-/* ath_matmul_fast on a weight that may be packed: the same bits. */
+/* w (bf16 or f32 [M, K], contiguous) quantized into dst, a Q8_0 or
+ * Q8_0_P16 tensor of the same shape (step C11), on the threads of pool: as
+ * GGML's quantize_row_q8_0_ref, per block of 32 d = max |x| / 127 stored as
+ * f16 and q = roundf(x / d) (0 for a block of zeros), so the bytes of a
+ * llama.cpp Q8_0 from the same values. */
+ath_status ath_q8_0_quantize(const ath_tensor *w, ath_tensor *dst, ath_pool *pool);
+
+/* ath_matmul_fast on a weight that may be packed: the same bits. A Q8_0
+ * weight (step C11) has no packed copy: Q8_0_P16 is the vector paths'
+ * layout already, and a Q8_0 weight in GGUF's layout runs in scalar code. */
 ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *w, ath_tensor *out, ath_pool *pool,
                              ath_arena *scratch);
 
@@ -357,16 +370,33 @@ ath_status ath_fp8_dequant_fast(const ath_tensor *w8, const ath_tensor *scale, i
  * of ath_matmul_ref against the dequantized weight. */
 ath_status ath_matmul_fp8_ref(const ath_tensor *x, const ath_tensor *w8, const ath_tensor *scale, int64_t block,
                               ath_tensor *out, ath_arena *scratch);
-ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const ath_tensor *scale, int64_t block,
-                               ath_tensor *out, ath_pool *pool, ath_arena *scratch);
+/* packed (step C11): NULL, or w8's copy in panels (ath_fp8_pack), which the
+ * vector path reads instead of w8 for any number of rows of x: the same
+ * bits, and w8's pages are not touched. */
+ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const void *packed, const ath_tensor *scale,
+                               int64_t block, ath_tensor *out, ath_pool *pool, ath_arena *scratch);
 
 /* n FP8 matmuls out[i] = x[i] · dequant(w8[i])ᵀ (each as ath_matmul_fp8_fast,
  * the same bits), in one run of the pool when every one is a decode shape
  * (x of at most 8 bf16 rows; M a multiple of 16; K and block of 32): a MoE
  * layer's experts at once. Its list of jobs lives in scratch. */
 ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_tensor *const *w8,
-                               const ath_tensor *const *scale, int64_t block, ath_tensor *const *out, ath_pool *pool,
-                               ath_arena *scratch);
+                               const void *const *packed, const ath_tensor *const *scale, int64_t block,
+                               ath_tensor *const *out, ath_pool *pool, ath_arena *scratch);
+
+/* An FP8 weight in panels (step C11), the layout of Q8_0_P16 without the
+ * scales: [M / 16][K / 2][16][2], value k of row i of panel b at byte
+ * 16 K b + 32 (k / 2) + 2 i + k mod 2, so that pair p of 16 rows is one
+ * 32-byte load, the operand of one VDPBF16PS, as the bf16 pairs are
+ * packed (ath_matmul_pack). Bytes of the copy (M · K), or 0 when w8 is not
+ * packed: F8_E4M3 [M, K], M a multiple of 16 and K of 32, on a CPU with
+ * AVX512_BF16. ath_fp8_pack writes it (dst aligned to 64) on the threads of
+ * pool. A family's prepare packs its experts once (src/models/qwen4). */
+size_t     ath_fp8_pack_bytes(const ath_tensor *w8);
+ath_status ath_fp8_pack(const ath_tensor *w8, void *dst, ath_pool *pool);
+/* The panels' layout, for a file that keeps them (src/models/qwen4): bump
+ * it when the layout above changes, and such files become stale. */
+#define ATH_FP8_PACK_LAYOUT 1
 
 /* The indexer of Qwen4's sparse attention, for one query (step C9):
  * scores[g] = Σ_h relu(q_h · k_g) / √D in fp32 for the n_groups complete

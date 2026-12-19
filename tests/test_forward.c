@@ -639,6 +639,90 @@ static int32_t positions_to_run(int32_t n_tokens)
     return n > 0 && n < n_tokens ? (int32_t)n : n_tokens;
 }
 
+/* Step C11: the dense weights in Q8_0 (ath_model_quantize). The golden
+ * prompts with bf16 activations, the prompt in one call then one token per
+ * call, and again all in one call: the same bits; the mean KL against the
+ * fp32 reference next to the bf16 reference's, which quantization may pass
+ * but not by much (TOL_Q8_KL_RATIO). */
+#define TOL_Q8_KL_RATIO 4.0
+
+ATH_TEST(forward_golden_q8)
+{
+    char path[ATH_PATH_MAX];
+    if (ath_path_join(path, sizeof path, golden_dir(), "manifest.json") != ATH_OK || !ath_file_exists(path))
+        ATH_SKIP("no golden data (tests/golden/README.md: run tests/golden/dump.py)");
+    if (!model_file(path, sizeof path, "config.json"))
+        ATH_SKIP("no checkpoint in $ATH_MODEL_DIR");
+#ifdef ATH_DEBUG
+    ATH_SKIP("DEBUG build: the 0.8B in Q8_0 runs in the release build");
+#endif
+    ath_arena a, scratch;
+    ath_arena_init(&a, 0);
+    ath_arena_init(&scratch, 0);
+    ath_file mf = {.fd = -1};
+    ath_safetensors g = {.shards = NULL};
+    ath_model m = {.family = NULL};
+    const ath_json *manifest = NULL;
+    ath_pool pool;
+    ATH_REQUIRE_OK(ath_path_join(path, sizeof path, golden_dir(), "manifest.json"));
+    ATH_REQUIRE_OK(ath_file_open(&mf, path));
+    ATH_REQUIRE_OK(ath_json_parse(&a, mf.data, mf.size, &manifest, NULL));
+    ATH_REQUIRE_OK(ath_path_join(path, sizeof path, golden_dir(), "golden.safetensors"));
+    ATH_REQUIRE_OK(ath_safetensors_open_file(&g, &a, path));
+    ATH_REQUIRE_OK(ath_model_open(&m, &a, model_dir()));
+    ATH_REQUIRE_OK(ath_pool_init(&pool, ath_pool_default_threads(), &a));
+    uint32_t nq = 0;
+    size_t qb = 0;
+    ATH_REQUIRE_OK(ath_model_quantize(&m, &a, &pool, ATH_DTYPE_Q8_0_P16, &nq, &qb));
+    ATH_REQUIRE_OK(ath_model_prepare(&m, &a, &pool));
+    ATH_EXPECT(nq > 0);
+    const ath_json *recs = ath_json_get(manifest, "forward");
+    const size_t n_prompts = ath_json_count(recs);
+    const int64_t V = m.vocab_size;
+    double kl = 0, ref = 0;
+    int n = 0;
+    for (size_t i = 0; i < n_prompts && i < MAX_PROMPTS; i++) {
+        prompt P;
+        ATH_REQUIRE(read_prompt(t_, ath_json_at(recs, i), &g, &a, &P));
+        float *l1 = ath_arena_alloc(&a, (size_t)P.n_tokens * (size_t)V * sizeof(float), 64);
+        float *l2 = ath_arena_alloc(&a, (size_t)P.n_tokens * (size_t)V * sizeof(float), 64);
+        float *row = ath_arena_alloc(&a, (size_t)V * sizeof(float), 64);
+        ATH_REQUIRE(l1 && l2 && row);
+        ath_state s1, s2;
+        ATH_REQUIRE_OK(ath_state_init(&s1, &m, ATH_DTYPE_BF16, P.n_tokens, &a));
+        ATH_REQUIRE_OK(ath_state_init(&s2, &m, ATH_DTYPE_BF16, P.n_tokens, &a));
+        for (int32_t p = 0; p < P.n_tokens;) {
+            const int32_t k = p == 0 ? P.n_prompt : 1;
+            ath_tensor lg = f32_tensor(l1 + (size_t)p * (size_t)V, k, V);
+            ATH_REQUIRE_OK(ath_model_forward(&m, &(ath_batch){.tokens = P.tokens + p, .n_tokens = k, .logits = &lg}, &s1,
+                                             NULL, &scratch, &pool));
+            p += k;
+        }
+        ath_tensor all = f32_tensor(l2, P.n_tokens, V);
+        ATH_REQUIRE_OK(ath_model_forward(&m, &(ath_batch){.tokens = P.tokens, .n_tokens = P.n_tokens, .logits = &all},
+                                         &s2, NULL, &scratch, &pool));
+        ATH_EXPECT(memcmp(l1, l2, (size_t)P.n_tokens * (size_t)V * sizeof(float)) == 0);
+        for (int32_t t = 0; t < P.n_tokens; t++) {
+            const char *l32 = (const char *)P.logits32->data + (size_t)t * (size_t)V * 4;
+            const char *l16 = (const char *)P.logits->data + (size_t)t * (size_t)V * 2;
+            kl += kl_row(l32, ATH_DTYPE_F32, l1 + (size_t)t * (size_t)V, V);
+            for (int64_t v = 0; v < V; v++)
+                row[v] = ath_load_f32(l16, ATH_DTYPE_BF16, v);
+            ref += kl_row(l32, ATH_DTYPE_F32, row, V);
+            n++;
+        }
+    }
+    printf("  %u dense weights in q8_0 (%.1f MB); %d positions: mean KL %.3e, bf16 reference %.3e (ratio %.2f)\n", nq,
+           (double)qb / 1e6, n, kl / n, ref / n, kl / ref);
+    ATH_EXPECT(kl <= TOL_Q8_KL_RATIO * ref);
+    ath_pool_free(&pool);
+    ath_model_close(&m);
+    ath_safetensors_close(&g);
+    ath_file_close(&mf);
+    ath_arena_free(&scratch);
+    ath_arena_free(&a);
+}
+
 ATH_TEST(forward_golden)
 {
     char path[ATH_PATH_MAX];
@@ -850,6 +934,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(forward_hooks),
     ATH_TEST_ENTRY(real_state_specs),
     ATH_TEST_ENTRY(forward_golden),
+    ATH_TEST_ENTRY(forward_golden_q8),
 };
 
 int main(int argc, char **argv)

@@ -71,6 +71,8 @@ void ath_cmd_bench_usage(FILE *out)
             "  --chunk <n>           prompt tokens per forward call (default 0: the whole prompt)\n"
             "  --threads <n>         CPU threads (default: all online CPUs)\n"
             "  --f32                 f32 activations and state (default bf16, as athanor chat)\n"
+            "  --weights q8_0        the dense matmul weights quantized to Q8_0 when the model\n"
+            "                        opens, as athanor chat --weights q8_0 (default: the checkpoint's)\n"
             "  --seed <n>            seed of the token ids (default 1)\n"
             "  --profile             also the time of each kind of op per forward call\n"
             "  --mtp                 decode speculatively with the model's draft head (multi-token\n"
@@ -91,7 +93,7 @@ typedef struct {
     int32_t     gen, reps, warmup, chunk, threads, mtp_vocab, mtp_guesses;
     double      mtp_pmin;
     uint64_t    seed;
-    bool        f32, profile, mtp;
+    bool        f32, profile, mtp, q8;
 } options;
 
 typedef struct {
@@ -433,8 +435,9 @@ static ath_status write_report(const bench *b, const options *o, const result *r
     ATH_CHECK(ath_buf_printf(j,
                              ",\n  \"workload\": {\"tokens\": \"pseudo-random ids (ath_rng, seed %llu)\", "
                              "\"batch\": 1, \"prompt_chunk\": %d, \"context\": %d, \"activations\": \"%s\", "
-                             "\"sampling\": \"greedy\", \"decode\": \"%s\", \"device\": \"cpu\"}",
+                             "\"weights\": \"%s\", \"sampling\": \"greedy\", \"decode\": \"%s\", \"device\": \"cpu\"}",
                              (unsigned long long)o->seed, o->chunk, b->st.capacity, o->f32 ? "f32" : "bf16",
+                             o->q8 ? "dense matmul weights in Q8_0 (--weights q8_0)" : "the checkpoint's",
                              b->spec ? "speculative with the draft head (--mtp): the guess verified in one pass "
                                        "with the next token, ath_sample_ref"
                                      : "one forward call per token, ath_sample_ref"));
@@ -536,6 +539,8 @@ static int parse(int argc, char **argv, options *o)
             o->seed = (uint64_t)x;
         else if (!strcmp(a, "--json") && v)
             o->json = v;
+        else if (!strcmp(a, "--weights") && v && (!strcmp(v, "q8_0") || !strcmp(v, "bf16")))
+            o->q8 = !strcmp(v, "q8_0");
         else if (!strcmp(a, "--f32"))
             o->f32 = true, takes = false;
         else if (!strcmp(a, "--profile"))
@@ -591,6 +596,10 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
         st = ath_pool_init(&b.pool, o.threads ? o.threads : ath_pool_default_threads(), a);
         b.pool_open = st == ATH_OK;
     }
+    uint32_t n_q8 = 0;
+    size_t q8_bytes = 0;
+    if (st == ATH_OK && o.q8)   /* before prepare, which packs only what stays bf16 */
+        st = ath_model_quantize(&b.m, a, &b.pool, ATH_DTYPE_Q8_0_P16, &n_q8, &q8_bytes);
     if (st == ATH_OK)
         st = ath_model_prepare(&b.m, a, &b.pool);
     if (st == ATH_OK)
@@ -626,6 +635,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
                "warm-up%s\n",
                b.m.family->name, ath_pool_threads(&b.pool), o.f32 ? "f32" : "bf16", (long long)ctx, o.reps,
                o.warmup, b.spec ? ", decode speculative with the draft head (--mtp)" : "");
+    if (st == ATH_OK && o.q8)
+        printf("%u dense weights in q8_0 (%.2f GB)\n", n_q8, (double)q8_bytes / 1e9);
     if (st == ATH_OK && b.spec && b.sp.head_rows)
         printf("the guess over ids [0, %d) and those of the sequence\n", b.sp.head_rows);
     for (int32_t i = 0; st == ATH_OK && i < o.n_prompts; i++) {

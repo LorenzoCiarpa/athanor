@@ -6,7 +6,9 @@
 #include <stdlib.h>
 
 #if defined(__x86_64__) && defined(__GNUC__)
-/* 0: AVX-512, 1: FMA, 2: AVX-512 with BF16 (each asked once: the same answer every time) */
+/* 0: AVX-512, 1: FMA, 2: AVX-512 with BF16 and BW (every CPU with BF16 has BW;
+ * the bf16 kernels use its 16-bit permutes, step C11), each asked once: the
+ * same answer every time */
 static bool cpu_has(int which)
 {
     static atomic_int cache[3] = {-1, -1, -1};
@@ -14,7 +16,8 @@ static bool cpu_has(int which)
     if (a < 0) {
         const bool avx512 = __builtin_cpu_supports("avx512f") && !getenv("ATH_NO_AVX512");
         a = which == 0 ? avx512 : which == 1 ? __builtin_cpu_supports("fma")
-                                             : avx512 && __builtin_cpu_supports("avx512bf16");
+                                             : avx512 && __builtin_cpu_supports("avx512bf16") &&
+                                                   __builtin_cpu_supports("avx512bw");
         atomic_store_explicit(&cache[which], a, memory_order_relaxed);
     }
     return a;

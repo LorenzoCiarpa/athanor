@@ -176,8 +176,8 @@ static ath_status bind_gated_deltanet(binder *b, int32_t l, ath_qwen4_layer *L)
     const int64_t value = (int64_t)c->lin_v_heads * c->lin_v_dim, conv = 2 * key + value;
     ATH_CHECK(bind(b, l, "linear_attn.in_proj_qkv.weight", S2(conv, h), ATH_ROLE_MIX_IN, 0, &L->qkv_proj));
     ATH_CHECK(bind(b, l, "linear_attn.in_proj_z.weight", S2(value, h), ATH_ROLE_MIX_IN, 0, &L->z_proj));
-    ATH_CHECK(bind(b, l, "linear_attn.in_proj_a.weight", S2(c->lin_v_heads, h), ATH_ROLE_GATE, 0, &L->a_proj));
-    ATH_CHECK(bind(b, l, "linear_attn.in_proj_b.weight", S2(c->lin_v_heads, h), ATH_ROLE_GATE, 0, &L->b_proj));
+    ATH_CHECK(bind(b, l, "linear_attn.in_proj_a.weight", S2(c->lin_v_heads, h), ATH_ROLE_GATE, SENS, &L->a_proj));
+    ATH_CHECK(bind(b, l, "linear_attn.in_proj_b.weight", S2(c->lin_v_heads, h), ATH_ROLE_GATE, SENS, &L->b_proj));
     ATH_CHECK(bind(b, l, "linear_attn.conv1d.weight", S3(conv, 1, c->conv_kernel), ATH_ROLE_CONV, 0, &L->conv));
     ATH_CHECK(bind(b, l, "linear_attn.A_log", S1(c->lin_v_heads), ATH_ROLE_OTHER, 0, &L->a_log));
     ATH_CHECK(bind(b, l, "linear_attn.dt_bias", S1(c->lin_v_heads), ATH_ROLE_OTHER, 0, &L->dt_bias));
@@ -206,7 +206,7 @@ static ath_status bind_moe(binder *b, int32_t l, ath_qwen4_layer *L, ath_arena *
 {
     const ath_qwen4_config *c = b->c;
     const int64_t h = c->hidden, ie = c->expert_inter, is = c->shared_inter, E = c->n_experts;
-    ATH_CHECK(bind(b, l, "mlp.gate.weight", S2(E, h), ATH_ROLE_ROUTER, 0, &L->router));
+    ATH_CHECK(bind(b, l, "mlp.gate.weight", S2(E, h), ATH_ROLE_ROUTER, SENS, &L->router));
     L->gate_proj = ath_arena_zalloc(a, (size_t)E * sizeof *L->gate_proj, _Alignof(ath_qwen4_w));
     L->up_proj = ath_arena_zalloc(a, (size_t)E * sizeof *L->up_proj, _Alignof(ath_qwen4_w));
     L->down_proj = ath_arena_zalloc(a, (size_t)E * sizeof *L->down_proj, _Alignof(ath_qwen4_w));
@@ -233,7 +233,7 @@ static ath_status bind_moe(binder *b, int32_t l, ath_qwen4_layer *L, ath_arena *
     ATH_CHECK(bind(b, l, "mlp.shared_expert.up_proj.weight", S2(is, h), ATH_ROLE_MLP_IN, SHARED, &L->shared_up_proj));
     ATH_CHECK(bind(b, l, "mlp.shared_expert.down_proj.weight", S2(h, is), ATH_ROLE_MLP_OUT, SHARED | RESID,
                    &L->shared_down_proj));
-    return bind(b, l, "mlp.shared_expert_gate.weight", S2(1, h), ATH_ROLE_GATE, SHARED, &L->shared_gate);
+    return bind(b, l, "mlp.shared_expert_gate.weight", S2(1, h), ATH_ROLE_GATE, SHARED | SENS, &L->shared_gate);
 }
 
 /* ---- n-gram embeddings (contract, N-gram embeddings) ------------------------------- */

@@ -217,12 +217,40 @@ ath_status ath_matmul_fp8_ref(const ath_tensor *x, const ath_tensor *w8, const a
 typedef struct {
     const ath_tensor *x, *w8, *scale, *out;
     int64_t           block, N, M, K;
+    const uint8_t    *wp;   /* w8 in panels (ath_fp8_pack, step C11), or NULL */
 } fp8j;
 
 #ifdef OPS_HAVE_AVX512
-enum { PF = 256 };   /* prefetch distance along a weight row, bytes */
-
+/* The 128 bf16 values a block of scale s gives the magnitudes 0 … 127 of
+ * e4m3, (fp8 → f32) × s rounded to nearest even as the kernel rounded each
+ * weight until step C11: entries 32 t … 32 t + 31 in lut[t]. */
 __attribute__((target("avx512f,avx512bf16")))
+static void fp8_lut(__m512 s, __m512i lut[4])
+{
+    _Alignas(64) uint8_t mag[128];
+    for (int i = 0; i < 128; i++)
+        mag[i] = (uint8_t)i;
+    for (int t = 0; t < 4; t++) {
+        const __m512 lo = _mm512_mul_ps(f8x16(mag + 32 * t), s), hi = _mm512_mul_ps(f8x16(mag + 32 * t + 16), s);
+        lut[t] = (__m512i)_mm512_cvtne2ps_pbh(hi, lo);
+    }
+}
+
+/* 32 e4m3 weights of one scale block as bf16, from its table: the
+ * magnitude's entry (two 64-entry permutes, the seventh bit picks one), the
+ * sign set. Rounding to nearest even is symmetric, so the bits of
+ * bf16((fp8 → f32) × s) for either sign. */
+__attribute__((target("avx512f,avx512bw"), always_inline))
+static inline __m512i fp8x32_lut(const uint8_t *p, const __m512i lut[4])
+{
+    const __m512i idx = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)p));
+    const __m512i lo = _mm512_permutex2var_epi16(lut[0], idx, lut[1]);
+    const __m512i hi = _mm512_permutex2var_epi16(lut[2], idx, lut[3]);
+    const __m512i v = _mm512_mask_blend_epi16(_mm512_test_epi16_mask(idx, _mm512_set1_epi16(0x40)), lo, hi);
+    return _mm512_or_si512(v, _mm512_and_si512(_mm512_slli_epi16(idx, 8), _mm512_set1_epi16((short)0x8000)));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512bf16")))
 static void fp8_rows(const void *ctx, int64_t b0, int64_t b1)
 {
     const fp8j *j = ctx;
@@ -233,21 +261,23 @@ static void fp8_rows(const void *ctx, int64_t b0, int64_t b1)
         const int64_t m0 = b * 16;
         /* the block's 16 rows share one row of scales (block % 16 == 0) */
         const int64_t srow = (m0 / B) * SK;
-        __m512 acc[8], s = _mm512_setzero_ps();
+        __m512 acc[8];
+        __m512i lut[4];
         for (int64_t r = 0; r < N; r++)
             acc[r] = _mm512_setzero_ps();
+        /* the next block (16 K bytes, contiguous), 8 lines per step of 32
+         * columns: one sequential stream ahead of the 16 rows read now */
+        const char *next = m0 + 16 < M ? (const char *)(wall + (m0 + 16) * K) : NULL;
         for (int64_t k0 = 0; k0 < K; k0 += 32) {
-            if (k0 % B == 0)
-                s = _mm512_set1_ps(ld(j->scale, srow + k0 / B));
+            if (k0 % B == 0)   /* step C11: a table per scale block, not a multiply per weight */
+                fp8_lut(_mm512_set1_ps(ld(j->scale, srow + k0 / B)), lut);
+            if (next)
+                for (int l = 0; l < 8; l++)
+                    _mm_prefetch(next + (k0 / 32 * 8 + l) * 64, _MM_HINT_T0);
             __m512 v[16];
             const uint8_t *w = wall + m0 * K + k0;
-            for (int i = 0; i < 16; i++, w += K) {
-                /* 16 rows K bytes apart: each row's line PF bytes ahead */
-                if ((k0 & 63) == 0 && k0 + PF < K)
-                    _mm_prefetch((const char *)w + PF, _MM_HINT_T0);
-                const __m512 lo = _mm512_mul_ps(f8x16(w), s), hi = _mm512_mul_ps(f8x16(w + 16), s);
-                v[i] = _mm512_castsi512_ps((__m512i)_mm512_cvtne2ps_pbh(hi, lo));
-            }
+            for (int i = 0; i < 16; i++, w += K)
+                v[i] = _mm512_castsi512_ps(fp8x32_lut(w, lut));
             ops_transpose16(v);
             for (int q = 0; q < 16; q++)
                 for (int64_t r = 0; r < N; r++) {
@@ -260,15 +290,138 @@ static void fp8_rows(const void *ctx, int64_t b0, int64_t b1)
             ops_store16(j->out, r * M + m0, acc[r]);
     }
 }
+
+/* The same products on w8 in panels (step C11): pair p of 16 rows is one
+ * 32-byte load, so no transpose; 12 rows of x per pass over a panel (any
+ * number of rows: decode and prompts alike). Each output is still one chain
+ * of VDPBF16PS over the pairs in order: the bits of fp8_rows. */
+enum { FR = 12 };
+
+__attribute__((target("avx512f,avx512bw,avx512bf16"), always_inline))
+static inline void fp8_panel(const fp8j *j, int64_t r0, const int R, int64_t b, const uint8_t *next)
+{
+    const int64_t K = j->K, M = j->M, SK = j->scale->shape[1], B = j->block;
+    const uint16_t *x = (const uint16_t *)j->x->data + r0 * K;
+    const uint8_t *pw = j->wp + b * 16 * K;
+    const int64_t srow = (b * 16 / B) * SK;
+    __m512 acc[FR];
+    __m512i lut[4];
+#pragma GCC unroll 12
+    for (int r = 0; r < R; r++)
+        acc[r] = _mm512_setzero_ps();
+    for (int64_t k0 = 0; k0 < K; k0 += 32) {
+        if (k0 % B == 0)
+            fp8_lut(_mm512_set1_ps(ld(j->scale, srow + k0 / B)), lut);
+        const uint8_t *c = pw + 16 * k0;   /* columns k0 … k0 + 31 of the 16 rows: 512 bytes */
+        if (next)
+            for (int l = 0; l < 8; l++)
+                _mm_prefetch((const char *)next + 16 * k0 + 64 * l, _MM_HINT_T0);
+#pragma GCC unroll 16
+        for (int p = 0; p < 16; p++) {
+            const __m512bh wv = (__m512bh)fp8x32_lut(c + 32 * p, lut);
+#pragma GCC unroll 12
+            for (int r = 0; r < R; r++) {
+                uint32_t xq;
+                memcpy(&xq, x + r * K + k0 + 2 * p, sizeof xq);
+                acc[r] = _mm512_dpbf16_ps(acc[r], wv, (__m512bh)_mm512_set1_epi32((int)xq));
+            }
+        }
+    }
+#pragma GCC unroll 12
+    for (int r = 0; r < R; r++)
+        ops_store16(j->out, (r0 + r) * M + b * 16, acc[r]);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512bf16")))
+static void fp8_panel_any(const fp8j *j, int64_t r0, int R, int64_t b, const uint8_t *next)
+{
+    switch (R) {
+#define FP8_CASE(n) \
+    case n: fp8_panel(j, r0, n, b, next); break;
+    FP8_CASE(1) FP8_CASE(2) FP8_CASE(3) FP8_CASE(4) FP8_CASE(5) FP8_CASE(6)
+    FP8_CASE(7) FP8_CASE(8) FP8_CASE(9) FP8_CASE(10) FP8_CASE(11) FP8_CASE(12)
+#undef FP8_CASE
+    default: break;
+    }
+}
+
+/* Panels b0 … b1 − 1, every row of x in passes of FR; the next panel is
+ * fetched during the first pass over this one. */
+static void fp8_panels(const void *ctx, int64_t b0, int64_t b1)
+{
+    const fp8j *j = ctx;
+    for (int64_t b = b0; b < b1; b++) {
+        const uint8_t *next = b + 1 < j->M / 16 ? j->wp + (b + 1) * 16 * j->K : NULL;
+        for (int64_t r = 0; r < j->N; r += FR)
+            fp8_panel_any(j, r, j->N - r < FR ? (int)(j->N - r) : FR, b, r == 0 ? next : NULL);
+    }
+}
+
+/* A job's blocks of 16 rows on the path its layout takes. */
+static void fp8_blocks(const fp8j *j, int64_t b0, int64_t b1)
+{
+    if (j->wp)
+        fp8_panels(j, b0, b1);
+    else
+        fp8_rows(j, b0, b1);
+}
 #endif
 
-ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const ath_tensor *scale, int64_t block,
-                               ath_tensor *out, ath_pool *pool, ath_arena *scratch)
+/* ---- FP8 weights in panels (step C11) ------------------------------------------- */
+
+size_t ath_fp8_pack_bytes(const ath_tensor *w8)
 {
 #ifdef OPS_HAVE_AVX512
+    if (!w8 || w8->dtype != ATH_DTYPE_F8_E4M3 || w8->ndim != 2 || !ath_tensor_is_contiguous(w8) ||
+        w8->shape[0] < 16 || w8->shape[0] % 16 || w8->shape[1] < 32 || w8->shape[1] % 32 || !ops_avx512_bf16())
+        return 0;
+    return (size_t)(w8->shape[0] * w8->shape[1]);
+#else
+    (void)w8;
+    return 0;
+#endif
+}
+
+typedef struct {
+    const uint8_t *src;
+    uint8_t       *dst;
+    int64_t        K;
+} pack8j;
+
+/* Panel b: value k of row i at byte 32 (k / 2) + 2 i + k mod 2 of the panel. */
+static void pack8_panels(const void *ctx, int64_t b0, int64_t b1)
+{
+    const pack8j *j = ctx;
+    const int64_t K = j->K;
+    for (int64_t b = b0; b < b1; b++) {
+        const uint8_t *src = j->src + b * 16 * K;
+        uint8_t *dst = j->dst + b * 16 * K;
+        for (int i = 0; i < 16; i++)
+            for (int64_t k = 0; k < K; k += 2) {
+                dst[16 * k + 2 * i] = src[i * K + k];
+                dst[16 * k + 2 * i + 1] = src[i * K + k + 1];
+            }
+    }
+}
+
+ath_status ath_fp8_pack(const ath_tensor *w8, void *dst, ath_pool *pool)
+{
+    if (!ath_fp8_pack_bytes(w8) || !dst || (uintptr_t)dst % 64)
+        return ops_fail(ATH_ERR_INVALID_ARG, "fp8_pack", "w8 is not packed (F8_E4M3 [M, K], M a multiple of 16, K "
+                                                         "of 32, AVX512_BF16) or dst is not aligned to 64 bytes");
+    const pack8j j = {.src = w8->data, .dst = dst, .K = w8->shape[1]};
+    ops_par_rows(pool, w8->shape[0] / 16, (double)ath_tensor_nbytes(w8), pack8_panels, &j);
+    return ATH_OK;
+}
+
+ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const void *packed, const ath_tensor *scale,
+                               int64_t block, ath_tensor *out, ath_pool *pool, ath_arena *scratch)
+{
+#ifdef OPS_HAVE_AVX512
+    const bool pk = packed && ath_fp8_pack_bytes(w8);
     if (ops_avx512_bf16() && x && w8 && out && x->dtype == ATH_DTYPE_BF16 && x->ndim == 2 && w8->ndim == 2 &&
-        x->shape[0] <= 8 && w8->shape[0] % 16 == 0 && w8->shape[1] % 32 == 0 && block % 32 == 0 &&
-        x->shape[1] == w8->shape[1]) {
+        (x->shape[0] <= 8 || pk) && w8->shape[0] % 16 == 0 && w8->shape[1] % 32 == 0 && block % 32 == 0 &&
+        block % 16 == 0 && x->shape[1] == w8->shape[1]) {
         static const char op[] = "matmul_fp8";
         ATH_CHECK(ops_tensor(w8, ATH_DTYPE_F8_E4M3, op, "w"));
         ATH_CHECK(ops_float(scale, op, "scale"));
@@ -278,8 +431,8 @@ ath_status ath_matmul_fp8_fast(const ath_tensor *x, const ath_tensor *w8, const 
             scale->shape[1] != (w8->shape[1] + block - 1) / block || out->ndim != 2 || out->shape[0] != x->shape[0] ||
             out->shape[1] != w8->shape[0])
             return ops_fail(ATH_ERR_INVALID_ARG, op, "scale [M / block, K / block], out [N, M]");
-        const fp8j j = {x, w8, scale, out, block, x->shape[0], w8->shape[0], w8->shape[1]};
-        ops_par_rows(pool, j.M / 16, 2.0 * (double)j.N * (double)j.M * (double)j.K, fp8_rows, &j);
+        const fp8j j = {x, w8, scale, out, block, x->shape[0], w8->shape[0], w8->shape[1], pk ? packed : NULL};
+        ops_par_rows(pool, j.M / 16, 2.0 * (double)j.N * (double)j.M * (double)j.K, pk ? fp8_panels : fp8_rows, &j);
         return ATH_OK;
     }
 #endif
@@ -385,7 +538,7 @@ static void fp8_many_rows(const void *ctx, int64_t b0, int64_t b1)
         const int64_t nb = mj->jobs[i].M / 16;
         if (b0 < base + nb) {
             const int64_t e = b1 < base + nb ? b1 : base + nb;
-            fp8_rows(&mj->jobs[i], b0 - base, e - base);
+            fp8_blocks(&mj->jobs[i], b0 - base, e - base);
             b0 = e;
         }
         base += nb;
@@ -394,15 +547,16 @@ static void fp8_many_rows(const void *ctx, int64_t b0, int64_t b1)
 #endif
 
 ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_tensor *const *w8,
-                               const ath_tensor *const *scale, int64_t block, ath_tensor *const *out, ath_pool *pool,
-                               ath_arena *scratch)
+                               const void *const *packed, const ath_tensor *const *scale, int64_t block,
+                               ath_tensor *const *out, ath_pool *pool, ath_arena *scratch)
 {
     if (n < 0 || (n && (!x || !w8 || !scale || !out)))
         return ops_fail(ATH_ERR_INVALID_ARG, "matmul_fp8", "n matmuls: x, w, scale and out arrays");
 #ifdef OPS_HAVE_AVX512
     bool fused = ops_avx512_bf16() && block % 32 == 0;
     for (int32_t i = 0; fused && i < n; i++)
-        fused = x[i]->dtype == ATH_DTYPE_BF16 && x[i]->ndim == 2 && w8[i]->ndim == 2 && x[i]->shape[0] <= 8 &&
+        fused = x[i]->dtype == ATH_DTYPE_BF16 && x[i]->ndim == 2 && w8[i]->ndim == 2 &&
+                (x[i]->shape[0] <= 8 || (packed && packed[i] && ath_fp8_pack_bytes(w8[i]))) &&
                 w8[i]->shape[0] % 16 == 0 && w8[i]->shape[1] % 32 == 0 && x[i]->shape[1] == w8[i]->shape[1];
     if (fused && n > 0) {
         if (!scratch)
@@ -423,7 +577,8 @@ ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_
                 scale[i]->shape[1] != (w8[i]->shape[1] + block - 1) / block || out[i]->ndim != 2 ||
                 out[i]->shape[0] != x[i]->shape[0] || out[i]->shape[1] != w8[i]->shape[0])
                 return ops_fail(ATH_ERR_INVALID_ARG, op, "scale [M / block, K / block], out [N, M]");
-            jobs[i] = (fp8j){x[i], w8[i], scale[i], out[i], block, x[i]->shape[0], w8[i]->shape[0], w8[i]->shape[1]};
+            const uint8_t *pk = packed && packed[i] && ath_fp8_pack_bytes(w8[i]) ? packed[i] : NULL;
+            jobs[i] = (fp8j){x[i], w8[i], scale[i], out[i], block, x[i]->shape[0], w8[i]->shape[0], w8[i]->shape[1], pk};
             blocks += jobs[i].M / 16;
             work += 2.0 * (double)jobs[i].N * (double)jobs[i].M * (double)jobs[i].K;
         }
@@ -434,6 +589,6 @@ ath_status ath_matmul_fp8_many(int32_t n, const ath_tensor *const *x, const ath_
     }
 #endif
     for (int32_t i = 0; i < n; i++)
-        ATH_CHECK(ath_matmul_fp8_fast(x[i], w8[i], scale[i], block, out[i], pool, scratch));
+        ATH_CHECK(ath_matmul_fp8_fast(x[i], w8[i], packed ? packed[i] : NULL, scale[i], block, out[i], pool, scratch));
     return ATH_OK;
 }

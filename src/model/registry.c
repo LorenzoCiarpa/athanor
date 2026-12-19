@@ -191,6 +191,10 @@ static ath_status check_coverage(ath_model *m, ath_arena *a)
 ath_status ath_model_open(ath_model *m, ath_arena *a, const char *dir)
 {
     memset(m, 0, sizeof *m);
+    m->cache.fd = -1;
+    m->dir = ath_arena_strndup(a, dir, strlen(dir));
+    if (!m->dir)
+        return ATH_ERR_NOMEM;
     ATH_CHECK(load_config(a, dir, &m->config));
     m->family = find_family(m->config);
     if (!m->family) {
@@ -206,11 +210,14 @@ ath_status ath_model_open(ath_model *m, ath_arena *a, const char *dir)
     if (s != ATH_OK) {
         ath_safetensors_close(&m->ckpt);
         memset(m, 0, sizeof *m);
+        m->cache.fd = -1;
     }
     return s;
 }
 
 void ath_model_close(ath_model *m)
 {
+    if (m->cache.data)   /* a model never opened has fd 0 here: not ours to close */
+        ath_file_close(&m->cache);
     ath_safetensors_close(&m->ckpt);
 }

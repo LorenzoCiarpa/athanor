@@ -98,28 +98,164 @@ static ath_status load(ath_model *m, ath_arena *a)
     return declare_states(m, a, q);
 }
 
+/* ---- the experts in panels, in a file (step C11) ---------------------------- */
+
+/* The routed experts' FP8 weights in panels (ath_fp8_pack): their kernel
+ * then reads pair p of 16 rows in one load, with no transposes, for a token
+ * and for a prompt alike. They are 32 GB for Qwen4-35B-A3B, so they live in
+ * a file beside the checkpoint, written the first time and mapped from then
+ * on, not in the process's memory: the kernel can drop the pages of a
+ * mapped file under pressure and read them again, as the checkpoint's,
+ * while a copy in anonymous memory could only go to swap (on a 64 GB
+ * machine the copy and the checkpoint's pages passing through the cache
+ * filled it). The file: a header page, then the panels of each packed
+ * weight in param order. The header records the checkpoint's identity and
+ * the panels' layout; a file that does not match is written again. */
+#define PANELS_FILE "athanor-experts-p16.bin"
+enum { PANELS_DATA = 4096, PANELS_BATCH = 64 << 20 };
+
+typedef struct {
+    char     magic[8];      /* "ath-p16"                                  */
+    uint32_t layout;        /* ATH_FP8_PACK_LAYOUT                        */
+    uint32_t n_weights;
+    uint64_t data_bytes;
+    uint64_t stamp;         /* ath_safetensors_stamp of the checkpoint    */
+} panels_header;
+
+/* The bytes of p's panels, 0 when it is not a routed expert's FP8 weight
+ * that can be packed. */
+static size_t panel_bytes(const ath_param *p)
+{
+    const bool expert = !(p->flags & ATH_P_UNUSED) &&
+                        (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT || p->expert >= 0);
+    return expert && p->t.dtype == ATH_DTYPE_F8_E4M3 ? ath_fp8_pack_bytes(&p->t) : 0;
+}
+
+static bool panels_match(const ath_file *f, const panels_header *h)
+{
+    return f->data && f->size == PANELS_DATA + h->data_bytes && memcmp(f->data, h, sizeof *h) == 0;
+}
+
+/* Write the file: each weight read from the checkpoint once (its pages then
+ * dropped from the cache), packed into a batch, the batch appended. */
+static ath_status panels_write(const ath_model *m, ath_pool *pool, const char *path, const panels_header *h)
+{
+    size_t cap = PANELS_BATCH;
+    for (uint32_t i = 0; i < m->n_params; i++)
+        cap = panel_bytes(&m->params[i]) > cap ? panel_bytes(&m->params[i]) : cap;
+    ath_arena tmp;
+    ath_arena_init(&tmp, 0);
+    uint8_t *buf = ath_arena_alloc(&tmp, cap, 64);
+    ath_file_out o = {.fd = -1};
+    ath_status s = buf ? ath_file_out_open(&o, path) : ATH_ERR_NOMEM;
+    if (s == ATH_OK) {   /* the header page */
+        memset(buf, 0, PANELS_DATA);
+        memcpy(buf, h, sizeof *h);
+    }
+    size_t used = PANELS_DATA;
+    for (uint32_t i = 0; s == ATH_OK && i < m->n_params; i++) {
+        const ath_param *p = &m->params[i];
+        const size_t n = panel_bytes(p);
+        if (!n)
+            continue;
+        if (used + n > cap) {
+            s = ath_file_out_write(&o, buf, used);
+            used = 0;
+        }
+        ath_safetensors_populate(&m->ckpt, &p->t);   /* its reads in one go */
+        if (s == ATH_OK)
+            s = ath_fp8_pack(&p->t, buf + used, pool);
+        ath_safetensors_release(&m->ckpt, &p->t);
+        used += n;
+    }
+    if (s == ATH_OK && used)
+        s = ath_file_out_write(&o, buf, used);
+    if (s == ATH_OK)
+        s = ath_file_out_commit(&o);
+    else
+        ath_file_out_abort(&o);
+    ath_arena_free(&tmp);
+    return s;
+}
+
+/* packed8[i] for each routed expert's FP8 weight: its panels in the file,
+ * mapped (m->cache) and its pages read now (as the checkpoint's experts
+ * were, step C9). Nothing when there is no weight to pack, or when the file
+ * can be neither read nor written (a read-only directory, a full disk):
+ * then the experts are read from the checkpoint, a warning says so. */
+static ath_status experts_in_panels(ath_model *m, ath_pool *pool, const uint8_t **packed8)
+{
+    panels_header h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, "ath-p16", 8);
+    h.layout = ATH_FP8_PACK_LAYOUT;
+    h.stamp = ath_safetensors_stamp(&m->ckpt);
+    for (uint32_t i = 0; i < m->n_params; i++) {
+        const size_t n = panel_bytes(&m->params[i]);
+        h.n_weights += n > 0;
+        h.data_bytes += n;
+    }
+    if (!h.n_weights || m->cache.data)
+        return ATH_OK;
+    char path[ATH_PATH_MAX];
+    ATH_CHECK(ath_path_join(path, sizeof path, m->dir, PANELS_FILE));
+    if (ath_file_exists(path) && ath_file_open(&m->cache, path) == ATH_OK && !panels_match(&m->cache, &h)) {
+        ath_log(ATH_LOG_INFO, "qwen4: %s is from another checkpoint or layout: written again", path);
+        ath_file_close(&m->cache);
+    }
+    if (!m->cache.data) {
+        const double t0 = ath_clock_s();
+        ath_log(ATH_LOG_INFO, "qwen4: the experts in panels, written once to %s (%.1f GB)", path,
+                (double)(PANELS_DATA + h.data_bytes) / 1e9);
+        ath_status s = panels_write(m, pool, path, &h);
+        if (s == ATH_OK)
+            s = ath_file_open(&m->cache, path);
+        if (s != ATH_OK || !panels_match(&m->cache, &h)) {
+            ath_log(ATH_LOG_WARN, "qwen4: no file of panels at %s: the experts are read from the checkpoint", path);
+            ath_file_close(&m->cache);
+            return ATH_OK;
+        }
+        ath_log(ATH_LOG_INFO, "qwen4: %u experts' weights in panels in %.1f s", h.n_weights, ath_clock_s() - t0);
+    }
+    const uint8_t *d = (const uint8_t *)m->cache.data + PANELS_DATA;
+    ath_file_populate(&m->cache, d, h.data_bytes);
+    for (uint32_t i = 0; i < m->n_params; i++) {
+        const size_t n = panel_bytes(&m->params[i]);
+        if (n)
+            packed8[i] = d, d += n;
+    }
+    return ATH_OK;
+}
+
 /* Every bf16 matmul weight packed once (as Qwen3.5's, step C4): decode then
  * reads each panel of 16 outputs as one stream, and a prompt skips packing
- * them on every call. About 4.6 GB for Qwen4-35B-A3B; the checkpoint's pages
- * of the packed weights are released. The routed experts are FP8 and stay
- * where they are, their pages mapped now (32 GB): otherwise a decoded token
- * faults in about a quarter of a million of them the first time each is
- * touched. */
+ * them on every call. About 4.6 GB for Qwen4-35B-A3B (less when the dense
+ * weights are in Q8_0, ath_model_quantize: those are in panels already).
+ * The routed experts in panels, from their file (step C11, above). The
+ * checkpoint's pages of a packed weight are released. Where the experts are
+ * not in panels (no AVX512_BF16, no file) they stay in the checkpoint, their
+ * pages mapped now: otherwise a decoded token faults in about a quarter of
+ * a million of them the first time each is touched. */
 ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
 {
     ath_qwen4_model *q = m->family_data;
     if (q->packed)
         return ATH_OK;
     const uint32_t **packed = ath_arena_zalloc(a, (size_t)m->n_params * sizeof *packed, _Alignof(void *));
-    if (!packed)
+    const uint8_t **packed8 = ath_arena_zalloc(a, (size_t)m->n_params * sizeof *packed8, _Alignof(void *));
+    if (!packed || !packed8)
         return ATH_ERR_NOMEM;
+    ATH_CHECK(experts_in_panels(m, pool, packed8));
     for (uint32_t i = 0; i < m->n_params; i++) {
         const ath_param *p = &m->params[i];
         const bool matmul = p->role == ATH_ROLE_MIX_IN || p->role == ATH_ROLE_MIX_OUT || p->role == ATH_ROLE_MLP_IN ||
                             p->role == ATH_ROLE_MLP_OUT || p->role == ATH_ROLE_GATE || p->role == ATH_ROLE_ROUTER ||
                             p->role == ATH_ROLE_LM_HEAD;
-        if (!(p->flags & ATH_P_UNUSED) && (p->t.dtype == ATH_DTYPE_F8_E4M3 || (p->flags & ATH_P_SCALE)) &&
-            (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT || p->expert >= 0))
+        const bool expert = !(p->flags & ATH_P_UNUSED) && (p->role == ATH_ROLE_EXPERT_IN ||
+                                                           p->role == ATH_ROLE_EXPERT_OUT || p->expert >= 0);
+        if (packed8[i])   /* read from the file of panels */
+            continue;
+        if (expert && (p->t.dtype == ATH_DTYPE_F8_E4M3 || (p->flags & ATH_P_SCALE)))
             ath_safetensors_populate(&m->ckpt, &p->t);
         const size_t n = matmul && !(p->flags & (ATH_P_UNUSED | ATH_P_SCALE)) ? ath_matmul_pack_bytes(&p->t) : 0;
         if (!n)
@@ -132,6 +268,7 @@ ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
         ath_safetensors_release(&m->ckpt, &p->t);
     }
     q->packed = packed;
+    q->packed8 = packed8;
     /* each injection weight ([hc_count, ·], a few rows) padded to 16 rows
      * and packed: hc_pre computes it with down in one call, its outputs in
      * the vector kernel's lanes (the same bits as one at a time) */

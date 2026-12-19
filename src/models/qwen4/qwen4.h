@@ -121,6 +121,10 @@ typedef struct {
     /* [n_params], after prepare: the packed copy (ath_matmul_pack) of each
      * bf16 matmul weight, NULL for the others; NULL before */
     const uint32_t  **packed;
+    /* [n_params], after prepare: each routed expert's FP8 weight in panels
+     * (ath_fp8_pack, step C11), or NULL; the checkpoint's pages of a packed
+     * weight are released, and only the panels are read */
+    const uint8_t   **packed8;
 } ath_qwen4_model;
 
 /* config.c */

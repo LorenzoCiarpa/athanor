@@ -61,6 +61,9 @@ void ath_cmd_chat_usage(FILE *out)
             "  --ctx <n>            context length in tokens (default 8192)\n"
             "  --threads <n>        CPU threads (default: all)\n"
             "  --f32                f32 activations instead of bf16 (slower)\n"
+            "  --weights q8_0       the dense matmul weights (token mixers, shared expert or MLP,\n"
+            "                       output head) quantized to Q8_0 when the model opens: faster\n"
+            "                       decode, slightly different numbers (default: as the checkpoint)\n"
             "  --stats              print prompt and decode speed after each answer (stderr)\n"
             "  --mtp                decode speculatively with the model's draft head (multi-token\n"
             "                       prediction): the same tokens, faster\n"
@@ -74,7 +77,7 @@ void ath_cmd_chat_usage(FILE *out)
 
 typedef struct {
     const char  *dir, *prompt, *system, *tools_file;
-    bool         think, f32, stats, mtp;
+    bool         think, f32, stats, mtp, q8;
     ath_sampler  sampler;
     bool         temp_set, top_p_set;
     uint64_t     seed;
@@ -491,6 +494,7 @@ static int parse_options(options *o, int argc, char **argv)
         else if (!strcmp(a, "--max-tokens") && num(v, 1, 1e9, &x)) o->max_tokens = (int32_t)x;
         else if (!strcmp(a, "--ctx") && num(v, 16, 1 << 24, &x)) o->ctx = (int32_t)x;
         else if (!strcmp(a, "--threads") && num(v, 1, 4096, &x)) o->threads = (int32_t)x;
+        else if (!strcmp(a, "--weights") && v && (!strcmp(v, "q8_0") || !strcmp(v, "bf16"))) o->q8 = !strcmp(v, "q8_0");
         else if (!strcmp(a, "--mtp-vocab") && num(v, 0, 1 << 30, &x)) o->mtp_vocab = (int32_t)x;
         else if (!strcmp(a, "--mtp-guesses") && num(v, 1, ATH_SPEC_MAX_GUESSES, &x)) o->mtp_guesses = (int32_t)x;
         else if (!strcmp(a, "--mtp-pmin") && num(v, 0, 1, &x)) o->mtp_pmin = (float)x;
@@ -602,6 +606,14 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
         st = ath_state_init(&s->snap, &s->m, act, o.ctx, a);
     if (st == ATH_OK)
         st = ath_pool_init(&s->pool, o.threads, a);
+    if (st == ATH_OK && o.q8) {   /* before prepare, which packs only what stays bf16 */
+        uint32_t nq = 0;
+        size_t qb = 0;
+        if ((st = ath_model_quantize(&s->m, a, &s->pool, ATH_DTYPE_Q8_0_P16, &nq, &qb)) == ATH_OK)
+            fprintf(stderr, "athanor chat: %u dense weights in q8_0 (%.2f GB)\n", nq, (double)qb / 1e9);
+        else
+            ath_pool_free(&s->pool);
+    }
     if (st == ATH_OK && (st = ath_model_prepare(&s->m, a, &s->pool)) != ATH_OK)
         ath_pool_free(&s->pool);
     if (st == ATH_OK && o.mtp) {

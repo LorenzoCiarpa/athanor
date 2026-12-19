@@ -114,11 +114,18 @@ static ath_status mm(fwd *f, const ath_tensor *x, const ath_param *w, ath_tensor
     return ATH_OK;
 }
 
+/* An FP8 weight's panels, if prepare made them (step C11). */
+static const void *fp8_packed(const fwd *f, const ath_param *p)
+{
+    return f->q->packed8 ? f->q->packed8[p - f->m->params] : NULL;
+}
+
 /* An FP8 or bf16 weight. */
 static ath_status mm_w(fwd *f, const ath_tensor *x, const ath_qwen4_w *w, ath_tensor *out)
 {
     if (w->scale)
-        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_fast(x, &w->w->t, &w->scale->t, f->c->fp8_block, out, f->pool, f->a));
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_fast(x, &w->w->t, fp8_packed(f, w->w), &w->scale->t, f->c->fp8_block, out,
+                                                   f->pool, f->a));
     else
         OP(f, ATH_PROF_MATMUL, ath_matmul_fast(x, &w->w->t, out, f->pool, f->a));
     return ATH_OK;
@@ -505,9 +512,10 @@ static ath_status moe(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath
     ath_tensor *xs = ath_arena_alloc(f->a, 5 * ne1 * sizeof *xs, _Alignof(ath_tensor));
     const ath_tensor **xp = ath_arena_alloc(f->a, 6 * ne1 * sizeof *xp, _Alignof(void *));
     const ath_tensor **wp = ath_arena_alloc(f->a, 2 * ne1 * sizeof *wp, _Alignof(void *));
+    const void **pp = ath_arena_alloc(f->a, 2 * ne1 * sizeof *pp, _Alignof(void *));
     ath_tensor **op = ath_arena_alloc(f->a, 2 * ne1 * sizeof *op, _Alignof(void *));
     bool *batch = ath_arena_alloc(f->a, ne1 * sizeof *batch, _Alignof(bool));
-    if (!xs || !xp || !wp || !op || !batch)
+    if (!xs || !xp || !wp || !pp || !op || !batch)
         return ATH_ERR_NOMEM;
     ath_tensor *gs = xs + ne1, *us = gs + ne1, *hs = us + ne1, *ds = hs + ne1;
     const ath_tensor **sp = xp + 2 * ne1;
@@ -520,19 +528,22 @@ static ath_status moe(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath
         ATH_CHECK(ath_tensor_slice(&h_all, 0, r0, n, &hs[u]));
         ATH_CHECK(ath_tensor_slice(&d_all, 0, r0, n, &ds[u]));
         const ath_qwen4_w *g = &L->gate_proj[used[u]], *up = &L->up_proj[used[u]];
-        batch[u] = g->scale && up->scale && L->down_proj[used[u]].scale && n <= 8;
+        /* in panels (step C11) an expert takes any number of rows in the run */
+        batch[u] = g->scale && up->scale && L->down_proj[used[u]].scale &&
+                   (n <= 8 || (fp8_packed(f, g->w) && fp8_packed(f, up->w) && fp8_packed(f, L->down_proj[used[u]].w)));
         if (!batch[u]) {
             ATH_CHECK(mm_w(f, &xs[u], g, &gs[u]));
             ATH_CHECK(mm_w(f, &xs[u], up, &us[u]));
             continue;
         }
         xp[2 * nb] = xp[2 * nb + 1] = &xs[u];
-        wp[2 * nb] = &g->w->t, sp[2 * nb] = &g->scale->t, op[2 * nb] = &gs[u];
+        wp[2 * nb] = &g->w->t, sp[2 * nb] = &g->scale->t, op[2 * nb] = &gs[u], pp[2 * nb] = fp8_packed(f, g->w);
         wp[2 * nb + 1] = &up->w->t, sp[2 * nb + 1] = &up->scale->t, op[2 * nb + 1] = &us[u];
+        pp[2 * nb + 1] = fp8_packed(f, up->w);
         nb++;
     }
     if (nb)
-        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(2 * nb, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(2 * nb, xp, wp, pp, sp, c->fp8_block, op, f->pool, f->a));
     if (nr)
         OP(f, ATH_PROF_ELEMENTWISE, ath_swiglu_fast(&g_all, &u_all, &h_all, f->pool));
     nb = 0;
@@ -542,11 +553,11 @@ static ath_status moe(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath
             ATH_CHECK(mm_w(f, &hs[u], d, &ds[u]));
             continue;
         }
-        xp[nb] = &hs[u], wp[nb] = &d->w->t, sp[nb] = &d->scale->t, op[nb] = &ds[u];
+        xp[nb] = &hs[u], wp[nb] = &d->w->t, sp[nb] = &d->scale->t, op[nb] = &ds[u], pp[nb] = fp8_packed(f, d->w);
         nb++;
     }
     if (nb)
-        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(nb, xp, wp, sp, c->fp8_block, op, f->pool, f->a));
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fp8_many(nb, xp, wp, pp, sp, c->fp8_block, op, f->pool, f->a));
     /* each expert's rows times their weights into out, in increasing expert id */
     ath_tensor acc, w;
     ATH_CHECK(tmp(f, &acc, act, 2, nr > 0 ? nr : 1, H, 0));
@@ -632,6 +643,13 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
     const float scale = p->table_scale
                             ? ath_round_to(act, ath_load_f32(p->table_scale->t.data, p->table_scale->t.dtype, 0))
                             : 1.0f;
+    /* each row of the tables first, and its pages asked for (step C11): the
+     * tables (20 GB for Qwen4-35B-A3B) stay on the disk, read where they lie,
+     * and the reads of a token's 16 rows that are not cached run together
+     * instead of one page fault after another */
+    int64_t *rows = ath_arena_alloc(f->a, (size_t)(T * heads) * sizeof *rows, 64);
+    if (!rows)
+        return ATH_ERR_NOMEM;
     for (int64_t t = 0; t < T; t++) {
         int32_t tok[8];
         ngram_tokens(c, hist, t, tok);
@@ -642,17 +660,26 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
             for (int32_t i = 0; i < c->heads_per_ngram; i++, hd++) {
                 int64_t r = (int64_t)mixed % p->size[hd];
                 r = (r < 0 ? r + p->size[hd] : r) + p->offset[hd];
+                rows[t * heads + hd] = r;
                 const ath_tensor *sh = &p->shards[r / p->shard_rows]->t;
-                const int64_t row = r % p->shard_rows;
-                for (int64_t j = 0; j < dh; j++) {
-                    const float v = sh->dtype == ATH_DTYPE_F8_E4M3
-                                        ? ath_f8e4m3_to_f32(((const uint8_t *)sh->data)[row * dh + j]) * scale
-                                        : ath_load_f32(sh->data, sh->dtype, row * dh + j);
-                    ath_store_f32(e.data, act, t * D + hd * dh + j, v);
-                }
+                const size_t es = ath_dtype_size(sh->dtype);
+                ath_safetensors_prefetch(&f->m->ckpt, (const uint8_t *)sh->data + (size_t)(r % p->shard_rows * dh) * es,
+                                         (size_t)dh * es);
             }
         }
     }
+    for (int64_t t = 0; t < T; t++)
+        for (int32_t hd = 0; hd < heads; hd++) {
+            const int64_t r = rows[t * heads + hd];
+            const ath_tensor *sh = &p->shards[r / p->shard_rows]->t;
+            const int64_t row = r % p->shard_rows;
+            for (int64_t j = 0; j < dh; j++) {
+                const float v = sh->dtype == ATH_DTYPE_F8_E4M3
+                                    ? ath_f8e4m3_to_f32(((const uint8_t *)sh->data)[row * dh + j]) * scale
+                                    : ath_load_f32(sh->data, sh->dtype, row * dh + j);
+                ath_store_f32(e.data, act, t * D + hd * dh + j, v);
+            }
+        }
 
     ath_tensor key, keyn, value, query, gv, gvn, cv, conv_state;
     ATH_CHECK(tmp(f, &key, act, 2, T, HC, 0));

@@ -608,6 +608,181 @@ ATH_TEST(matmul_fast_n_same_bits)
     ATH_EXPECT_OK(ath_matmul_fast_n(&x, wp, op, 1, &pool, &arena));
 }
 
+/* ---- Q8_0 weights (step C11) ---------------------------------------------------- */
+
+/* A Q8_0 tensor of w's shape in layout dt, quantized from w. */
+static ath_tensor q8_of(const ath_tensor *w, ath_dtype dt)
+{
+    ath_tensor q = mk(dt, 2, w->shape, NULL);
+    if (ath_q8_0_quantize(w, &q, &pool) != ATH_OK)
+        abort();
+    return q;
+}
+
+/* Value k and the scale of row m, from the layouts as core/tensor.h
+ * documents them (written out here, not taken from src/ops). */
+static int q8_val(const ath_tensor *q, int64_t m, int64_t k)
+{
+    const int64_t K = q->shape[1], nb = K / 32, b = k / 32, i = k % 32;
+    const int8_t *d = q->data;
+    if (q->dtype == ATH_DTYPE_Q8_0)
+        return d[(m * nb + b) * 34 + 2 + i];
+    return d[((m / 16) * nb + b) * 544 + 32 + 32 * (i / 2) + 2 * (m % 16) + i % 2];
+}
+
+static unsigned q8_scale_bits(const ath_tensor *q, int64_t m, int64_t b)
+{
+    const int64_t nb = q->shape[1] / 32;
+    const uint8_t *d = q->data;
+    const int64_t o = q->dtype == ATH_DTYPE_Q8_0 ? (m * nb + b) * 34 : ((m / 16) * nb + b) * 544 + 2 * (m % 16);
+    return d[o] | (unsigned)d[o + 1] << 8;
+}
+
+ATH_TEST(q8_0_quantize_hand)
+{
+    /* row 0: (i − 16) / 4, amax 4: d = 4 / 127 → f16 0x2808; q = roundf(v · 31.75):
+     * −4 → −127, 0.25 → 8 (7.9375), 2 → 64 (63.5, away from zero), 3.75 → 119;
+     * row 1: zeros, d = 0 and q = 0 */
+    float v[64] = {0};
+    for (int i = 0; i < 32; i++)
+        v[i] = (float)(i - 16) / 4.0f;
+    ath_tensor w = F(SHAPE(2, 32), v), q = Z(ATH_DTYPE_Q8_0, SHAPE(2, 32));
+    ATH_REQUIRE_OK(ath_q8_0_quantize(&w, &q, NULL));
+    ATH_EXPECT_EQ_INT(q8_scale_bits(&q, 0, 0), 0x2808);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 0), -127);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 16), 0);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 17), 8);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 24), 64);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 31), 119);
+    ATH_EXPECT_EQ_INT(q8_scale_bits(&q, 1, 0), 0);
+    for (int i = 0; i < 32; i++)
+        ATH_EXPECT_EQ_INT(q8_val(&q, 1, i), 0);
+    /* x = ones against d = 0.5, q = i − 16: Σ 0.5 (i − 16) = −8, exactly */
+    ath_tensor q2 = Z(ATH_DTYPE_Q8_0, SHAPE(16, 32));
+    for (int i = 0; i < 32; i++)
+        v[i] = 0.5f * (float)(i - 16);
+    v[0] = -63.5f;   /* amax 63.5: d = 0.5 exactly, q[0] = −127 */
+    ath_tensor w2 = F(SHAPE(1, 32), v);
+    ath_tensor q1 = Z(ATH_DTYPE_Q8_0, SHAPE(1, 32));
+    ATH_REQUIRE_OK(ath_q8_0_quantize(&w2, &q1, NULL));
+    ATH_EXPECT_EQ_INT(q8_scale_bits(&q1, 0, 0), 0x3800);
+    ath_tensor x = B(SHAPE(1, 32), NULL), out = F(SHAPE(1, 1), NULL);
+    for (int i = 0; i < 32; i++)
+        ath_store_f32(x.data, ATH_DTYPE_BF16, i, 1.0f);
+    ATH_REQUIRE_OK(ath_matmul_ref(&x, &q1, &out));
+    ATH_EXPECT(at(&out, 0) == 0.5f * (-127.0f + (float)(496 - 512 + 16)));
+    (void)q2;
+    /* wrong arguments */
+    ath_tensor bad = Z(ATH_DTYPE_Q8_0, SHAPE(2, 64));
+    ATH_EXPECT_STATUS(ath_q8_0_quantize(&w, &bad, NULL), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_q8_0_quantize(&w, &w, NULL), ATH_ERR_INVALID_ARG);
+}
+
+/* The two layouts hold the same values; matmul on either, by every path,
+ * gives the reference's bits; so do the chosen rows. */
+ATH_TEST(q8_0_matmul_same_bits)
+{
+    static const int64_t shapes[][3] = {   /* N, M, K */
+        {1, 16, 32}, {1, 48, 96}, {3, 160, 64}, {7, 32, 2048}, {8, 16, 32}, {13, 64, 96}, {20, 320, 128},
+        {100, 48, 64}, {200, 32, 4096},
+    };
+    static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
+    for (size_t si = 0; si < ATH_ARRAY_LEN(shapes); si++) {
+        const int64_t N = shapes[si][0], M = shapes[si][1], K = shapes[si][2];
+        ath_tensor w = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){M, K});
+        for (int64_t k = 0; k < 32; k++)   /* a block of zeros, and one of tiny values */
+            ath_store_f32(w.data, ATH_DTYPE_BF16, k, 0.0f);
+        for (int64_t k = 0; k < 32 && M > 1; k++)
+            ath_store_f32(w.data, ATH_DTYPE_BF16, K + k, rnd() * 1e-6f);
+        ath_tensor q0 = q8_of(&w, ATH_DTYPE_Q8_0), qp = q8_of(&w, ATH_DTYPE_Q8_0_P16);
+        bool same = true;
+        for (int64_t m = 0; m < M; m++)
+            for (int64_t k = 0; k < K; k++)
+                same = same && q8_val(&q0, m, k) == q8_val(&qp, m, k) &&
+                       (k % 32 || q8_scale_bits(&q0, m, k / 32) == q8_scale_bits(&qp, m, k / 32));
+        ATH_EXPECT(same);
+        for (int c = 0; c < 4; c++) {   /* dtype of x, dtype of out */
+            ath_tensor x = random_tensor(dt[c & 1], 2, (const int64_t[]){N, K});
+            const ath_dtype od = dt[c >> 1];
+            ath_tensor ref = mk(od, 2, (const int64_t[]){N, M}, NULL), r2 = mk(od, 2, (const int64_t[]){N, M}, NULL);
+            ATH_EXPECT_OK(ath_matmul_ref(&x, &q0, &ref));
+            ATH_EXPECT_OK(ath_matmul_ref(&x, &qp, &r2));
+            ATH_EXPECT(same_bits(&ref, &r2));
+            for (int v = 0; v < 4; v++) {   /* layout, pool */
+                ath_tensor o = mk(od, 2, (const int64_t[]){N, M}, NULL);
+                const ath_mm_weight mw = {.w = v & 1 ? &qp : &q0};
+                ATH_EXPECT_OK(ath_matmul_fast_w(&x, &mw, &o, v & 2 ? &pool : NULL, &arena));
+                ATH_EXPECT(same_bits(&ref, &o));
+            }
+        }
+        /* the rows of a decode step's guesses (ath_matmul_rows_fast) */
+        ath_tensor x1 = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){1, K});
+        ath_tensor r1 = mk(ATH_DTYPE_F32, 2, (const int64_t[]){1, M}, NULL);
+        ATH_EXPECT_OK(ath_matmul_ref(&x1, &qp, &r1));
+        int32_t ids[8];
+        int32_t n = 0;
+        for (int64_t m = M - 1; m >= 0 && n < 8; m -= 5)
+            ids[n++] = (int32_t)m;
+        float got[8];
+        ATH_EXPECT_OK(ath_matmul_rows_fast(&x1, &qp, ids, n, got, &pool));
+        for (int32_t i = 0; i < n; i++)
+            ATH_EXPECT(got[i] == ((const float *)r1.data)[ids[i]]);
+        /* a slice of rows of the panels, as a family slices a fused weight */
+        if (M >= 32) {
+            ath_tensor part = rows(&qp, 16, 16), rp = mk(ATH_DTYPE_F32, 2, (const int64_t[]){1, 16}, NULL);
+            const ath_mm_weight mw = {.w = &part};
+            ATH_EXPECT_OK(ath_matmul_fast_w(&x1, &mw, &rp, &pool, &arena));
+            ATH_EXPECT(memcmp(rp.data, (const float *)r1.data + 16, 16 * sizeof(float)) == 0);
+        }
+    }
+}
+
+/* Q8_0 and bf16 weights in one call (a decode step runs them in one run of
+ * the pool), and SwiGLU over Q8_0 weights. */
+ATH_TEST(q8_0_matmul_n_and_swiglu)
+{
+    static const int64_t rows_[] = {1, 3, 7, 20, 260};
+    for (size_t ri = 0; ri < ATH_ARRAY_LEN(rows_); ri++) {
+        const int64_t N = rows_[ri], K = 96;
+        ath_tensor x = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){N, K});
+        static const int64_t heights[] = {48, 16, 32, 33};
+        ath_tensor w[4], r[4], o[4];
+        ath_mm_weight wp[4];
+        ath_tensor *op[4];
+        for (int i = 0; i < 4; i++) {
+            w[i] = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){heights[i], K});
+            wp[i] = (ath_mm_weight){.w = &w[i]};
+            if (i < 2) {   /* two Q8_0 in panels, then a packed bf16 and a bf16 of 33 rows */
+                ath_tensor *q = ath_arena_alloc(&arena, sizeof *q, 8);
+                *q = q8_of(&w[i], ATH_DTYPE_Q8_0_P16);
+                wp[i].w = q;
+            } else if (i == 2 && ath_matmul_pack_bytes(&w[i])) {
+                wp[i].pairs = ath_arena_alloc(&arena, ath_matmul_pack_bytes(&w[i]), 64);
+                ATH_EXPECT_OK(ath_matmul_pack(&w[i], (void *)wp[i].pairs, &pool));
+            }
+            r[i] = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, heights[i]}, NULL);
+            o[i] = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, heights[i]}, NULL);
+            ATH_EXPECT_OK(ath_matmul_ref(&x, wp[i].w, &r[i]));
+            op[i] = &o[i];
+        }
+        ATH_EXPECT_OK(ath_matmul_fast_n(&x, wp, op, 4, &pool, &arena));
+        for (int i = 0; i < 4; i++)
+            ATH_EXPECT(same_bits(&r[i], &o[i]));
+        /* SwiGLU: gate and up in Q8_0, h in bf16 */
+        ath_tensor wg = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){64, K});
+        ath_tensor wu = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){64, K});
+        ath_tensor qg = q8_of(&wg, ATH_DTYPE_Q8_0_P16), qu = q8_of(&wu, ATH_DTYPE_Q8_0_P16);
+        ath_tensor g = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, 64}, NULL), u = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, 64}, NULL);
+        ath_tensor ref = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, 64}, NULL), h = mk(ATH_DTYPE_BF16, 2, (const int64_t[]){N, 64}, NULL);
+        ATH_EXPECT_OK(ath_matmul_ref(&x, &qg, &g));
+        ATH_EXPECT_OK(ath_matmul_ref(&x, &qu, &u));
+        ATH_EXPECT_OK(ath_swiglu_ref(&g, &u, &ref));
+        const ath_mm_weight mg = {.w = &qg}, mu = {.w = &qu};
+        ATH_EXPECT_OK(ath_matmul_swiglu_fast(&x, &mg, &mu, &h, &pool, &arena));
+        ATH_EXPECT(same_bits(&ref, &h));
+    }
+}
+
 /* ---- norms ------------------------------------------------------------------- */
 
 ATH_TEST(rmsnorm_hand)
@@ -1311,6 +1486,8 @@ ATH_TEST(qwen4_moe_ops)
             uint8_t v = (uint8_t)(rnd() * 127.0f + 128.0f);
             ((uint8_t *)q8.data)[i] = (v & 0x7f) == 0x7f ? 0x7e : v;
         }
+        /* the edges of the table (step C11): ±0, the largest and the smallest magnitudes */
+        memcpy(q8.data, (const uint8_t[]){0x00, 0x80, 0x7e, 0xfe, 0x01, 0x81, 0x08, 0x88}, 8);
         ath_tensor s8 = F(SHAPE(SM, SK), NULL);
         for (int64_t i = 0; i < SM * SK; i++)
             ath_store_f32(s8.data, ATH_DTYPE_F32, i, 0.001f + 0.01f * (rnd() + 1.0f));
@@ -1318,7 +1495,7 @@ ATH_TEST(qwen4_moe_ops)
         ATH_EXPECT_OK(ath_fp8_dequant_ref(&q8, &s8, blk, &dr));
         ATH_EXPECT_OK(ath_fp8_dequant_fast(&q8, &s8, blk, &df, &pool));
         ATH_EXPECT(same_bits(&dr, &df));
-        static const int64_t ns[] = {1, 3, 8, 9};   /* 9 rows: the dequantizing path */
+        static const int64_t ns[] = {1, 3, 8, 9, 13, 30};   /* past 8 rows: the dequantizing path, or panels */
         for (size_t t = 0; t < ATH_ARRAY_LEN(ns); t++)
             for (int od = 0; od < 2; od++) {
                 const int64_t N = ns[t];
@@ -1328,8 +1505,18 @@ ATH_TEST(qwen4_moe_ops)
                 ath_tensor gotf = mk(odt, 2, (const int64_t[]){N, M}, NULL);
                 ATH_EXPECT_OK(ath_matmul_ref(&xa, &dr, &want));
                 ATH_EXPECT_OK(ath_matmul_fp8_ref(&xa, &q8, &s8, blk, &got, &arena));
-                ATH_EXPECT_OK(ath_matmul_fp8_fast(&xa, &q8, &s8, blk, &gotf, &pool, &arena));
+                ATH_EXPECT_OK(ath_matmul_fp8_fast(&xa, &q8, NULL, &s8, blk, &gotf, &pool, &arena));
                 ATH_EXPECT(same_bits(&want, &got) && same_bits(&want, &gotf));
+                /* in panels (step C11): the same bits for any number of rows */
+                const size_t pb = ath_fp8_pack_bytes(&q8);
+                if (pb) {
+                    void *pk = ath_arena_alloc(&arena, pb, 64);
+                    ATH_REQUIRE(pk);
+                    ATH_EXPECT_OK(ath_fp8_pack(&q8, pk, &pool));
+                    ath_tensor gotp = mk(odt, 2, (const int64_t[]){N, M}, NULL);
+                    ATH_EXPECT_OK(ath_matmul_fp8_fast(&xa, &q8, pk, &s8, blk, &gotp, &pool, &arena));
+                    ATH_EXPECT(same_bits(&want, &gotp));
+                }
             }
     }
     ath_tensor bad = F(SHAPE(2, 2), NULL);
@@ -1403,6 +1590,9 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(gdn_heads_and_streaming),
     ATH_TEST_ENTRY(gdn_fast_same_bits),
     ATH_TEST_ENTRY(matmul_fast_n_same_bits),
+    ATH_TEST_ENTRY(q8_0_quantize_hand),
+    ATH_TEST_ENTRY(q8_0_matmul_same_bits),
+    ATH_TEST_ENTRY(q8_0_matmul_n_and_swiglu),
     ATH_TEST_ENTRY(expf_same_bits),
     ATH_TEST_ENTRY(rows_fast_same_bits),
 };
