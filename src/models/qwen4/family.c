@@ -5,6 +5,8 @@
  */
 #include "qwen4.h"
 
+#include <string.h>
+
 /* The state one sequence needs (contract, The state of a sequence): per
  * Gated DeltaNet layer the convolution's last inputs and the fp32
  * recurrent state; per attention layer the keys and values of every token,
@@ -130,6 +132,36 @@ ath_status ath_qwen4_prepare(ath_model *m, ath_arena *a, ath_pool *pool)
         ath_safetensors_release(&m->ckpt, &p->t);
     }
     q->packed = packed;
+    /* each injection weight ([hc_count, ·], a few rows) padded to 16 rows
+     * and packed: hc_pre computes it with down in one call, its outputs in
+     * the vector kernel's lanes (the same bits as one at a time) */
+    const int32_t nl = q->c.n_layers + q->n_draft;
+    for (int32_t l = 0; l < nl; l++) {
+        ath_qwen4_layer *L = l < q->c.n_layers ? &q->layer[l] : &q->draft[l - q->c.n_layers];
+        ath_qwen4_hc *hcs[2] = {&L->hc_attn, &L->hc_mlp};
+        for (int i = 0; i < 2; i++) {
+            ath_qwen4_hc *hc = hcs[i];
+            const ath_tensor *w = hc->inject ? &hc->inject->t : NULL;
+            if (!w || w->dtype != ATH_DTYPE_BF16 || w->ndim != 2 || w->shape[0] >= 16 || !ath_tensor_is_contiguous(w))
+                continue;
+            const int64_t K = w->shape[1];
+            uint16_t *pad = ath_arena_zalloc(a, (size_t)(16 * K) * sizeof *pad, 64);
+            if (!pad)
+                return ATH_ERR_NOMEM;
+            memcpy(pad, w->data, ath_tensor_nbytes(w));
+            ath_tensor t;
+            ATH_CHECK(ath_tensor_init(&t, ATH_DTYPE_BF16, 2, (int64_t[]){16, K}, pad, ATH_TIER_RAM));
+            const size_t n = ath_matmul_pack_bytes(&t);
+            void *d = n ? ath_arena_alloc(a, n, 64) : NULL;
+            if (!n)
+                continue;
+            if (!d)
+                return ATH_ERR_NOMEM;
+            ATH_CHECK(ath_matmul_pack(&t, d, pool));
+            hc->inject16 = t;
+            hc->inject16_pairs = d;
+        }
+    }
     return ATH_OK;
 }
 

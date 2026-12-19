@@ -60,6 +60,10 @@ typedef struct {
  * injection weights (NULL for the final mixer). */
 typedef struct {
     const ath_param *norm, *down, *up, *inject;
+    /* after prepare: the injection weight padded with zero rows to 16 and its
+     * packed copy, computed with down in one call (decode); data NULL before */
+    ath_tensor       inject16;
+    const uint32_t  *inject16_pairs;
 } ath_qwen4_hc;
 
 /* One FP8 (or bf16) matmul weight: the weight and, in FP8, its scales

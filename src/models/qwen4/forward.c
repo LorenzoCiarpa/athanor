@@ -137,7 +137,15 @@ static ath_status hc_pre(fwd *f, const ath_qwen4_hc *hc, const ath_tensor *X, at
     ATH_CHECK(tmp(f, &n, f->act, 2, T, HC, 0));
     OP(f, ATH_PROF_NORM, ath_rmsnorm_groups_fast(X, &hc->norm->t, G, 1.0f, f->eps, &n, f->pool));
     ATH_CHECK(tmp(f, &a, f->act, 2, T, c->hc_rank, 0));
-    ATH_CHECK(mm(f, &n, hc->down, &a));
+    ath_tensor w16 = {0};
+    if (w && hc->inject16_pairs) {   /* the injection weight padded to 16 rows, with down in one call */
+        ATH_CHECK(tmp(f, &w16, f->act, 2, T, 16, 0));
+        const ath_mm_weight ws[2] = {mmw(f, hc->down), {.w = &hc->inject16, .pairs = hc->inject16_pairs}};
+        ath_tensor *os[2] = {&a, &w16};
+        OP(f, ATH_PROF_MATMUL, ath_matmul_fast_n(&n, ws, os, 2, f->pool, f->a));
+    } else {
+        ATH_CHECK(mm(f, &n, hc->down, &a));
+    }
     OP(f, ATH_PROF_ELEMENTWISE, ath_act_fast(&a, ATH_ACT_SILU, 1.0f / (float)G, 1.0f, &a, f->pool));
     ATH_CHECK(tmp(f, &mix, f->act, 2, T, HC, 0));
     ATH_CHECK(mm(f, &a, hc->up, &mix));
@@ -147,7 +155,10 @@ static ath_status hc_pre(fwd *f, const ath_qwen4_hc *hc, const ath_tensor *X, at
     if (!w)
         return ATH_OK;
     ATH_CHECK(tmp(f, w, f->act, 2, T, G, 0));
-    ATH_CHECK(mm(f, &n, hc->inject, w));
+    if (w16.data)
+        copy_cols(&w16, 0, w);
+    else
+        ATH_CHECK(mm(f, &n, hc->inject, w));
     OP(f, ATH_PROF_ELEMENTWISE, ath_act_fast(w, ATH_ACT_SIGMOID, 1.0f / (float)G, 2.0f, w, f->pool));
     return ATH_OK;
 }
