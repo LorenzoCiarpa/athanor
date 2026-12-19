@@ -1404,6 +1404,76 @@ What was implemented:
 | `docs/results/2026-12-18-cpu-mtp-chain/` | New | the session, the sweep of lengths and thresholds |
 | `docs/STATUS.md`, `docs/PLAN.md`, `README.md`, `docs/GUIDA-CPU.md`, `docs/ARCHITECTURE.md`, the contract, module READMEs | Changed | step C7 |
 
+### Step C9: Qwen4-35B-A3B on the CPU (and step C10, its MTP head)
+
+Started on 2026-12-18 on branch `c9-qwen4`, from `cpu-only` at the end of step C7 (`STATUS.md`); step C10 on the same branch.
+
+#### C9.1 Reference and contract
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `docs/contract/qwen4-35b-a3b.md` | New | the checkpoint and the pinned reference (transformers `71c2a8c1ddbf`), the config, the tensors, FP8 dequantization, the math of every block with its line in the pinned file, the state, the MTP head (C10), the chat encoding |
+| `tests/golden/requirements-qwen4.{in,txt}`, `.gitignore` | New, changed | the reference's environment (`.venv-qwen4`: torch 2.15.0+cpu, transformers from the commit's tarball) |
+| `tests/golden/dump_qwen4.py` | New | golden data layer by layer: the reference's own forward pass, each decoder layer built when the pass reaches it (`LazyLayer`, `build_layer`: its FP8 weights dequantized as transformers' loader does, the experts fused), freed after; the n-gram rows read lazily (`Fp8Rows`); a bf16 and an f32 run; the MTP head (`run_mtp`: `MtpLayerHC`, the checkpoint's names renamed as `conversion_mapping` renames them); `--ids` for a one-file checkpoint (the tests' tiny ones) |
+
+What was implemented:
+
+- The model in bf16 (114 GB) does not fit in 59 GB: the reference runs its own `Qwen4MoeTextModel` on the meta device with real embedding, mixer, rotary and head, and lazy layers. A 35-token prompt and 3 decode tokens take about 5 minutes for both runs.
+- On the real checkpoint the bf16 reference is far from the f32 one (mean KL 6.0e-2, 300 times Qwen3.5-0.8B's): the gate compares athanor with the bf16 reference against f32, as always.
+
+#### C9.2 FP8 in the core
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/core/tensor.h` | Changed | `ath_f8e4m3_to_f32` (exact: subnormals, NaN) |
+| `src/model/model.h`, `src/model/state.c`, `src/infer/spec.c`, `tools/inspect.c` | Changed | `ATH_P_SCALE` (the scales after their weight); `ATH_STATE_IDS` (int32, fixed: the n-gram layer's last ids) |
+| `src/core/file.{h,c}`, `src/core/safetensors.{h,c}` | Changed | `ath_file_populate`, `ath_safetensors_populate` (`MADV_POPULATE_READ`) |
+
+#### C9.3 The family `qwen4`
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/models/qwen4/qwen4.h` | New | config, `ath_qwen4_hc`, `ath_qwen4_w`, `ath_qwen4_layer`, `ath_qwen4_ple`, `ath_qwen4_model` (with the draft head, C10) |
+| `src/models/qwen4/config.c` | New | `text_config` or top level; values the reference assumes otherwise refused; `ple_layer_ids` 1-based → 0-based; FP8 block from `quantization_config` |
+| `src/models/qwen4/weights.c` | New | the binder (FP8 weights followed by their scales; the n-gram hash's constants computed and checked against the I64 buffers, read with `memcpy`: they may be unaligned); `bind_draft` (C10) |
+| `src/models/qwen4/family.c` | New | the layer schedule, the states, `load`, `prepare` (bf16 weights packed, the injection weights padded to 16 rows and packed, the experts' pages mapped) |
+| `Makefile` | Changed | `FAMILIES ?= qwen35 qwen4` |
+| `tests/tiny_qwen4.h`, `tests/test_qwen4.c` | New | a tiny FP8 checkpoint (with or without an MTP head); binding, pieces, sparse attention, the real checkpoint's binding and golden data |
+
+#### C9.4 Ops
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/norm.c` | Changed | `ath_rmsnorm_groups_*`, `ath_rmsnorm_gated_act_*` (sigmoid gate) |
+| `src/ops/conv.c` | Changed | `ath_conv_dilated_*` |
+| `src/ops/hc.c` | New | `ath_act_*`, `ath_hc_mix_*`, `ath_hc_inject_*`, `ath_ple_gate_*`; the first three on AVX-512 |
+| `src/ops/moe.c` | New | the router, FP8 dequantization and matmul (`fp8_rows`: decode in registers; one scale per 16-row block and 128 columns; rows prefetched 256 bytes ahead), `ath_matmul_fp8_many`, `ath_index_topk_ref` |
+| `src/ops/matmul.c` | Changed | `tail_outputs`: weights of fewer than 16 rows and the tail of outputs, 16 rows of x per register (`tail_block`), the same bits as `one_at_a_time` |
+| `tests/test_ops.c` | Changed | `qwen4_norms`, `qwen4_conv_dilated`, `qwen4_hc_ops`, `qwen4_moe_ops`; matmul shapes with few rows |
+
+#### C9.5 The forward pass and the text
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/models/qwen4/forward.c` | New | the residual of four branches; Gated DeltaNet; attention with the indexer's state, dense then sparse (`sparse_rows`); the MoE (experts with at most 8 rows in two runs of the pool, the others alone, added in increasing id); the n-gram layer; the states after each token (C10) |
+| `src/models/qwen4/text.c` | New | Qwen3.5's pre-tokenizer, the chat encoding of `encoding_qwen4.py`, its parser |
+| `src/model/model.h`, `src/model/text.c` | Changed | `ath_family.tokenizer_json` |
+| `src/text/bpe.{h,c}` | Changed | `ignore_merges` (a piece that is a token of `model.vocab`) |
+| `tests/golden/text_qwen4.py` | New | the reference encoder's prompts, its parser's results, the tokenizer's ids on `text.py`'s corpus |
+
+What was implemented:
+
+- Decode reads the bf16 weights packed (4.6 GB) and 8 of 256 experts per layer in FP8 where they lie (1 GB a token).
+- The first prompts were slow where Qwen4's shapes differ from Qwen3.5's: the injection weights of 4 rows ran on one thread (1.16 s of a 512-token prompt), the gated residual's elementwise ops were scalar (6.4 ms a token), the FP8 kernel loaded a scale per row and 32 columns.
+
+#### C10 The MTP head
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/model/model.h`, `src/model/registry.c`, `src/model/state.c`, `src/infer/spec.c` | Changed | `ath_model.draft_width`; `ATH_STATE_IDS` stepped |
+| `src/models/qwen4/forward.c` | Changed | `ath_qwen4_draft`, `rope_off`, `layer_with`; the hidden rows are the branches before the final mix |
+| `tests/test_spec.c`, `tests/test_qwen4.c` | Changed | `qwen4_draft_binding_tiny`, `qwen4_spec_matches_plain_tiny`, `qwen4_tiny_draft_pieces`; the draft head against the reference's on its own rows |
+
 ## Files by step
 
 Every file of the repository and the steps that created or changed it (documentation-only edits included).

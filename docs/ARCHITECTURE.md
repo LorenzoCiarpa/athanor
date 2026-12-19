@@ -211,7 +211,7 @@ As step 13 did on `main`, the contract carries a draft head for speculative deco
 
 ### Quantized checkpoints (step C9 on the `cpu-only` line)
 
-A family may bind a checkpoint's quantized weights as they are, each followed by its scales as a param flagged `ATH_P_SCALE` (role other): Qwen4's official FP8 checkpoint stores its routed experts in F8_E4M3 with one f32 scale per block of 128 × 128. The ops take the weight and its scales (`ath_matmul_fp8_*`) and dequantize as the reference's loader does. A state buffer of token ids (`ATH_STATE_IDS`, int32) serves layers that read the last tokens of the sequence (Qwen4's n-gram embeddings).
+A family may bind a checkpoint's quantized weights as they are, each followed by its scales as a param flagged `ATH_P_SCALE` (role other): Qwen4's official FP8 checkpoint stores its routed experts in F8_E4M3 with one f32 scale per block of 128 × 128. The ops take the weight and its scales (`ath_matmul_fp8_*`) and dequantize as the reference's loader does. Such weights are read where they lie, in the checkpoint's mapping: the family's `prepare` maps their pages at once (`ath_safetensors_populate`), so a forward pass does not fault them in one by one. A state buffer of token ids (`ATH_STATE_IDS`, int32) serves layers that read the last tokens of the sequence (Qwen4's n-gram embeddings).
 
 ### Loading and the coverage rule
 

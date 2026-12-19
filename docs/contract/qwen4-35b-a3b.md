@@ -1,6 +1,6 @@
 # Contract: Qwen4-35B-A3B
 
-Step C9 of the `cpu-only` line (`docs/STATUS.md`). Qwen4-35B-A3B keeps the MoE of [Qwen3.6-35B-A3B](qwen35-35b-a3b.md) and the Gated DeltaNet of [Qwen3.5](qwen35-0.8b.md), and adds four blocks: a residual of four branches, sparse attention, n-gram embeddings and its own MTP head. Everything below was read from the pinned reference and the checkpoint's files; items marked **verify** are still to be checked against the weights once they are local.
+Step C9 of the `cpu-only` line (`docs/STATUS.md`). Qwen4-35B-A3B keeps the MoE of [Qwen3.6-35B-A3B](qwen35-35b-a3b.md) and the Gated DeltaNet of [Qwen3.5](qwen35-0.8b.md), and adds four blocks: a residual of four branches, sparse attention, n-gram embeddings and its own MTP head. Everything below was read from the pinned reference and the checkpoint's files, and checked against the checkpoint once it was local (2026-12-19: the binding, the golden data of `tests/golden/dump_qwen4.py`); the item still marked **verify** needs a prompt past 2051 tokens against the reference.
 
 ## Checkpoint and reference
 
@@ -36,7 +36,7 @@ Step C9 of the `cpu-only` line (`docs/STATUS.md`). Qwen4-35B-A3B keeps the MoE o
 | `num_experts`, `num_experts_per_tok`, `moe_intermediate_size`, `shared_expert_intermediate_size` | 256, 8, 512, 512 | MoE, as Qwen3.6-35B-A3B; `norm_topk_prob` true (the configuration's default) |
 | `ple_layer_ids`, `ple_embed_dim`, `ple_conv_kernel_size` | [2], 2048, 4 | n-gram embeddings added at the input of layer index 1 (`ple_layer_ids` counts from 1) |
 | `ngram_size`, `heads_per_ngram`, `ngram_vocab_size_base`, `make_ngram_vocab_size_divisible_by`, `split_ngram_parts`, `seed` | 3, 8, 10,000,000, 512, 128, 1234 | bigrams and trigrams, 8 hashed tables each; `seed` is the configuration's default |
-| `vocab_size`, `tie_word_embeddings` | 248320, false | the tokenizer of Qwen3.5 (**verify**: `tokenizer.json`) |
+| `vocab_size`, `tie_word_embeddings` | 248320, false | Qwen3.5's vocabulary (checked: `tokenizer-compat/tokenizer.json`, below) |
 | `eos_token_id` | 248044 | also the n-gram padding |
 | `rms_norm_eps` | 1e-6 | every norm |
 | `max_position_embeddings` | 1,048,576 | |
@@ -44,7 +44,7 @@ Step C9 of the `cpu-only` line (`docs/STATUS.md`). Qwen4-35B-A3B keeps the MoE o
 
 ## Tensors
 
-Under `model.language_model.`, except `lm_head.weight`. bf16 unless noted; shapes from the config (**verify** against the headers).
+Under `model.language_model.`, except `lm_head.weight`. bf16 unless noted; shapes from the config, checked against the checkpoint's headers by the binding (2026-12-19: every one of the 64,361 tensors bound, `inspect --roles`). `A_log` and the Gated DeltaNet norm are bf16 in this checkpoint.
 
 | Tensor | Shape | Note |
 | --- | --- | --- |
@@ -63,11 +63,11 @@ Under `model.language_model.`, except `lm_head.weight`. bf16 unless noted; shape
 | `layers.N.mlp.gate.weight` | [256, 2048] | router |
 | `layers.N.mlp.experts.E.{gate,up}_proj.weight` | [512, 2048] F8_E4M3 | one tensor per expert in the FP8 checkpoint (the bf16 one fuses them: `gate_up_proj` [256, 1024, 2048]) |
 | `layers.N.mlp.experts.E.down_proj.weight` | [2048, 512] F8_E4M3 | |
-| `layers.N.mlp.experts.E.{gate,up,down}_proj.weight_scale_inv` | [4, 16], [4, 16], [16, 4] | f32 (**verify**): one scale per block of 128 × 128 |
+| `layers.N.mlp.experts.E.{gate,up,down}_proj.weight_scale_inv` | [4, 16], [4, 16], [16, 4] | f32: one scale per block of 128 × 128 |
 | `layers.N.mlp.shared_expert.{gate,up}_proj.weight`, `down_proj.weight` | [512, 2048], [2048, 512] | bf16 in the FP8 checkpoint |
 | `layers.N.mlp.shared_expert_gate.weight` | [1, 2048] | |
-| `layers.1.ple.ple_embedding.ngram_embedding.shard_S.weight` (S < 128) | rows × 128, F8_E4M3 (**verify**) | the 16 n-gram tables, padded to a multiple of 512 rows, split in 128 shards |
-| `layers.1.ple.ple_embedding.ngram_embedding.weight_scale` | (**verify**) | the tables' FP8 scale |
+| `layers.1.ple.ple_embedding.ngram_embedding.shard_S.weight` (S < 128) | 1,250,028 × 128, F8_E4M3 | the 16 n-gram tables, padded to a multiple of 512 rows, split in 128 shards |
+| `layers.1.ple.ple_embedding.ngram_embedding.weight_scale` | [1], bf16 | the tables' FP8 scale: a row is (fp8 → bf16) × scale, rounded to bf16, which athanor computes exactly |
 | `layers.1.ple.ple_embedding.layer_multipliers`, `ngram_heads_offsets`, `ngram_heads_vocab_sizes` | [3], [16], [16] I64 | the hash's constants, recomputable from the config (checked when bound) |
 | `layers.1.ple.{key,value}_proj.weight` | [8192, 2048], [2048, 2048] | |
 | `layers.1.ple.norm_{key,query,conv}.weight` | [8192] | zero-centered, groups of 2048 |

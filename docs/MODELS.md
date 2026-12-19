@@ -76,7 +76,7 @@ Status (step 2, transformers 5.24.0): every **verify** item below is resolved in
 
 ### MTP head
 
-Multi-token prediction head used for speculative decoding in step 13; structure **verify**.
+Multi-token prediction head used for speculative decoding in step 13 (on the `cpu-only` line: step C6 for Qwen3.5, step C10 for Qwen4).
 
 ### Qwen3.8-Flash-Next extras (separate milestone)
 
@@ -86,6 +86,10 @@ Multi-token prediction head used for speculative decoding in step 13; structure 
 | Gated residual | residual stream widened into four branches with gated reads and writes (hyper-connections) |
 | N-gram embedding | 51B-parameter lookup table, designed to live in host memory |
 | Context | 262,144 tokens natively |
+
+### Qwen4-35B-A3B (the `cpu-only` line, steps C9 and C10)
+
+Qwen4 (released 2026-12-04, `model_type` `qwen4_moe`) brings the blocks above to a 35B MoE: a residual of four branches mixed before every block (no layer norms; a final mix replaces the final norm), Qwen Sparse Attention (an indexer picks 512 groups of 4 tokens: dense up to 2051 tokens of context), hashed bigram and trigram embeddings at layer 1 (a 20B-parameter FP8 table that stays on disk: a token reads 16 rows), Gated DeltaNet with a sigmoid output gate, the MoE of Qwen3.6-35B-A3B, an MTP head of one sparse-attention MoE layer. athanor runs it from the official FP8 checkpoint (`Qwen/Qwen4-35B-A3B-FP8`: routed experts and n-gram table in F8_E4M3 with scales, the rest bf16): family `src/models/qwen4/`, contract `docs/contract/qwen4-35b-a3b.md`, chat through the checkpoint's own encoding (`encoding_qwen4.py`, tokenizer in `tokenizer-compat/`). Results: `docs/results/2026-12-19-cpu-qwen4/`.
 
 ### Not in scope until later
 
