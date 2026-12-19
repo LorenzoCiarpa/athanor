@@ -528,9 +528,11 @@ static ath_status moe(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath
         ATH_CHECK(ath_tensor_slice(&h_all, 0, r0, n, &hs[u]));
         ATH_CHECK(ath_tensor_slice(&d_all, 0, r0, n, &ds[u]));
         const ath_qwen4_w *g = &L->gate_proj[used[u]], *up = &L->up_proj[used[u]];
-        /* in panels (step C11) an expert takes any number of rows in the run */
-        batch[u] = g->scale && up->scale && L->down_proj[used[u]].scale &&
-                   (n <= 8 || (fp8_packed(f, g->w) && fp8_packed(f, up->w) && fp8_packed(f, L->down_proj[used[u]].w)));
+        /* the experts with at most 8 rows in one run; the others alone, on
+         * every thread (in panels too, step C11: in the run one expert of
+         * hundreds of rows held its threads while the others waited; a
+         * 4096-token prompt 238 -> 224 tokens/s) */
+        batch[u] = g->scale && up->scale && L->down_proj[used[u]].scale && n <= 8;
         if (!batch[u]) {
             ATH_CHECK(mm_w(f, &xs[u], g, &gs[u]));
             ATH_CHECK(mm_w(f, &xs[u], up, &us[u]));
