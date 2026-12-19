@@ -199,6 +199,9 @@ ATH_TEST(matmul_fast_same_bits)
         /* step C4: the blocks of 6 rows × 64 outputs from 256 rows, with a
          * partial last block of rows and of panels, K odd, a tail of outputs */
         {256, 64, 32}, {263, 48, 101}, {300, 1029, 64},
+        /* step C9: weights of fewer than 16 rows and tails of outputs, 16
+         * rows of x per register (Qwen4's injection [4, 8192]) */
+        {37, 4, 1000}, {512, 1, 64}, {16, 20, 33}, {48, 4, 8192},
     };
     static const ath_dtype dt[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     for (size_t i = 0; i < ATH_ARRAY_LEN(shapes); i++)

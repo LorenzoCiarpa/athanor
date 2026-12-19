@@ -756,6 +756,95 @@ static void pairs_rows_multi_task(void *ctx, int32_t t, int32_t n)
     }
 }
 
+/* Outputs m0 … m1 − 1 (at most 16: past the last whole block of 16, or all
+ * of a weight of fewer rows) for every row of x (step C9: Qwen4's injection
+ * weights have 4 rows, its shared expert's gate 1). With bf16 pairs on
+ * AVX512_BF16: 16 rows of x per register, transposed, so lane i is row
+ * n0 + i, and each output's pairs in dot_pairs' order through VDPBF16PS
+ * (its product is exact: which operand is x does not matter), the last
+ * pairs as dot_pairs continues them: the bits of one_at_a_time; blocks of 16
+ * rows on the pool, the rows past the last block one at a time. */
+typedef struct {
+    const job *j;
+    int64_t    m0, m1;
+} tailj;
+
+__attribute__((target("avx512f,avx512bf16")))
+static void tail_block(const job *j, int64_t n0, int64_t m0, int64_t m1)
+{
+    const int64_t K = j->K, M = j->M, nm = m1 - m0;
+    const uint16_t *x = j->x->data, *w = j->w->data;
+    __m512 acc[16];
+    for (int64_t m = 0; m < nm; m++)
+        acc[m] = _mm512_setzero_ps();
+    int64_t p0 = 0;
+    for (; 2 * (p0 + 16) <= K; p0 += 16) {
+        __m512 v[16];
+        for (int i = 0; i < 16; i++)
+            v[i] = _mm512_loadu_ps((const float *)(x + (n0 + i) * K + 2 * p0));
+        ops_transpose16(v);
+        for (int q = 0; q < 16; q++)
+            for (int64_t m = 0; m < nm; m++) {
+                uint32_t wq;
+                memcpy(&wq, w + (m0 + m) * K + 2 * (p0 + q), sizeof wq);
+                acc[m] = _mm512_dpbf16_ps(acc[m], (__m512bh)v[q], (__m512bh)_mm512_set1_epi32((int)wq));
+            }
+    }
+    for (int64_t m = 0; m < nm; m++) {
+        _Alignas(64) float a[16];
+        _mm512_store_ps(a, acc[m]);
+        const uint16_t *wr = w + (m0 + m) * K;
+        for (int i = 0; i < 16; i++) {
+            const uint16_t *xr = x + (n0 + i) * K;
+            for (int64_t k = 2 * p0; k < K; k += 2) {   /* the last pairs, as dot_pairs continues them */
+                const float x1 = k + 1 < K ? ath_bf16_to_f32(xr[k + 1]) : 0.0f;
+                const float w1 = k + 1 < K ? ath_bf16_to_f32(wr[k + 1]) : 0.0f;
+                a[i] = ops_dp_step(a[i], x1, w1);
+                a[i] = ops_dp_step(a[i], ath_bf16_to_f32(xr[k]), ath_bf16_to_f32(wr[k]));
+            }
+            st(j->out, (n0 + i) * M + m0 + m, a[i]);
+        }
+    }
+}
+
+static void tail_task(void *ctx, int32_t t, int32_t n)
+{
+    const tailj *tj = ctx;
+    const int64_t blocks = tj->j->N / 16;
+    for (int64_t b = blocks * t / n; b < blocks * (t + 1) / n; b++)
+        tail_block(tj->j, b * 16, tj->m0, tj->m1);
+}
+
+/* one_at_a_time for the rows r0 … r1 − 1 only */
+static void one_at_a_time_rows(const job *j, int64_t r0, int64_t r1, int64_t m0, int64_t m1)
+{
+    job part = *j;
+    part.N = r1 - r0;
+    ath_tensor xs, os;
+    if (ath_tensor_slice(j->x, 0, r0, r1 - r0, &xs) != ATH_OK || ath_tensor_slice(j->out, 0, r0, r1 - r0, &os) != ATH_OK)
+        return;
+    part.x = &xs, part.out = &os;
+    one_at_a_time(&part, m0, m1);
+}
+
+static void tail_outputs(const job *j, ath_pool *pool, int64_t m0, int64_t m1)
+{
+    if (m1 <= m0)
+        return;
+    if (!pairs_order(j->x, j->w) || !ops_avx512_bf16() || j->N < 16 || m1 - m0 > 16) {
+        one_at_a_time(j, m0, m1);
+        return;
+    }
+    const tailj tj = {j, m0, m1};
+    const int64_t blocks = j->N / 16, threads = ath_pool_threads(pool);
+    const double work = (double)j->N * (double)(m1 - m0) * (double)j->K;
+    int64_t tasks = threads > 1 && work >= MIN_WORK_PER_RUN ? threads * TASKS_PER_THREAD : 1;
+    tasks = tasks > blocks ? blocks : tasks;
+    ath_pool_run(pool, (int32_t)tasks, tail_task, (void *)&tj);
+    if (j->N % 16)
+        one_at_a_time_rows(j, j->N - j->N % 16, j->N, m0, m1);
+}
+
 /* The vector paths, if one applies: true when it ran. */
 static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
 {
@@ -804,7 +893,7 @@ static bool run_vector(job *j, ath_pool *pool, ath_arena *scratch)
         }
     }
     if (j->M % 16)   /* the outputs past the last whole block of 16 */
-        one_at_a_time(j, j->M - j->M % 16, j->M);
+        tail_outputs(j, pool, j->M - j->M % 16, j->M);
     return true;
 }
 #endif
@@ -839,6 +928,10 @@ ath_status ath_matmul_fast_w(const ath_tensor *x, const ath_mm_weight *mw, ath_t
         ath_arena_reset(scratch, mark);
     if (ran)
         return ATH_OK;
+    if (j.M < 16 && pairs_order(x, w) && ops_avx512_bf16() && j.N >= 16) {   /* a weight of a few rows */
+        tail_outputs(&j, pool, 0, j.M);
+        return ATH_OK;
+    }
 #endif
     j.blocks = (j.M + CHAINS - 1) / CHAINS;
     ath_pool_run(pool, tasks_for(&j, pool, j.blocks), rows_task, &j);
@@ -875,7 +968,7 @@ static bool run_blocks_n(job *jobs, int32_t n, ath_pool *pool, ath_arena *scratc
     ath_pool_run(pool, mb.start[n], blocks_multi_task, &mb);
     for (int32_t i = 0; i < n; i++)
         if (jobs[i].M % 16)
-            one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
+            tail_outputs(&jobs[i], pool, jobs[i].M - jobs[i].M % 16, jobs[i].M);
     return true;
 }
 #endif
@@ -916,7 +1009,7 @@ static bool run_tiles_n(job *jobs, int32_t n, ath_pool *pool, ath_arena *scratch
     ath_pool_run(pool, mb.start[n], tiles_multi_task, &mb);
     for (int32_t i = 0; i < n; i++)
         if (jobs[i].M % 16)
-            one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
+            tail_outputs(&jobs[i], pool, jobs[i].M - jobs[i].M % 16, jobs[i].M);
     return true;
 }
 
@@ -964,7 +1057,7 @@ ath_status ath_matmul_fast_n(const ath_tensor *x, const ath_mm_weight *w, ath_te
         ath_pool_run(pool, (int32_t)tasks, pairs_rows_multi_task, &mu);
         for (int32_t i = 0; i < n; i++)
             if (jobs[i].M % 16)
-                one_at_a_time(&jobs[i], jobs[i].M - jobs[i].M % 16, jobs[i].M);
+                tail_outputs(&jobs[i], pool, jobs[i].M - jobs[i].M % 16, jobs[i].M);
         return ATH_OK;
     }
 #endif
