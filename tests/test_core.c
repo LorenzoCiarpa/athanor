@@ -223,6 +223,71 @@ ATH_TEST(file_mmap_and_pread)
     tmpdir_remove(&d);
 }
 
+/* step C11: a file written in pieces and put in place whole, an aborted one,
+ * the stamp, and the page hints (which never change the bytes) */
+ATH_TEST(file_out_and_stamp)
+{
+    tmpdir d;
+    ATH_REQUIRE(tmpdir_make(&d));
+    char p[1024], q[1024], tmp[ATH_PATH_MAX];
+    ATH_REQUIRE_OK(ath_path_join(p, sizeof p, d.path, "out.bin"));
+    static unsigned char data[3 * 4096 + 5];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (unsigned char)(i * 7 + 1);
+    ath_file_out o;
+    ATH_REQUIRE_OK(ath_file_out_open(&o, p));
+    ATH_EXPECT(!ath_file_exists(p) && ath_file_exists(o.tmp));
+    ATH_EXPECT_OK(ath_file_out_write(&o, data, 10));
+    ATH_EXPECT_OK(ath_file_out_write(&o, data + 10, sizeof data - 10));
+    ATH_EXPECT_EQ_U64(o.size, sizeof data);
+    snprintf(tmp, sizeof tmp, "%s", o.tmp);
+    ATH_REQUIRE_OK(ath_file_out_commit(&o));
+    ATH_EXPECT(ath_file_exists(p) && !ath_file_exists(tmp) && o.fd == -1);
+    ATH_EXPECT_STATUS(ath_file_out_write(&o, data, 1), ATH_ERR_INVALID_ARG);   /* closed */
+
+    ath_file f, g;
+    ATH_REQUIRE_OK(ath_file_open(&f, p));
+    ATH_REQUIRE(f.size == sizeof data);
+    ATH_EXPECT(memcmp(f.data, data, sizeof data) == 0);
+    ATH_REQUIRE_OK(ath_file_open(&g, p));
+    const uint64_t s1 = ath_file_stamp(&f);
+    ATH_EXPECT(s1 != 0 && s1 == ath_file_stamp(&g));
+    ath_file_close(&g);
+    ATH_EXPECT_EQ_U64(ath_file_stamp(&g), 0);
+    ath_file_prefetch(&f, (const unsigned char *)f.data + 4096, 100);
+    ath_file_prefetch(&f, data, 10);   /* outside the mapping: ignored */
+    ath_file_release(&f, f.data, f.size);
+    ATH_EXPECT(memcmp(f.data, data, sizeof data) == 0);
+
+    /* an aborted writer leaves the file as it was */
+    ATH_REQUIRE_OK(ath_file_out_open(&o, p));
+    ATH_EXPECT_OK(ath_file_out_write(&o, "x", 1));
+    snprintf(tmp, sizeof tmp, "%s", o.tmp);
+    ath_file_out_abort(&o);
+    ath_file_out_abort(&o);   /* safe on a closed writer */
+    ATH_EXPECT(!ath_file_exists(tmp));
+    ATH_REQUIRE_OK(ath_file_open(&g, p));
+    ATH_EXPECT(g.size == sizeof data && ath_file_stamp(&g) == s1);
+    ath_file_close(&g);
+
+    /* written again: another stamp, while the old mapping keeps its bytes */
+    ATH_REQUIRE_OK(ath_file_out_open(&o, p));
+    ATH_EXPECT_OK(ath_file_out_write(&o, "abcde", 5));
+    ATH_REQUIRE_OK(ath_file_out_commit(&o));
+    ATH_REQUIRE_OK(ath_file_open(&g, p));
+    ATH_EXPECT(g.size == 5 && memcmp(g.data, "abcde", 5) == 0);
+    ATH_EXPECT(ath_file_stamp(&g) != s1);
+    ATH_EXPECT(memcmp(f.data, data, sizeof data) == 0);
+    ath_file_close(&g);
+    ath_file_close(&f);
+
+    ATH_REQUIRE_OK(ath_path_join(q, sizeof q, d.path, "no/such/dir.bin"));
+    ATH_EXPECT_STATUS(ath_file_out_open(&o, q), ATH_ERR_IO);
+    ATH_EXPECT(o.fd == -1);
+    unlink(p);
+    tmpdir_remove(&d);
+}
+
 ATH_TEST(path_join)
 {
     char p[16];
@@ -573,8 +638,114 @@ ATH_TEST(tensor_init_and_views)
     ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_I64, 1, big, NULL, ATH_TIER_RAM), ATH_ERR_RANGE);
     int64_t nine[9] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
     ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_F32, 9, nine, NULL, ATH_TIER_RAM), ATH_ERR_RANGE);
-    ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_QUANT_FIRST, 1, nine, NULL, ATH_TIER_RAM),
+    ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_QUANT_LAST, 1, nine, NULL, ATH_TIER_RAM),
                       ATH_ERR_UNSUPPORTED);
+}
+
+/* Q8_0 as main's step 12 tests it, and its panels of 16 rows (step C11). */
+ATH_TEST(q8_0_blocks)
+{
+    ATH_EXPECT(ath_dtype_is_quant(ATH_DTYPE_Q8_0) && ath_dtype_is_quant(ATH_DTYPE_Q8_0_P16) &&
+               !ath_dtype_is_quant(ATH_DTYPE_BF16));
+    ATH_EXPECT_EQ_U64(ath_dtype_size(ATH_DTYPE_Q8_0), 0);
+    ATH_EXPECT_EQ_INT(ath_dtype_block(ATH_DTYPE_Q8_0), 32);
+    ATH_EXPECT_EQ_INT(ath_dtype_block(ATH_DTYPE_Q8_0_P16), 32);
+    ATH_EXPECT_EQ_INT(ath_dtype_block(ATH_DTYPE_BF16), 1);
+    ATH_EXPECT_EQ_INT(ath_dtype_block((ath_dtype)(ATH_DTYPE_QUANT_FIRST + 2)), 0);
+    ATH_EXPECT_EQ_U64(ath_dtype_bytes(ATH_DTYPE_Q8_0, 64), 68);
+    ATH_EXPECT_EQ_U64(ath_dtype_bytes(ATH_DTYPE_Q8_0_P16, 16 * 32), 544);
+    ATH_EXPECT_EQ_U64(ath_dtype_bytes(ATH_DTYPE_F32, 3), 12);
+    ATH_EXPECT_STR_EQ(ath_dtype_name(ATH_DTYPE_Q8_0), "q8_0");
+    ATH_EXPECT_STR_EQ(ath_dtype_name(ATH_DTYPE_Q8_0_P16), "q8_0p16");
+
+    /* [4 experts, 3 rows, 64 columns]: rows of two blocks, 68 bytes */
+    static unsigned char buf[4 * 3 * 68];
+    ath_tensor t, v;
+    int64_t shape[] = {4, 3, 64};
+    ATH_REQUIRE_OK(ath_tensor_init(&t, ATH_DTYPE_Q8_0, 3, shape, buf, ATH_TIER_RAM));
+    ATH_EXPECT_EQ_U64(ath_tensor_nbytes(&t), sizeof buf);
+    ATH_EXPECT_EQ_INT(t.stride[0], 192);
+    ATH_REQUIRE_OK(ath_tensor_slice(&t, 0, 2, 1, &v));                /* one expert */
+    ATH_EXPECT(v.data == (void *)(buf + 2 * 3 * 68) && ath_tensor_nbytes(&v) == 3 * 68);
+    ATH_REQUIRE_OK(ath_tensor_slice(&t, 1, 1, 2, &v));                /* rows 1..2 */
+    ATH_EXPECT(v.data == (void *)(buf + 68));
+    ATH_REQUIRE_OK(ath_tensor_slice(&t, 2, 32, 32, &v));              /* the second block */
+    ATH_EXPECT(v.data == (void *)(buf + 34));
+    ATH_EXPECT_STATUS(ath_tensor_slice(&t, 2, 16, 32, &v), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_tensor_slice(&t, 2, 0, 16, &v), ATH_ERR_INVALID_ARG);
+    int64_t two[] = {12, 64};
+    ATH_REQUIRE_OK(ath_tensor_reshape(&t, 2, two, &v));
+    int64_t odd[] = {3, 48};
+    ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_Q8_0, 2, odd, buf, ATH_TIER_RAM), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_Q8_0, 0, NULL, buf, ATH_TIER_RAM), ATH_ERR_INVALID_ARG);
+
+    /* panels: [48, 64] is 3 panels of 2 blocks of 544 bytes; rows by 16 */
+    static unsigned char pbuf[3 * 2 * 544];
+    int64_t pshape[] = {48, 64};
+    ATH_REQUIRE_OK(ath_tensor_init(&t, ATH_DTYPE_Q8_0_P16, 2, pshape, pbuf, ATH_TIER_RAM));
+    ATH_EXPECT_EQ_U64(ath_tensor_nbytes(&t), sizeof pbuf);
+    ATH_REQUIRE_OK(ath_tensor_slice(&t, 0, 16, 32, &v));
+    ATH_EXPECT(v.data == (void *)(pbuf + 2 * 544) && ath_tensor_nbytes(&v) == 2 * 2 * 544);
+    ATH_EXPECT_STATUS(ath_tensor_slice(&t, 0, 8, 16, &v), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_tensor_slice(&t, 0, 16, 8, &v), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_tensor_slice(&t, 1, 0, 32, &v), ATH_ERR_INVALID_ARG);
+    int64_t rows8[] = {8, 64}, three[] = {2, 16, 64};
+    ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_Q8_0_P16, 2, rows8, pbuf, ATH_TIER_RAM), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_tensor_init(&t, ATH_DTYPE_Q8_0_P16, 3, three, pbuf, ATH_TIER_RAM), ATH_ERR_INVALID_ARG);
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+__attribute__((target("f16c"))) static uint16_t f16c_round(float f)
+{
+    return (uint16_t)_cvtss_sh(f, 0);
+}
+#endif
+
+/* f16 both ways (step C11, the scales of Q8_0): every f16 value back and
+ * forth unchanged, halfway cases to even, and the same bits as F16C's
+ * conversion (GGML's) on random and boundary floats where the CPU has it. */
+ATH_TEST(f16_conversions)
+{
+    for (uint32_t h = 0; h < 65536; h++) {
+        const float f = ath_f16_to_f32((uint16_t)h);
+        if (f != f)
+            continue;
+        ATH_EXPECT_EQ_INT(ath_f32_to_f16(f), (int)h);
+    }
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(1.0f), 0x3c00);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(1.0f + 0x1p-11f), 0x3c00);           /* tie, even below */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(1.0f + 3 * 0x1p-11f), 0x3c02);       /* tie, even above */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(65504.0f), 0x7bff);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(65519.0f), 0x7bff);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(65520.0f), 0x7c00);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(-1e9f), 0xfc00);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(0x1p-25f), 0x0000);                  /* tie, even (zero) */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(0x1.8p-24f), 0x0002);                /* tie, even above */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(0x1.ffcp-15f), 0x0400);              /* rounds up to 2^-14 */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(-0.0f), 0x8000);
+    float nan;
+    const uint32_t qnan = 0x7fc00001u;
+    memcpy(&nan, &qnan, sizeof nan);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(nan), 0x7e00);
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (__builtin_cpu_supports("f16c")) {
+        uint64_t s = 0x9e3779b97f4a7c15ull;
+        int bad = 0;
+        for (int i = 0; i < 4000000; i++) {
+            s ^= s << 13, s ^= s >> 7, s ^= s << 17;
+            uint32_t u = (uint32_t)s;
+            if (i % 2)   /* half the cases within f16's range, around its boundaries */
+                u = (u & 0x80000000u) | (0x33000000u + (u & 0x0fffffffu) % 0x14800000u);
+            float f;
+            memcpy(&f, &u, sizeof f);
+            if (f != f)
+                continue;
+            bad += ath_f32_to_f16(f) != f16c_round(f);
+        }
+        ATH_EXPECT_EQ_INT(bad, 0);
+    }
+#endif
 }
 
 /* ---- safetensors ---------------------------------------------------------- */
@@ -996,6 +1167,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(arena_mark_reset),
     ATH_TEST_ENTRY(arena_zalloc_and_overflow),
     ATH_TEST_ENTRY(file_mmap_and_pread),
+    ATH_TEST_ENTRY(file_out_and_stamp),
     ATH_TEST_ENTRY(path_join),
     ATH_TEST_ENTRY(json_scalars_and_containers),
     ATH_TEST_ENTRY(json_string_escapes),
@@ -1005,6 +1177,8 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(json_real_model_files),
     ATH_TEST_ENTRY(dtype_table),
     ATH_TEST_ENTRY(tensor_init_and_views),
+    ATH_TEST_ENTRY(q8_0_blocks),
+    ATH_TEST_ENTRY(f16_conversions),
     ATH_TEST_ENTRY(safetensors_name_order),
     ATH_TEST_ENTRY(safetensors_single_file),
     ATH_TEST_ENTRY(safetensors_rejects_bad_headers),

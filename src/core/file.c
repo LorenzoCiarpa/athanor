@@ -81,8 +81,37 @@ void ath_file_release(const ath_file *f, const void *p, size_t n)
         return;
     const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
     const uintptr_t b2 = (b + page - 1) / page * page, e2 = e / page * page;
-    if (e2 > b2)
+    if (e2 > b2) {
+        /* unmapped first: the page cache keeps a page this process maps */
         madvise((void *)b2, e2 - b2, MADV_DONTNEED);
+        posix_fadvise(f->fd, (off_t)(b2 - lo), (off_t)(e2 - b2), POSIX_FADV_DONTNEED);
+    }
+}
+
+void ath_file_prefetch(const ath_file *f, const void *p, size_t n)
+{
+    if (!f || !f->data || !p || !n)
+        return;
+    const uintptr_t lo = (uintptr_t)f->data, hi = lo + f->size, b = (uintptr_t)p, e = b + n;
+    if (b < lo || e > hi || e < b)
+        return;
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t b2 = b / page * page, e2 = (e + page - 1) / page * page;
+    madvise((void *)b2, e2 - b2, MADV_WILLNEED);
+}
+
+uint64_t ath_file_stamp(const ath_file *f)
+{
+    struct stat st;
+    if (!f || f->fd < 0 || fstat(f->fd, &st) != 0)
+        return 0;
+    const uint64_t v[] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size,
+                          (uint64_t)st.st_mtim.tv_sec, (uint64_t)st.st_mtim.tv_nsec};
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
+        for (int k = 0; k < 8; k++)
+            h = (h ^ ((v[i] >> (8 * k)) & 0xff)) * 0x100000001b3ull;
+    return h;
 }
 
 #ifndef MADV_POPULATE_READ
@@ -135,6 +164,77 @@ void ath_file_close(ath_file *f)
     f->fd = -1;
     f->size = 0;
     f->data = NULL;
+}
+
+ath_status ath_file_out_open(ath_file_out *o, const char *path)
+{
+    o->fd = -1;
+    o->size = 0;
+    int n1 = snprintf(o->path, sizeof o->path, "%s", path);
+    int n2 = snprintf(o->tmp, sizeof o->tmp, "%s.%ld.tmp", path, (long)getpid());
+    if (n1 < 0 || (size_t)n1 >= sizeof o->path || n2 < 0 || (size_t)n2 >= sizeof o->tmp)
+        return ATH_ERR_RANGE;
+    o->fd = open(o->tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (o->fd < 0) {
+        ath_log(ATH_LOG_ERROR, "cannot create %s: %s", o->tmp, strerror(errno));
+        return ATH_ERR_IO;
+    }
+    return ATH_OK;
+}
+
+ath_status ath_file_out_write(ath_file_out *o, const void *p, size_t n)
+{
+    if (o->fd < 0)
+        return ATH_ERR_INVALID_ARG;
+    const unsigned char *b = p;
+    const uint64_t start = o->size;
+    while (n > 0) {
+        ssize_t w = write(o->fd, b, n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            ath_log(ATH_LOG_ERROR, "cannot write %s: %s", o->tmp, strerror(errno));
+            return ATH_ERR_IO;
+        }
+        b += w;
+        n -= (size_t)w;
+        o->size += (uint64_t)w;
+    }
+#ifdef SYNC_FILE_RANGE_WRITE
+    if (o->size > start)   /* only starts the writes: nothing waits here */
+        sync_file_range(o->fd, (off_t)start, (off_t)(o->size - start), SYNC_FILE_RANGE_WRITE);
+#else
+    (void)start;
+#endif
+    return ATH_OK;
+}
+
+ath_status ath_file_out_commit(ath_file_out *o)
+{
+    if (o->fd < 0)
+        return ATH_ERR_INVALID_ARG;
+    if (fdatasync(o->fd) != 0) {
+        ath_log(ATH_LOG_ERROR, "cannot write %s: %s", o->tmp, strerror(errno));
+        ath_file_out_abort(o);
+        return ATH_ERR_IO;
+    }
+    close(o->fd);
+    o->fd = -1;
+    if (rename(o->tmp, o->path) != 0) {
+        ath_log(ATH_LOG_ERROR, "cannot rename %s to %s: %s", o->tmp, o->path, strerror(errno));
+        unlink(o->tmp);
+        return ATH_ERR_IO;
+    }
+    return ATH_OK;
+}
+
+void ath_file_out_abort(ath_file_out *o)
+{
+    if (o->fd < 0)
+        return;
+    close(o->fd);
+    o->fd = -1;
+    unlink(o->tmp);
 }
 
 bool ath_file_exists(const char *path)

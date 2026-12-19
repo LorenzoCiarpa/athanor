@@ -530,6 +530,20 @@ void ath_safetensors_populate(const ath_safetensors *st, const ath_tensor *t)
         ath_file_populate(&st->shards[i].file, t->data, ath_tensor_nbytes(t));
 }
 
+void ath_safetensors_prefetch(const ath_safetensors *st, const void *p, size_t n)
+{
+    for (uint32_t i = 0; st && i < st->n_shards; i++)
+        ath_file_prefetch(&st->shards[i].file, p, n);
+}
+
+uint64_t ath_safetensors_stamp(const ath_safetensors *st)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; st && i < st->n_shards; i++)
+        h = (h ^ ath_file_stamp(&st->shards[i].file)) * 0x100000001b3ull;
+    return h;
+}
+
 void ath_safetensors_release(const ath_safetensors *st, const ath_tensor *t)
 {
     if (!st || !t || !t->data || !ath_tensor_is_contiguous(t))

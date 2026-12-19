@@ -79,6 +79,15 @@ void ath_safetensors_release(const ath_safetensors *st, const ath_tensor *t);
  * (ath_file_populate; step C9): for a tensor read where it lies. */
 void ath_safetensors_populate(const ath_safetensors *st, const ath_tensor *t);
 
+/* Ask for the pages of [p, p + n) if they lie in a shard of st
+ * (ath_file_prefetch; step C11): for scattered rows read where they lie. */
+void ath_safetensors_prefetch(const ath_safetensors *st, const void *p, size_t n);
+
+/* An identity of the checkpoint's files (step C11): their ath_file_stamp,
+ * mixed in order. A file derived from the checkpoint records it, and is
+ * stale when it differs. */
+uint64_t ath_safetensors_stamp(const ath_safetensors *st);
+
 /* Unmap every shard. Tensor views become invalid. */
 void ath_safetensors_close(ath_safetensors *st);
 
