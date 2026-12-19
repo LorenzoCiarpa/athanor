@@ -1,0 +1,2 @@
+athanor chat: stopped after 256 tokens (--max-tokens or --ctx)
+[prompt 40 tokens, 40 run, 0.51 s; answer 256 tokens, 23.23 s, 11.0 tokens/s; 128 passes, 30% of 428 guesses kept]

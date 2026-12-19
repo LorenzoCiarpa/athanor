@@ -545,6 +545,22 @@ Due idee, entrambe con gli stessi token della decodifica normale.
 ./build/test_ops gdn_steps                                                                 # gli stati intermedi, bit per bit
 ```
 
+### Step C9 e C10: Qwen4-35B-A3B, un MoE da 35B con la sua testa MTP
+
+Obiettivo: il modello grande, Qwen4-35B-A3B, dal checkpoint FP8 ufficiale (60 GB). Su 59 GB di RAM ci sta perché gli esperti e la tabella degli n-gram restano dove sono, nella mappatura del file.
+
+1. `docs/contract/qwen4-35b-a3b.md`: il riferimento (transformers a un commit preciso) e la matematica di ogni blocco nuovo: il residuo a quattro rami, l'attenzione sparsa con l'indicizzatore, gli embedding degli n-gram, la testa MTP, l'encoding della chat.
+2. `src/models/qwen4/`: la famiglia. `weights.c` lega ogni tensore (gli esperti FP8 seguiti dalle loro scale); `forward.c` è il forward pass; `text.c` è il testo (lo stesso tokenizer di Qwen3.5, con `ignore_merges` e senza NFC).
+3. `src/ops/hc.c` e `src/ops/moe.c`: le op nuove, ognuna con il suo riferimento. Il kernel FP8 del decode converte i pesi nei registri, senza copia dequantizzata.
+4. `tests/golden/dump_qwen4.py`: il riferimento strato per strato (in bf16 il modello non sta in memoria); athanor è dove è il riferimento in bf16 (KL media 0,060 contro 0,060).
+5. `docs/results/2026-12-19-cpu-qwen4/README.md`: 9,1 token/s in decode (la stima era 11), 309 token/s di prefill su 512 token, 14,6 token/s in chat con `--mtp` (23,5 sul JSON).
+
+```
+./build/athanor chat models/Qwen4-35B-A3B-FP8 -p "..." --temp 0 --stats          # normale
+./build/athanor chat models/Qwen4-35B-A3B-FP8 -p "..." --temp 0 --mtp --stats    # speculativa
+./build/test_qwen4                                                              # binding, pezzi, golden
+```
+
 ---
 
 ## 9. Esperimenti utili

@@ -1,0 +1,28 @@
+# TCP vs UDP
+
+## Overview
+
+TCP (Transmission Control Protocol) and UDP (User Datagram Protocol) are both **transport layer protocols** used to send data over networks, but they take fundamentally different approaches to reliability and speed.
+
+---
+
+## TCP — Transmission Control Protocol
+
+### How It Works
+TCP is a **connection-oriented** protocol. Before any data is sent, it establishes a connection through a **three-way handshake** (SYN → SYN-ACK → ACK). It guarantees:
+
+- **Reliable delivery** — data is retransmitted if lost
+- **Ordered delivery** — packets arrive in the correct sequence
+- **Error checking** — corrupted data is detected and re-requested
+- **Flow control** — prevents a fast sender from overwhelming a slow receiver
+- **Congestion control** — adjusts transmission rate based on network conditions
+
+### Trade-off
+All these guarantees come at the cost of **overhead and latency**.
+
+### Examples of TCP Use
+| Application | Why TCP? |
+|---|---|
+| **Web browsing (HTTP/HTTPS)** | Pages must load completely and correctly |
+| **Email (SMTP, IMAP)** | Messages can't arrive corrupted or partially |
+| **File transfers (

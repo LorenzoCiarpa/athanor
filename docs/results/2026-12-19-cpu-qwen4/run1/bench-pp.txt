@@ -1,0 +1,6 @@
+athanor bench: qwen4 on the CPU, 8 threads, bf16 activations, context 4097, 2 runs after 1 warm-up
+pp512               308.8 tok/s  (min 308.5, max 309.1)  TTFT 1658.3 ms
+  ms per call (3 calls): matmul 1392.092, head 17.407, attention 11.065, recurrence 44.084, conv 22.613, norm 27.149, elementwise 90.658, rest 89.304, total 1694.372
+pp4096              226.2 tok/s  (min 217.5, max 234.9)  TTFT 18130.9 ms
+  ms per call (3 calls): matmul 6491.175, head 17.504, attention 6563.252, recurrence 348.794, conv 188.715, norm 384.228, elementwise 916.625, rest 6835.249, total 21745.541
+report: docs/results/2026-12-19-cpu-qwen4/run1/bench-pp.json
