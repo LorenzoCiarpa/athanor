@@ -1,0 +1,171 @@
+% Report preliminare: athanor su GPU, parte I (ripasso).
+% Dalla CPU alla GPU: i concetti che si riusano, quelli che cambiano forma, quelli nuovi.
+% Compilare con: xelatex ripasso-gpu.tex (tre volte, per indici e riferimenti).
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,left=2.1cm,right=2.1cm,top=2cm,bottom=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{LibertinusSerif}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,
+  ItalicFont=*-Italic,BoldItalicFont=*-BoldItalic]
+\setsansfont{LibertinusSans}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Italic]
+\setmonofont{Inconsolatazi4}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,Scale=0.92]
+\setmathfont{LibertinusMath-Regular.otf}
+\usepackage[italian]{babel}
+\usepackage{microtype}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{etoolbox}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing,fit,backgrounds}
+\usepackage[font=small,labelfont=bf,skip=4pt,hypcap=false]{caption}
+\usepackage{enumitem}
+\setlist{itemsep=1pt,topsep=3pt,parsep=0pt}
+\usepackage{titlesec}
+\usepackage{multicol}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{codebg}{HTML}{F4F6F8}
+\definecolor{codecomment}{HTML}{5A6B7B}
+\definecolor{keyw}{HTML}{8B1E3F}
+\definecolor{ca}{HTML}{4C78A8}
+\definecolor{cb}{HTML}{F58518}
+\definecolor{cc}{HTML}{54A24B}
+\definecolor{cd}{HTML}{E45756}
+\definecolor{ce}{HTML}{B279A2}
+% the three kinds of richiamo: reused as it is, same idea in another form, new
+\definecolor{riusofr}{HTML}{3B7D3A}\definecolor{riusobg}{HTML}{F2F8EF}
+\definecolor{cambiafr}{HTML}{B8561B}\definecolor{cambiabg}{HTML}{FDF4EB}
+\definecolor{nuovofr}{HTML}{1F4E79}\definecolor{nuovobg}{HTML}{EEF3F9}
+
+\titleformat{\section}{\large\bfseries\sffamily\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily\color{accent}}{\thesubsection}{0.5em}{}
+\titleformat{\paragraph}[runin]{\bfseries}{}{}{}[.]
+\titlespacing*{\section}{0pt}{12pt}{4pt}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+\titlespacing*{\paragraph}{0pt}{4pt}{0.6em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily athanor su GPU --- parte I: ripasso}
+\fancyhead[R]{\small\sffamily\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\emergencystretch=3em
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\lstdefinestyle{cu}{
+  language=C, basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg},
+  keywordstyle=\color{keyw}\bfseries, commentstyle=\color{codecomment},
+  frame=none, xleftmargin=4pt, xrightmargin=4pt, aboveskip=5pt, belowskip=5pt,
+  columns=fullflexible, keepspaces=true, showstringspaces=false,
+  morekeywords={__global__,__shared__,__device__,__syncthreads,__syncwarp,__shfl_xor_sync,
+    blockIdx,threadIdx,blockDim,gridDim,int64_t,uint32_t,__m512,__mmask16,bool,float4}}
+
+\tcbset{sommario/.style={colback=accent!4,colframe=accent,boxrule=0.6pt,arc=2pt,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries\sffamily}}
+
+% Richiami. \begin{richiamo}{kind}{title}{label}, kind = riuso | cambia | nuovo.
+\newcounter{richiamo}
+\renewcommand{\therichiamo}{\arabic{richiamo}}
+\newcommand{\tipo}[1]{\textcolor{#1fr}{\rule[-0.05em]{0.62em}{0.62em}}}
+\newcommand{\tiponome}[1]{\ifstrequal{#1}{riuso}{si riusa}{\ifstrequal{#1}{cambia}{cambia forma}{nuovo}}}
+\newtcolorbox{richiamobox}[2]{enhanced,breakable,colback=#1bg,colframe=#1fr,
+  boxrule=0.5pt,arc=2pt,left=6pt,right=6pt,top=3pt,bottom=4pt,
+  fonttitle=\bfseries\sffamily\small,coltitle=white,
+  title={#2\hfill{\normalfont\scriptsize\sffamily\MakeUppercase{\tiponome{#1}}}},
+  before skip=6pt,after skip=6pt}
+\newenvironment{richiamo}[3]{%
+  \refstepcounter{richiamo}\label{#3}%
+  \addcontentsline{ric}{richiamoentry}{\protect\numberline{R\therichiamo}\protect\tipo{#1}\ #2}%
+  \begin{richiamobox}{#1}{Richiamo R\therichiamo\ \textendash\ #2}\small}{\end{richiamobox}}
+\newcommand{\R}[1]{R\ref{#1}}
+% a pointer to the CPU report's richiami (docs/report-cpu/ottimizzazioni-cpu.pdf)
+\newcommand{\cpuR}[1]{\textsf{CPU-R#1}}
+% the CPU/GPU comparison at the top of a "cambia forma" richiamo
+\newcommand{\cpugpu}[2]{\par\smallskip\noindent
+  \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X@{\hspace{10pt}}>{\raggedright\arraybackslash}X@{}}
+  {\sffamily\bfseries\color{cambiafr} Sulla CPU} & {\sffamily\bfseries\color{nuovofr} Sulla GPU}\\[1pt]
+  #1 & #2
+  \end{tabularx}\par\smallskip}
+% "In athanor": where the concept appears in the engine
+\newcommand{\inathanor}[1]{\par\smallskip\noindent{\sffamily\bfseries\color{keyw} In athanor.}\ #1\par}
+
+\makeatletter
+\newcommand{\listofrichiami}{\@starttoc{ric}}
+\newcommand*{\l@richiamoentry}{\@dottedtocline{1}{0.8em}{2.4em}}
+\newcommand*{\l@richiamogroup}[2]{\par\addvspace{3pt}\noindent{\bfseries\sffamily #1}\par\nobreak}
+\makeatother
+\setcounter{tocdepth}{1}
+
+\newcommand{\blocco}[3]{%
+  \phantomsection\pdfbookmark[0]{#1}{blocco#2}\label{blocco:#2}%
+  \begin{tcolorbox}[enhanced,colback=#3fr,colframe=#3fr,coltext=white,arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=2pt,after skip=8pt]
+  {\sffamily\bfseries\Large #1}
+  \end{tcolorbox}}
+\newcommand{\gruppo}[1]{\addcontentsline{ric}{richiamogroup}{\thesection\quad #1}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\sffamily\color{accent} athanor su GPU}\\[3pt]
+{\large\sffamily Parte I: ripasso. Dalla CPU alla GPU}\\[4pt]
+{\small Cosa si riusa del report CPU, cosa cambia forma, cosa è nuovo, passo per passo e con i numeri della RTX 5080 --- 18 dicembre 2026}
+\end{center}
+
+\begin{tcolorbox}[sommario,title=In breve]
+\textbf{Cosa è}: il ripasso che precede un futuro report su athanor sulla GPU (gli step 6--14). È costruito come la parte I del report CPU (\code{docs/report-cpu/ottimizzazioni-cpu.pdf}). Quei 22 riquadri sono citati qui come \cpuR{n}.
+
+\textbf{L'idea in una riga}: la fisica non cambia, cambia il modo di usarla. Una CPU ha pochi core grandi e \emph{evita} di aspettare la memoria: esegue fuori ordine, prevede i salti, usa cache grandi. Una GPU ha migliaia di esecutori semplici e l'attesa la \emph{copre}: mentre un gruppo di thread aspetta, ne esegue un altro. In più è una seconda macchina, con la sua memoria, collegata alla prima da un bus (il PCIe).
+
+\textbf{Tre blocchi}, ognuno con il suo colore:
+\begin{itemize}
+  \item \tipo{riuso}\ \textbf{Si riusa} (sezione A): roofline, virgola mobile, ordine delle somme, FMA, tile, quantizzazione, batching, Amdahl. Valgono uguali, cambiano solo i numeri.
+  \item \tipo{cambia}\ \textbf{Cambia forma} (sezione B): la stessa idea della CPU in un'altra veste. Il core diventa lo SM, le lane diventano i thread di un warp, le maschere diventano divergenza, la pipeline fuori ordine diventa cambio di warp, \code{VDPBF16PS} diventa tensor core. Ogni riquadro parte da un confronto \emph{sulla CPU / sulla GPU}.
+  \item \tipo{nuovo}\ \textbf{Nuovo} (sezioni C--G): il modello di programmazione CUDA, occupancy, coalescing, bank conflict, il sistema CPU + GPU (PCIe, memoria pinned, stream, CUDA graph), la numerica della GPU e i modelli di prestazione. Qui si parte da zero, con più esempi e più schemi.
+\end{itemize}
+\end{tcolorbox}
+
+\begin{tcolorbox}[sommario,title=Indice dei richiami]
+\footnotesize
+\begin{multicols}{2}
+\listofrichiami
+\end{multicols}
+\end{tcolorbox}
+
+\textbf{Come leggere}: i riquadri si leggono di seguito, come un corso. Quelli \tipo{riuso}\ verdi sono brevi, perché ripassano cose già viste: rimandano al riquadro del report CPU per i dettagli. Quelli \tipo{cambia}\ arancioni partono da ciò che sai sulla CPU e mostrano come cambia. Quelli \tipo{nuovo}\ blu partono da zero. La riga \textsf{\textbf{\color{keyw}In athanor}} dice dove il concetto compare nel motore, per quando leggeremo il codice GPU.
+
+\clearpage
+\begin{tcolorbox}[sommario,title=La macchina]
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+GPU & NVIDIA GeForce RTX 5080, chip GB203, architettura Blackwell, \emph{compute capability} 12.0 (\code{sm_120}) \\
+Calcolo & 84 SM, 128 core CUDA per SM (10\,752 in tutto), 4 tensor core di 5ª generazione per SM; boost di specifica 2617\,MHz, massimo 3120\,MHz, circa 2,85\,GHz misurati sotto carico \\
+Memoria & 16\,GB GDDR7, bus da 256 bit a 30\,Gbps per pin: 960\,GB/s; L2 da 64\,MiB; per SM 256\,KB di registri e 128\,KB tra L1 e shared memory \\
+Collegamento & PCIe 5.0 x16 (63\,GB/s teorici per direzione), 2 motori di copia; driver 580, CUDA 13.5; 360\,W \\
+CPU & Ryzen 7 9800X3D, 8 core Zen 5, 64\,GB DDR5 (62,7\,GB/s misurati): la macchina del report CPU \\
+\end{tabularx}
+
+\smallskip{\footnotesize Fonti: whitepaper \emph{NVIDIA RTX Blackwell GPU Architecture} (tabella della 5080); \emph{Blackwell Tuning Guide} e \emph{CUDA Programming Guide} 13.5; \code{cudaGetDeviceProperties} e \code{nvidia-smi} su questa macchina; i microbenchmark del 28 novembre (vault: \code{rtx5080-throughput-istruzioni}); i report degli step 9, 10 e 12 di athanor.}
+\end{tcolorbox}
+
+\renewcommand{\thesection}{\Alph{section}}
+
+\input{parti/a-riuso}
+\input{parti/b-cambia}
+\input{parti/c-cuda}
+\input{parti/d-architettura}
+\input{parti/e-sistema}
+\input{parti/f-numerica}
+\input{parti/g-prestazioni}
+\input{parti/fonti}
+
+\end{document}

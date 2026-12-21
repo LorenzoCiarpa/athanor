@@ -1,0 +1,80 @@
+% Section G: performance models for the GPU (new).
+\section{Modelli di prestazione per la GPU}
+\gruppo{Modelli di prestazione}
+Tre strumenti per ragionare sulle prestazioni prima di misurarle, e due per misurarle.
+
+\begin{richiamo}{nuovo}{Il roofline a più tetti}{ric:roofmulti}
+\textbf{1. Un tetto per tipo di istruzione.} Sulla CPU il tetto di calcolo era uno, \code{vdpbf16ps} (\R{ric:roof}). Sulla GPU ce n'è uno per unità: core CUDA in fp32, tensor core in bf16, tensor core in int8. Un kernel può anche essere limitato da un'istruzione lenta che non fa conti, come le conversioni \code{I2F} di \R{ric:thr}: è un tetto \emph{interno} al kernel, più basso di quello della macchina (figura~\ref{fig:roofmulti}).
+
+\textbf{2. Come si usa.} Si colloca il kernel per intensità e prestazione misurata, e si guarda quale tetto lo blocca:
+\begin{itemize}
+  \item il decode (GEMV, \(I = 1\)) è sulla rampa della VRAM: 662\,GFLOP/s contro un massimo di 960. La leva sono i costi fissi (\R{ric:graph}) e i byte in volo (\R{ric:little}), non il calcolo;
+  \item il kernel Q8\_0 dei prompt ha intensità alta ma fa 9\,TFLOP/s: ben sotto il tetto FFMA di 60 e sotto il suo tetto interno di circa 30. La leva sono le conversioni, l'occupancy e la sovrapposizione dei caricamenti.
+\end{itemize}
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.72cm,y=1.05cm,font=\scriptsize]
+  % x = log2(flop/byte), y = log10(GFLOP/s) - 2
+  \draw[-{Latex[length=1.5mm]}] (-2,0) -- (12.6,0) node[anchor=north east,yshift=-9pt] {flop (o op) per byte letto dalla VRAM, scala log};
+  \draw[-{Latex[length=1.5mm]}] (-2,0) -- (-2,4.1) node[anchor=south west] {GFLOP/s, scala log};
+  \foreach \x/\l in {-2/0{,}25,0/1,2/4,4/16,6/64,8/256,10/1024,12/4096} {\draw (\x,0) -- (\x,-0.06); \node[below] at (\x,-0.06) {\l};}
+  \foreach \y/\l in {0/100,1/1000,2/10\,000,3/100\,000} {\draw (-2,\y) -- (-2.08,\y); \node[left] at (-2.08,\y) {\l};}
+  \draw[thick,nuovofr] (-2,0.380) -- (8.97,3.681) -- (12.3,3.681);
+  \draw[thick,nuovofr] (7.01,3.093) -- (12.3,3.093);
+  \draw[thick,nuovofr] (5.97,2.778) -- (12.3,2.778);
+  \draw[thick,cd,dashed] (4.97,2.477) -- (12.3,2.477);
+  \node[anchor=west,nuovofr] at (12.35,3.68) {tensor core int8: 480 TOPS};
+  \node[anchor=west,nuovofr] at (12.35,3.09) {tensor core bf16: 124};
+  \node[anchor=west,nuovofr] at (12.35,2.78) {FFMA fp32: 60};
+  \node[anchor=west,cd] at (12.35,2.44) {kernel Q8\_0 (interno): 30};
+  \node[anchor=south,nuovofr,rotate=23.7] at (2.3,1.72) {VRAM: 960 GB/s};
+  \fill[keyw] (0,0.821) circle (2.2pt) node[below right=1pt,text=black] {decode, GEMV: 662 GFLOP/s};
+  \fill[keyw] (9,1.987) circle (2.2pt) node[below=2pt,text=black,align=center] {kernel Q8\_0 dei prompt:\\circa 9\,700 GFLOP/s};
+\end{tikzpicture}
+\captionof{figure}{Il roofline della RTX 5080 con i tetti per unità (misurati) e il tetto interno del kernel Q8\_0, dovuto alle conversioni \code{I2F}. Due kernel di athanor: il decode tocca quasi la rampa della VRAM, il kernel Q8\_0 resta lontano da ogni tetto.}
+\label{fig:roofmulti}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Quanti byte in volo: occupancy contro ILP}{ric:little}
+\textbf{1. La legge di Little per la memoria.} Per sostenere una banda \(W\) con una latenza \(L\) servono in volo, in ogni istante,
+\[ W \times L = 960\ \text{GB/s} \times 310\ \text{ns} \approx 300\ \text{KB} \]
+su tutta la GPU, circa 3,5\,KB per SM. Sotto carico la latenza cresce, perché le richieste fanno la coda, e i byte necessari crescono con lei: meglio contare il doppio, circa 7\,KB per SM.
+
+\textbf{2. Due modi di metterli in volo.} I byte in volo per SM sono warp residenti \(\times\) 32 lane \(\times\) caricamenti in volo per lane \(\times\) byte per caricamento:
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Strategia & Warp per SM & In volo per lane & Byte & In volo per SM \\
+\midrule
+molti warp, un float ciascuno & 48 & 1 & 4 & 6\,KB: appena sufficiente \\
+pochi warp, un float ciascuno & 16 & 1 & 4 & 2\,KB: banda persa \\
+pochi warp, 4 caricamenti da 16 byte & 16 & 4 & 16 & 32\,KB: ampio margine \\
+\bottomrule
+\end{tabular}
+\end{center}
+La prima strada è l'\textbf{occupancy} (\R{ric:occ}): tanti warp, ognuno con poco in volo. La terza è l'\textbf{ILP}: pochi warp, ognuno con molto in volo. Funzionano entrambe. L'ILP costa registri per thread, ma si sposa bene con le tile grandi (\R{ric:tile}). È il punto del classico \emph{Better performance at lower occupancy} di V.~Volkov (GTC 2010).
+
+\textbf{3. Lo stesso conto per il calcolo.} Una FMA dipendente aspetta 4 cicli, e una partizione ne lancia una per ciclo. Servono quindi 4 istruzioni indipendenti in volo per partizione: 4 warp con una catena ciascuno, o un warp con 4 catene. È il conto degli accumulatori della CPU (\cpuR{21}), con i warp al posto dei registri.
+\inathanor{i GEMV del decode scelgono la terza strada: 4 caricamenti da 16 byte in volo per lane (\R{ric:volo}).}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Misurare: Nsight Systems e Nsight Compute}{ric:nsight}
+\textbf{1. Due strumenti, due domande.}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+ & Nsight Systems (\code{nsys}) & Nsight Compute (\code{ncu}) \\
+\midrule
+Domanda & dove va il tempo? che cosa si sovrappone? & perché \emph{questo} kernel è lento? \\
+Mostra & la linea del tempo di CPU e GPU: kernel, copie, pause, nodi dei graph, stream & i contatori di un kernel: occupancy raggiunta, banda per livello, settori per richiesta (coalescing), conflitti di banco, motivi di stallo dei warp \\
+Costo & basso: misura tutto il programma & alto: riesegue il kernel molte volte \\
+Permessi & utente normale & accesso ai contatori di prestazione (root, o un'opzione del driver) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\textbf{2. L'ordine giusto.} Prima \code{nsys}, per trovare i kernel che pesano e le pause tra loro; poi \code{ncu}, solo sui kernel che contano. È la stessa disciplina del profilo sulla CPU: misurare prima di ottimizzare.
+
+\textbf{Esempio, lo step 9.} \code{nsys} con \code{--cuda-graph-trace=node} (per vedere i singoli kernel dentro un graph) ed export in sqlite. Raggruppando per kernel e forma della grid si è visto subito dove si perdeva: la lm\_head a 905\,GB/s, le matrici medie a 650--800\,GB/s, le matrici minuscole che erano pura latenza. Per il kernel Q8\_0 servivano invece i contatori di \code{ncu}, e senza root una parte del distacco è rimasta senza spiegazione (\R{ric:thr}).
+\inathanor{Nsight Systems è installato senza root in \code{~/opt/nsys-extract}.}
+\end{richiamo}

@@ -1,0 +1,86 @@
+% Section F: numerics on the GPU (new).
+\section{La numerica sulla GPU}
+\gruppo{La numerica sulla GPU}
+Le regole della virgola mobile sono le stesse (\R{ric:float}, \R{ric:fma}). Cambiano quattro cose che decidono se la GPU dà gli stessi bit della CPU, o di se stessa da un'esecuzione all'altra.
+
+\begin{richiamo}{nuovo}{Le funzioni matematiche: \texttt{expf} non è una sola}{ric:math}
+\textbf{1. Ogni libreria ha la sua.} \(e^x\), \(\sin x\) e \(\log x\) non sono operazioni elementari: ogni libreria le calcola con il suo algoritmo, e il risultato può differire nell'ultimo bit. Il report CPU l'ha visto con glibc, tanto da riscrivere \code{expf} con i bit di glibc (step C2). Sulla GPU c'è un'altra libreria ancora:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Funzione & Dove & Errore massimo dichiarato \\
+\midrule
+\code{expf} di glibc & CPU & meno di 1\,ulp \\
+\code{expf} di CUDA & GPU & 2\,ulp \\
+\code{__expf} di CUDA (intrinseca) & GPU, unità SFU & \(2 + \lfloor |1{,}173\,x| \rfloor\) ulp \\
+esponenziale di athanor (step 12) & CPU e GPU, stesso codice & 0,89\,ulp \\
+\bottomrule
+\end{tabular}
+\end{center}
+\textbf{2. L'intrinseca.} \code{__expf} usa l'approssimazione hardware della SFU (\R{ric:sm}): è molto più veloce, ma l'errore cresce con \(|x|\). A \(x = -10\) può arrivare a \(2+11 = 13\) ulp, a \(x = -80\) a 95.
+
+\textbf{3. La conseguenza.} Con la stessa \(x\), CPU e GPU possono dare \(e^x\) diversi nell'ultimo bit, anche se entrambe le librerie sono "corrette". Se una softmax o una SiLU deve dare gli stessi bit sulle due macchine, l'esponenziale va scritto a mano, con operazioni i cui bit sono fissati dallo standard: FMA, \code{floor}, la costruzione di \(2^k\) sui bit dell'esponente.
+\inathanor{allo step 12 l'esponenziale della SiLU degli esperti è scritto così (0,89\,ulp). Un esperto deve dare gli stessi bit sulla CPU e sulla GPU, perché la sua posizione non deve cambiare i risultati (invariante 7). I kernel densi usano invece \code{expf} di CUDA: lì CPU e GPU si confrontano con la KL, non bit per bit.}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{I flag di \texttt{nvcc}: FMA e flush-to-zero}{ric:nvccflags}
+\textbf{1. I default.}
+\begin{center}\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Flag & Default & Che cosa fa & Con fast-math \\
+\midrule
+\code{--fmad} & \code{true} & fonde \code{a*b+c} in una FMA & \code{true} \\
+\code{--ftz} & \code{false} & azzera i subnormali & \code{true} \\
+\code{--prec-div} & \code{true} & divisione arrotondata IEEE & \code{false} \\
+\code{--prec-sqrt} & \code{true} & radice arrotondata IEEE & \code{false} \\
+ & & & e \code{expf} diventa \code{__expf} \\
+\bottomrule
+\end{tabular}
+\end{center}
+La differenza con la CPU sta nella prima riga. gcc con \code{-std=c11} non fonde mai di sua iniziativa; \code{nvcc} fonde di default ogni volta che può.
+
+\textbf{2. Un esempio con i numeri.} In fp32 prendiamo \(a = b = 1 + 2^{-12}\) e \(c = -(1 + 2^{-11})\), tutti rappresentabili esattamente. Il prodotto esatto è
+\[ a\cdot b = 1 + 2^{-11} + 2^{-24}. \]
+Vicino a 1 due float distano \(2^{-23}\), e \(2^{-24}\) è esattamente a metà. Si arrotonda al pari, cioè a \(1 + 2^{-11}\).
+\begin{itemize}
+  \item \textbf{Senza fusione} (gcc): \(\mathrm{fl}(a\cdot b) + c = (1+2^{-11}) - (1+2^{-11}) = 0\).
+  \item \textbf{Con fusione} (\code{nvcc}, FMA): \(a\cdot b + c\) è calcolato esatto e arrotondato una volta: \(2^{-24} \approx 5{,}96\cdot10^{-8}\).
+\end{itemize}
+Stessa riga di codice, due risultati. Con valori qualunque la differenza è nell'ultimo bit e capita spesso.
+
+\textbf{3. Come tenerla sotto controllo.} O si compila con \code{--fmad=false}, che rallenta tutto, o si scrive l'ordine esplicitamente con le intrinseche che il compilatore non tocca mai: \code{__fmul_rn(a, b)} (prodotto arrotondato), \code{__fadd_rn(a, b)} (somma arrotondata), \code{__fmaf_rn(a, b, c)} (FMA voluta).
+\inathanor{il Makefile non cambia i default di \code{nvcc}. I kernel che devono seguire un ordine preciso (attention, Gated DeltaNet a chunk) usano le intrinseche: per esempio \code{src/ops/cuda/gdn_chunk.cu} ha 26 \code{__fmul_rn}, 10 \code{__fmaf_rn} e 2 \code{__fadd_rn}.}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Riduzioni parallele e determinismo}{ric:det}
+\textbf{1. Da dove nasce il non determinismo.} Sulla CPU, a numero di thread fisso, un programma dà sempre gli stessi bit. Sulla GPU ci sono tre modi comuni di perderli:
+\begin{itemize}
+  \item \textbf{atomiche sui float} (\R{ric:sync}): l'ordine delle somme dipende da quale blocco arriva prima, e cambia a ogni esecuzione;
+  \item \textbf{alberi che dipendono dalla GPU}: se il numero di blocchi si sceglie in base agli SM disponibili (\code{gridDim} = numero di SM \(\times\) qualcosa), la stessa somma ha un albero diverso su una GPU diversa;
+  \item \textbf{librerie} che scelgono l'algoritmo in base alla forma e alla GPU, a volte con split-K e atomiche.
+\end{itemize}
+\textbf{Esempio.} Sommare \(10^8\), \(1\) e \(-10^8\) (fp32, \R{ric:float}). Con due blocchi che raggruppano \(\{10^8, 1\}\) e \(\{-10^8\}\) il risultato è 0, perché l'1 si perde nel primo blocco. Con un altro numero di blocchi, che raggruppa \(\{10^8, -10^8\}\) e \(\{1\}\), il risultato è 1. Stesso codice, stessi dati: è cambiata solo la forma del lancio.
+
+\textbf{2. Le regole per avere gli stessi bit.}
+\begin{enumerate}
+  \item Nessuna atomica sui float.
+  \item La forma del lancio (blocchi, thread, divisione del lavoro) dipende solo dalle dimensioni del problema, mai dalla GPU.
+  \item Ogni somma ha un albero fissato da quella forma (\R{ric:shfl}).
+  \item Se servono gli stessi bit anche sulla CPU, lo stesso albero va scritto anche lì.
+\end{enumerate}
+\inathanor{tutte e quattro, già viste in \R{ric:sync} e \R{ric:coda}: \code{kernel.cuh} dice che "l'ordine di una somma è fissato dalla forma del lancio"; i GEMV dividono le righe in base a \(K\) soltanto; lo step 12 scrive lo stesso albero sulle due macchine.}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Tensor core e numerica}{ric:tcnum}
+\textbf{1. Che cosa si sa.} In una \code{mma} bf16 \(\to\) fp32 i prodotti di due bf16 sono esatti, perché 8 bit di mantissa per 8 bit stanno nei 24 di un fp32. Ma come vengono sommati i 16 prodotti di ogni uscita, in che ordine e con quali arrotondamenti, NVIDIA non lo documenta.
+
+\textbf{2. Che cosa si è misurato.} Studi sperimentali su generazioni precedenti hanno trovato una somma interna diversa da una sequenza di FMA IEEE (Fasi, Higham, Mikaitis e Pranesh, \emph{Numerical behavior of NVIDIA tensor cores}, 2021, su V100, T4 e A100). I termini vengono allineati al più grande, i bit che escono vengono troncati invece di arrotondati, e si normalizza solo alla fine. Per Blackwell non ho trovato misure pubblicate.
+
+\textbf{3. La conseguenza.} Il risultato di un tensor core non coincide con nessun ordine di FMA che la CPU possa riprodurre. Quindi:
+\begin{itemize}
+  \item dove serve che CPU e GPU diano \emph{gli stessi bit}, non si usano i tensor core, o si usano solo dove la somma è esatta (per esempio prodotti int8 sommati in int32);
+  \item dove basta una tolleranza (KL contro il riferimento in fp32), i tensor core vanno benissimo.
+\end{itemize}
+\inathanor{l'attention del prefill (step 10) usa \code{mma.sync} e si confronta con la KL. Il prodotto Q8\_0 del MoE (step 12) resta sui core CUDA, nell'ordine canonico, per dare gli stessi bit della CPU. Fino a 4 volte più veloce, l'MMQ int8 di llama.cpp cambierebbe la numerica: è una delle decisioni aperte della fase di ottimizzazione.}
+\end{richiamo}

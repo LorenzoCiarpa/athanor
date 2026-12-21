@@ -1,0 +1,166 @@
+% Section C: the CUDA programming model (new).
+\clearpage
+\blocco{Blocco 3 \quad Il nuovo}{3}{nuovo}
+
+\section{Il modello di programmazione CUDA}
+\gruppo{Il modello di programmazione CUDA}
+Le sezioni C--G partono da zero. Questa spiega come si scrive e si lancia un programma per la GPU. La prossima (D) spiega come l'hardware lo esegue e dove si perde tempo.
+
+\begin{richiamo}{nuovo}{Kernel, grid, blocchi e thread}{ric:grid}
+\textbf{1. Il kernel.} Un \emph{kernel} è una funzione C++ marcata \code{__global__}, che la CPU lancia e la GPU esegue con molti thread insieme. Tutti eseguono lo stesso codice, e ognuno distingue il suo lavoro dagli indici che legge.
+
+\textbf{2. La gerarchia} (figura~\ref{fig:grid}). Un lancio crea una \textbf{grid} di \textbf{blocchi}, e ogni blocco ha lo stesso numero di \textbf{thread}, al massimo 1024:
+\[ \texttt{kernel<<<numero\_di\_blocchi, thread\_per\_blocco>>>(argomenti);} \]
+Dentro un blocco i thread sono raggruppati in warp da 32 (\R{ric:warp}). Ogni thread legge:
+\begin{itemize}
+  \item \code{threadIdx.x}: la sua posizione nel blocco, da 0 a \code{blockDim.x}\(-1\);
+  \item \code{blockIdx.x}: la posizione del suo blocco nella grid, da 0 a \code{gridDim.x}\(-1\).
+\end{itemize}
+L'indice globale \code{i = blockIdx.x * blockDim.x + threadIdx.x} numera tutti i thread della grid. Gli indici possono avere anche le componenti \code{.y} e \code{.z}, comode per le matrici.
+
+\textbf{3. Le regole dei blocchi.} Un blocco gira tutto su \emph{un} SM e ci resta finché non finisce. I blocchi sono indipendenti: la GPU li distribuisce sugli SM nell'ordine che vuole, alcuni insieme e altri dopo. Un kernel non deve mai supporre che due blocchi girino nello stesso momento.
+
+\textbf{Esempio.} Sommare due vettori di \(n = 10\,000\) elementi, con 256 thread per blocco. Servono \(\lceil 10\,000/256\rceil = 40\) blocchi, cioè 10\,240 thread. L'ultimo blocco copre gli indici da 9984 a 10\,239: solo i primi 16 thread hanno un elemento, gli altri 240 trovano \code{i >= n} e non fanno niente. Per questo nel codice di \R{ric:warp} c'è \code{if (i < n)}. I 40 blocchi finiscono su 40 degli 84 SM, quindi metà GPU resta ferma: un vettore così è troppo piccolo per la 5080.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[font=\bfseries] at (3.9,3.25) {grid: 40 blocchi};
+  \foreach \b in {0,...,9} {\draw[fill=nuovofr!15] (\b*0.8,2) rectangle ++(0.7,0.9); \node at (\b*0.8+0.35,2.45) {\b};}
+  \node at (8.35,2.45) {\dots}; \draw[fill=nuovofr!15] (8.8,2) rectangle ++(0.7,0.9); \node at (9.15,2.45) {39};
+  \draw[thick,nuovofr] (1.6,2) rectangle ++(0.7,0.9);
+  \draw[dashed] (1.6,2) -- (0,0.9); \draw[dashed] (2.3,2) -- (9.6,0.9);
+  \draw[fill=white] (0,-0.9) rectangle (9.6,0.9);
+  \node[anchor=north west,font=\bfseries] at (0,0.88) {blocco 2: 256 thread = 8 warp};
+  \foreach \w in {0,...,7} {\draw[fill=cb!25] (0.1+\w*1.18,-0.75) rectangle ++(1.08,0.9); \node[align=center,font=\tiny] at (0.64+\w*1.18,-0.3) {warp \w\\thread\\\the\numexpr\w*32\relax--\the\numexpr\w*32+31\relax};}
+  \node[anchor=west] at (9.7,2.45) {\code{blockIdx.x}};
+  \node[anchor=north west] at (0,-1.0) {nel blocco 2 il thread con \code{threadIdx.x} = 5 ha indice globale \(i = 2\cdot256+5 = 517\)};
+\end{tikzpicture}
+\captionof{figure}{Una grid di 40 blocchi da 256 thread. Ogni blocco è diviso in 8 warp; l'indice globale di un thread è \code{blockIdx.x * blockDim.x + threadIdx.x}.}
+\label{fig:grid}
+\end{minipage}\end{center}
+
+\textbf{4. Dal pool di thread alla grid.} Sulla CPU il pool di athanor divide un'op in \emph{task} (16 per thread dallo step C3) e i thread se li prendono uno alla volta. Sulla GPU i blocchi sono i task, e a distribuirli sugli SM è l'hardware. Il principio di finire tutti insieme resta: si lanciano molti più blocchi che SM (\R{ric:coda}).
+
+\textbf{5. Il lancio è asincrono.} \code{kernel<<<...>>>} mette il lavoro in una coda e ritorna subito; la CPU prosegue mentre la GPU lavora (\R{ric:stream}).
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Gli spazi di memoria}{ric:spazi}
+Un kernel vede più memorie, che differiscono per chi le vede, quanto durano e quanto costano (figura~\ref{fig:spazi}).
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Spazio & Chi la vede & Dove sta & Uso \\
+\midrule
+registri & un thread & register file dello SM & variabili locali; il livello più veloce \\
+local & un thread & VRAM, via L1 e L2 & spill e array locali indicizzati a runtime: da evitare (\R{ric:reg}) \\
+shared (\code{__shared__}) & i thread di un blocco & L1/shared dello SM & dati riusati dal blocco: tile, somme parziali; vive quanto il blocco \\
+global & tutti i thread e la CPU & VRAM, via L2 (e L1) & ingressi e uscite; resta tra un kernel e l'altro \\
+constant & tutti, in sola lettura & VRAM con cache dedicata & 64\,KB di parametri letti da tutti \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=gray!8,rounded corners=3pt] (0,0) rectangle (13.6,4.6);
+  \node[anchor=north west,font=\bfseries] at (0.1,4.55) {grid};
+  \foreach \b in {0,1} {
+    \begin{scope}[xshift=\b*5.4cm+0.3cm,yshift=1.3cm]
+      \draw[fill=nuovofr!8,rounded corners=2pt] (0,0) rectangle (5,2.8);
+      \node[anchor=north west,font=\bfseries] at (0.05,2.75) {blocco \b};
+      \draw[fill=ca!30] (0.2,1.75) rectangle (4.8,2.25); \node at (2.5,2.0) {shared memory del blocco};
+      \foreach \t in {0,1,2} {
+        \draw[fill=white] (0.2+\t*1.55,0.15) rectangle ++(1.4,1.4);
+        \node[font=\bfseries] at (0.9+\t*1.55,1.32) {thread};
+        \draw[fill=cb!30] (0.3+\t*1.55,0.75) rectangle ++(1.2,0.35); \node[font=\tiny] at (0.9+\t*1.55,0.92) {registri};
+        \draw[fill=cd!15] (0.3+\t*1.55,0.25) rectangle ++(1.2,0.35); \node[font=\tiny] at (0.9+\t*1.55,0.42) {local};
+        \draw[{Latex[length=1mm]}-{Latex[length=1mm]},gray] (0.9+\t*1.55,1.55) -- (0.9+\t*1.55,1.75);}
+    \end{scope}}
+  \draw[fill=cc!25] (0.3,0.2) rectangle (8.5,0.9); \node at (4.4,0.55) {global memory (VRAM): tutti i blocchi, tutti i kernel};
+  \draw[fill=ce!25] (8.8,0.2) rectangle (13.3,0.9); \node at (11.05,0.55) {constant: sola lettura};
+  \draw[{Latex[length=1.2mm]}-{Latex[length=1.2mm]}] (2.8,1.3) -- (2.8,0.9);
+  \draw[{Latex[length=1.2mm]}-{Latex[length=1.2mm]}] (8.2,1.3) -- (8.2,0.9);
+  \node[anchor=west] at (11.2,3.4) {\dots};
+\end{tikzpicture}
+\captionof{figure}{Chi vede che cosa: i registri e la local memory sono di un thread, la shared memory di un blocco, la global memory di tutti.}
+\label{fig:spazi}
+\end{minipage}\end{center}
+
+\textbf{Esempio: una tile in shared memory.} Un blocco di \(16\times16\) thread calcola una tile di \(C = A\cdot B\). A ogni passo carica insieme una fetta di \(A\) e una di \(B\), un valore per thread, e poi ogni thread legge 16 valori da ciascuna:
+\begin{lstlisting}[style=cu]
+__shared__ float As[16][16], Bs[16][16];       // una copia per blocco
+int r = threadIdx.y, c = threadIdx.x;
+float acc = 0.0f;
+for (int k0 = 0; k0 < K; k0 += 16) {
+    As[r][c] = A[(row0 + r) * K + k0 + c];     // ognuno carica un valore
+    Bs[r][c] = B[(k0 + r) * N + col0 + c];
+    __syncthreads();                           // aspetta che la tile sia completa
+    for (int k = 0; k < 16; ++k) acc += As[r][k] * Bs[k][c];
+    __syncthreads();                           // nessuno sovrascrive finché tutti hanno letto
+}
+C[(row0 + r) * N + col0 + c] = acc;
+\end{lstlisting}
+Ogni valore portato dalla VRAM viene letto 16 volte dalla shared memory. È la tile di \R{ric:tile} nella forma più semplice: un'uscita per thread invece di \(8\times8\).
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Sincronizzare: barriere, fine del kernel e atomiche}{ric:sync}
+\textbf{1. Dentro un blocco: \code{__syncthreads()}.} Nessun thread del blocco va oltre finché tutti non ci sono arrivati, e le scritture in shared memory fatte prima diventano visibili a tutti. Tutti i thread del blocco devono raggiungerla: una \code{__syncthreads()} dentro un \code{if} che solo alcuni prendono blocca il kernel.
+
+\textbf{2. Tra blocchi: la fine del kernel.} Due blocchi non possono aspettarsi dentro un kernel, perché magari non girano nello stesso momento (\R{ric:grid}). L'unica barriera globale è la fine del kernel: il kernel successivo nella stessa coda vede tutto ciò che il precedente ha scritto. Sulla CPU era la barriera del pool alla fine di un'op; qui è il confine tra due kernel.
+
+\textbf{3. Le operazioni atomiche} (\cpuR{17}). \code{atomicAdd(&x, v)} legge, somma e riscrive \code{x} senza che nessun altro thread si metta in mezzo. Il risultato è corretto, ma l'\emph{ordine} delle somme dipende da chi arriva prima: con i float i bit cambiano da un'esecuzione all'altra (\R{ric:det}).
+
+\textbf{Esempio: sommare \(n = 2^{20}\) float in tre modi} (figura~\ref{fig:riduzione}).
+\begin{enumerate}
+  \item \textbf{Un'atomica per elemento.} Ogni thread fa \code{atomicAdd(&totale, x[i])}. È corretto, ma un milione di atomiche sullo stesso indirizzo si mettono in fila, e l'ordine cambia a ogni esecuzione: lento e non deterministico.
+  \item \textbf{Albero nel blocco, un'atomica per blocco.} 4096 blocchi da 256 thread. Ogni blocco somma i suoi 256 valori in shared memory con un albero di 8 passi, separati da \code{__syncthreads()}. Poi un thread fa un'atomica con la somma del blocco. Sono 4096 atomiche invece di un milione: veloce. L'ordine tra i blocchi resta casuale, quindi non è ancora deterministico.
+  \item \textbf{Due kernel, ordine fisso.} Come il 2, ma ogni blocco scrive la sua somma in \code{parziali[blockIdx.x]}. Un secondo kernel somma i 4096 parziali con un albero fisso. Stessi bit a ogni esecuzione, a parità di numero di blocchi.
+\end{enumerate}
+Dentro il blocco l'albero si accorcia con gli shuffle di \R{ric:shfl}. Ogni warp riduce i suoi 32 valori in 5 passi, senza shared memory e senza barriere; poi gli 8 risultati dei warp passano per la shared memory:
+\begin{lstlisting}[style=cu]
+__global__ void somma_blocchi(const float *x, float *parziali) {
+    __shared__ float w[8];                          // una somma per warp
+    float v = x[blockIdx.x * 256 + threadIdx.x];
+    for (int h = 16; h >= 1; h /= 2) v += __shfl_xor_sync(0xffffffff, v, h);
+    if (threadIdx.x % 32 == 0) w[threadIdx.x / 32] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) {                         // il warp 0 somma gli 8 parziali
+        v = threadIdx.x < 8 ? w[threadIdx.x] : 0.0f;
+        for (int h = 4; h >= 1; h /= 2) v += __shfl_xor_sync(0xffffffff, v, h);
+        if (threadIdx.x == 0) parziali[blockIdx.x] = v;   // niente atomiche: ordine fisso
+    }
+}
+\end{lstlisting}
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.95cm,y=0.8cm,
+  c/.style={draw,minimum width=0.75cm,minimum height=0.4cm,inner sep=1pt}]
+  \node[anchor=west,font=\bfseries] at (-0.5,4.35) {un blocco di 8 thread, albero in shared memory};
+  \foreach \i in {0,...,7} \node[c,fill=nuovofr!12] (s0\i) at (\i,3.5) {\(x_\i\)};
+  \foreach \i in {0,...,3} {\node[c,fill=cb!20] (s1\i) at (\i,2.4) {};
+    \draw[-{Latex[length=1mm]}] (s0\i.south) -- (s1\i.north); \pgfmathtruncatemacro{\j}{\i+4}\draw[-{Latex[length=1mm]}] (s0\j.south) -- (s1\i.north);}
+  \foreach \i in {0,1} {\node[c,fill=cb!35] (s2\i) at (\i,1.3) {};
+    \draw[-{Latex[length=1mm]}] (s1\i.south) -- (s2\i.north); \pgfmathtruncatemacro{\j}{\i+2}\draw[-{Latex[length=1mm]}] (s1\j.south) -- (s2\i.north);}
+  \node[c,fill=cc!35] (s30) at (0,0.2) {\(\Sigma\)};
+  \draw[-{Latex[length=1mm]}] (s20.south) -- (s30.north); \draw[-{Latex[length=1mm]}] (s21.south) -- (s30.north);
+  \foreach \y in {2.95,1.85,0.75} \draw[dashed,keyw] (-0.5,\y) -- (7.5,\y);
+  \node[anchor=west,keyw] at (4.2,2.6) {\code{__syncthreads()}};
+  \node[anchor=west,keyw] at (2.2,1.5) {\code{__syncthreads()}};
+  \node[anchor=west,keyw] at (1.2,0.4) {\code{__syncthreads()}};
+  \begin{scope}[xshift=9.0cm]
+    \node[anchor=west,font=\bfseries] at (-0.5,4.35) {tutta la somma, versione 3};
+    \foreach \b in {0,...,4} \node[c,fill=nuovofr!12] (b\b) at (\b*0.9,3.5) {\tiny blocco};
+    \node at (4.9,3.5) {\dots};
+    \foreach \b in {0,...,4} {\node[c,fill=cb!25] (p\b) at (\b*0.9,2.1) {\tiny \(p_\b\)}; \draw[-{Latex[length=1mm]}] (b\b) -- (p\b);}
+    \node at (4.9,2.1) {\dots};
+    \node[anchor=west] at (4.6,2.8) {kernel 1};
+    \node[c,fill=cc!35,minimum width=2.6cm] (t) at (2.1,0.4) {kernel 2: \(\Sigma\,p_b\), albero fisso};
+    \foreach \b in {0,...,4} \draw[-{Latex[length=1mm]}] (p\b.south) -- (t.north);
+    \draw[dashed,keyw] (-0.5,1.3) -- (5.5,1.3); \node[anchor=west,keyw,font=\tiny] at (5.5,1.3) {fine del kernel 1};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{A sinistra, la riduzione dentro un blocco: ogni passo dimezza i valori, e una barriera separa i passi. A destra, la somma deterministica: i parziali dei blocchi in un array, poi un secondo kernel con un ordine fisso.}
+\label{fig:riduzione}
+\end{minipage}\end{center}
+\inathanor{\code{src/ops/cuda/kernel.cuh} ha proprio queste due funzioni. \code{k_warp_sum} è la farfalla con \code{__shfl_xor_sync}, e \code{k_block_sum} somma i totali dei warp nell'ordine dei warp. Nessun kernel usa atomiche: l'ordine di ogni somma è fissato dalla forma del lancio, quindi a parità di forme i bit sono sempre gli stessi.}
+\end{richiamo}

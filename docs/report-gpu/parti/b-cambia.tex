@@ -1,0 +1,429 @@
+% Section B: the same ideas in another form.
+\clearpage
+\blocco{Blocco 2 \quad Quello che cambia forma}{2}{cambia}
+
+\section{Stessa idea, altra forma}
+\gruppo{Stessa idea, altra forma}
+Ogni riquadro parte da ciò che sai sulla CPU (colonna di sinistra) e mostra che cosa diventa sulla GPU (colonna di destra). Poi spiega la differenza passo per passo.
+
+\begin{richiamo}{cambia}{Due progetti: latenza contro throughput}{ric:filosofie}
+\cpugpu{Pochi core grandi (8). Ognuno cerca di finire \emph{presto} un solo flusso di istruzioni: esecuzione fuori ordine, previsione dei salti, cache grandi (\cpuR{3}, \cpuR{4}, \cpuR{5}).}
+{Molti esecutori semplici (10\,752). Nessuno cerca di finire presto: si tengono pronti tanti flussi, e mentre uno aspetta se ne esegue un altro.}
+\textbf{1. Due modi di non perdere tempo.} Un programma aspetta di continuo: la memoria, o il risultato dell'istruzione prima. La CPU \emph{riduce} l'attesa, con cache grandi che rendono i dati vicini e con l'esecuzione fuori ordine che trova altro lavoro nello stesso thread. La GPU \emph{copre} l'attesa: tiene decine di gruppi di thread pronti, e a ogni ciclo ne esegue uno che non sta aspettando (\R{ric:latenza}).
+
+\textbf{2. Dove va il silicio.} Sulla CPU gran parte del core è controllo: rinomina, scheduler fuori ordine, predittore dei salti, cache. Sulla GPU gran parte dello SM sono unità di calcolo e registri, e il controllo è condiviso da 32 thread alla volta (figura~\ref{fig:filosofie}).
+
+\textbf{3. Il conto delle unità.}
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & CPU (9800X3D) & GPU (RTX 5080) \\
+\midrule
+Unità di calcolo & 8 core & 84 SM \\
+FMA fp32 per ciclo & \(8\times2\times16 = 256\) & \(84\times128 = 10\,752\) \\
+Frequenza & 5,27\,GHz & circa 2,85\,GHz \\
+Picco fp32 & 2,7\,TFLOP/s & circa 60\,TFLOP/s \\
+Thread tenuti pronti in hardware & 8 & \(84\times1536 = 129\,024\) \\
+Latenza di una lettura dalla memoria principale & circa 70\,ns & circa 310\,ns \\
+Banda della memoria principale & 62,7\,GB/s & 960\,GB/s \\
+\bottomrule
+\end{tabular}
+\end{center}
+Come si contano le FMA per ciclo. Sulla CPU: 8 core \(\times\) 2 unità con il moltiplicatore per core (FP0 e FP1, \cpuR{3}) \(\times\) 16 lane fp32 per unità da 512 bit. FP2 e FP3 sanno solo sommare, quindi non contano. Sulla GPU: 84 SM \(\times\) 4 partizioni \(\times\) 32 core CUDA. Il picco è FMA per ciclo \(\times\) 2 flop \(\times\) frequenza: \(256\times2\times5{,}27\cdot10^9 = 2{,}7\) TFLOP/s per la CPU.
+
+La GPU ha una latenza di memoria \emph{peggiore} di quella della CPU e una banda 15 volte maggiore. Funziona solo se il programma le dà abbastanza lavoro indipendente da riempire l'attesa.
+
+\textbf{Esempio, un'analogia.} La CPU è un cuoco esperto che prepara un piatto alla volta e mentre l'acqua bolle anticipa i passi successivi della stessa ricetta. La GPU è una mensa con cento cuochi semplici e mille piatti in coda: nessun cuoco è veloce, ma non c'è mai un fornello fermo, perché c'è sempre un altro piatto da girare.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \begin{scope}
+    \node[font=\small\bfseries] at (2.3,4.4) {un core Zen 5};
+    \draw[fill=cambiafr!20] (0,2.6) rectangle (4.6,4.1); \node[align=center] at (2.3,3.35) {controllo: fetch, decodifica, rinomina,\\scheduler fuori ordine, predittore};
+    \draw[fill=cc!30] (0,1.6) rectangle (4.6,2.5); \node at (2.3,2.05) {4 unità vettoriali da 512 bit + interi + load/store};
+    \draw[fill=ca!25] (0,0) rectangle (4.6,1.5); \node at (2.3,0.75) {cache L1 e L2 (1,05 MB)};
+  \end{scope}
+  \begin{scope}[xshift=6.2cm]
+    \node[font=\small\bfseries] at (3.4,4.4) {uno SM Blackwell};
+    \foreach \p in {0,1,2,3} {
+      \begin{scope}[xshift=\p*1.72cm]
+        \draw[fill=cambiafr!20] (0,3.6) rectangle (1.6,4.1); \node at (0.8,3.85) {scheduler};
+        \draw[fill=cb!20] (0,2.85) rectangle (1.6,3.5); \node at (0.8,3.17) {registri 64 KB};
+        \foreach \i in {0,...,7} \foreach \j in {0,...,3} \draw[fill=cc!40] (0.05+\i*0.19,1.55+\j*0.3) rectangle ++(0.16,0.25);
+        \draw[fill=keyw!25] (0,1.0) rectangle (1.6,1.45); \node at (0.8,1.22) {tensor core};
+      \end{scope}}
+    \draw[fill=ca!25] (0,0) rectangle (6.76,0.9); \node at (3.38,0.45) {L1 / shared memory, 128 KB};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{Proporzioni schematiche, non in scala: nel core CPU il controllo è una parte grande; nello SM i quadratini verdi sono i 128 core CUDA (32 per quarto), e il controllo è uno scheduler per ogni gruppo di 32.}
+\label{fig:filosofie}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Dal core allo SM}{ric:sm}
+\cpugpu{Il core: legge un flusso di istruzioni e lo esegue con i suoi registri, le sue unità e le sue cache (\cpuR{1}).}
+{Lo \emph{SM} (\emph{streaming multiprocessor}): legge \emph{molti} flussi, a gruppi di 32 thread, e li esegue con quattro quarti uguali che condividono L1 e shared memory.}
+\textbf{1. Un core CUDA non è un core.} Il nome è commerciale. Un "core CUDA" è una lane: un circuito che fa una FMA fp32 per ciclo, come una delle 16 lane di un'unità AVX-512. L'equivalente del core CPU è lo SM.
+
+\textbf{2. I quattro quarti.} Ogni SM è diviso in 4 \emph{partizioni} (o sotto-core). Ognuna ha (figura~\ref{fig:sm}):
+\begin{itemize}
+  \item uno \textbf{scheduler di warp}, che a ogni ciclo sceglie un gruppo di 32 thread pronto (un \emph{warp}, \R{ric:warp}) e gli fa eseguire un'istruzione;
+  \item un \textbf{register file} da 64\,KB (16\,384 registri da 32 bit), da cui leggono i suoi thread;
+  \item \textbf{32 core CUDA}. Su Blackwell ognuno sa fare fp32 \emph{oppure} int32, uno dei due in ogni ciclo (whitepaper NVIDIA);
+  \item un \textbf{tensor core}, per le moltiplicazioni di piccole matrici (\R{ric:tc});
+  \item unità di \textbf{load/store} e unità per le \textbf{funzioni speciali} (SFU: approssimazioni veloci di \(\sin\), \(2^x\), \(1/\sqrt{x}\)).
+\end{itemize}
+Le quattro partizioni condividono 128\,KB di memoria, divisa tra cache L1 e \textbf{shared memory} (\R{ric:spazi}), più le unità delle texture.
+
+\textbf{3. I numeri della 5080.} 84 SM, quindi 336 partizioni, 336 scheduler e 10\,752 core CUDA. In uno SM possono vivere al massimo 1536 thread (48 warp, 12 per partizione) e 24 blocchi\footnote{Il driver di questa macchina riporta 24 blocchi per SM; la \emph{Blackwell Tuning Guide} scrive 32.}.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[thick,nuovofr,rounded corners=3pt] (-0.15,-0.25) rectangle (14.55,6.25);
+  \node[anchor=north west,font=\small\bfseries,nuovofr] at (-0.1,6.2) {SM};
+  \foreach \p in {0,1,2,3} {
+    \begin{scope}[xshift=\p*3.6cm]
+      \draw[fill=white,rounded corners=2pt] (0,1.4) rectangle (3.4,5.65);
+      \node[font=\bfseries] at (1.7,5.45) {partizione \p};
+      \draw[fill=cambiafr!20] (0.1,4.75) rectangle (3.3,5.2); \node at (1.7,4.97) {scheduler di warp + dispatch};
+      \draw[fill=cb!20] (0.1,4.15) rectangle (3.3,4.65); \node at (1.7,4.4) {register file: 16\,384 × 32 bit};
+      \foreach \i in {0,...,7} \foreach \j in {0,...,3} \draw[fill=cc!40] (0.15+\i*0.39,2.6+\j*0.37) rectangle ++(0.33,0.31);
+      \node[fill=white,inner sep=1pt] at (1.7,3.17) {32 core CUDA (fp32 o int32)};
+      \draw[fill=keyw!25] (0.1,2.05) rectangle (1.65,2.5); \node at (0.87,2.27) {tensor core};
+      \draw[fill=ce!25] (1.75,2.05) rectangle (2.5,2.5); \node at (2.12,2.27) {LD/ST};
+      \draw[fill=cd!20] (2.6,2.05) rectangle (3.3,2.5); \node at (2.95,2.27) {SFU};
+      \node[gray,font=\tiny] at (1.7,1.7) {fino a 12 warp residenti};
+    \end{scope}}
+  \draw[fill=ca!25] (0,0) rectangle (14.4,1.1); \node at (7.2,0.55) {128 KB condivisi: cache L1 + shared memory (fino a 100 KB di shared)};
+\end{tikzpicture}
+\captionof{figure}{Uno SM Blackwell. Ogni partizione è un'unità da 32 lane con il suo scheduler e i suoi registri; le quattro condividono L1 e shared memory.}
+\label{fig:sm}
+\end{minipage}\end{center}
+\textbf{Esempio.} Una partizione esegue un'istruzione fp32 di un warp in un ciclo: 32 FMA. Lo SM ne esegue 4 per ciclo, cioè 128 FMA, e la GPU \(84\times128 = 10\,752\). A 2,85\,GHz sono \(10\,752\times2\times2{,}85\cdot10^9 \approx 61\) TFLOP/s, il picco fp32 misurato.
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Dalle lane ai thread: warp e SIMT}{ric:warp}
+\cpugpu{SIMD esplicito: scrivi un'istruzione che opera su 16 lane (\code{_mm512_add_ps}). Il codice vede il registro intero (\cpuR{2}).}
+{SIMT (\emph{single instruction, multiple threads}): scrivi il codice di \emph{un} thread, scalare. L'hardware raggruppa 32 thread in un \emph{warp} e li fa avanzare insieme, un'istruzione per tutti.}
+\textbf{1. Lo stesso calcolo, scritto nei due modi.} Sommare due vettori di \(n\) float:
+\begin{lstlisting}[style=cu]
+// CPU, AVX-512: un thread, 16 elementi per istruzione
+for (int64_t i = 0; i < n; i += 16) {
+    __m512 a = _mm512_loadu_ps(x + i), b = _mm512_loadu_ps(y + i);
+    _mm512_storeu_ps(z + i, _mm512_add_ps(a, b));
+}
+// GPU, CUDA: il codice di UN thread; se ne lanciano n
+__global__ void add(const float *x, const float *y, float *z, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;   // il mio elemento (R20)
+    if (i < n) z[i] = x[i] + y[i];
+}
+\end{lstlisting}
+Sulla CPU il ciclo e il vettore li scrivi tu. Sulla GPU scrivi il corpo per un elemento, e il parallelismo nasce dal lanciare molti thread.
+
+\textbf{2. Il warp è il vero vettore.} I 32 thread di un warp hanno ognuno i suoi registri, ma l'istruzione la decodifica e la lancia lo scheduler una volta sola per tutti. Un thread è quindi una lane con un nome: \code{threadIdx.x} è l'indice della lane, più il numero del warp. Un'istruzione \code{FADD} di un warp è l'analogo di una \code{vaddps}, solo con 32 lane invece di 16 (figura~\ref{fig:warp}).
+
+\textbf{3. Perché "thread" e non "lane".} Perché ogni thread può prendere un ramo diverso, chiamare funzioni e leggere indirizzi diversi, come un thread vero. L'hardware gestisce i casi in cui i 32 non vanno d'accordo (\R{ric:div}). Il programmatore vede thread indipendenti; le prestazioni invece dipendono da quanto i 32 di un warp si comportano allo stesso modo.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.33cm,y=0.5cm,font=\scriptsize]
+  \node[anchor=east] at (-0.3,3.5) {warp 0};
+  \foreach \i in {0,...,31} {\draw[fill=nuovofr!15] (\i,3) rectangle ++(1,1); \node[font=\tiny] at (\i+0.5,3.5) {\i};}
+  \node[anchor=east] at (-0.3,1.5) {registro \texttt{R2}};
+  \foreach \i in {0,...,31} {\draw[fill=cb!15] (\i,1) rectangle ++(1,1);}
+  \node[font=\tiny] at (0.5,1.5) {\(x_0\)}; \node[font=\tiny] at (1.5,1.5) {\(x_1\)}; \node[font=\tiny] at (31.5,1.5) {\(x_{31}\)};
+  \node[anchor=east] at (-0.3,-0.5) {registro \texttt{R3}};
+  \foreach \i in {0,...,31} {\draw[fill=cc!15] (\i,-1) rectangle ++(1,1);}
+  \node[font=\tiny] at (0.5,-0.5) {\(y_0\)}; \node[font=\tiny] at (1.5,-0.5) {\(y_1\)}; \node[font=\tiny] at (31.5,-0.5) {\(y_{31}\)};
+  \draw[decorate,decoration={brace,amplitude=4pt}] (0,4.2) -- (32,4.2) node[midway,above=3pt] {un'istruzione \texttt{FADD R4, R2, R3}: 32 somme, una per thread, nello stesso ciclo};
+  \node[anchor=west,align=left] at (32.3,0.5) {ogni thread\\ha i suoi\\\texttt{R2}, \texttt{R3}};
+\end{tikzpicture}
+\captionof{figure}{Un warp: 32 thread, ognuno con la sua copia di ogni registro; un'istruzione li fa avanzare tutti. È un registro \code{zmm} con 32 lane invece di 16.}
+\label{fig:warp}
+\end{minipage}\end{center}
+\inathanor{tutti i kernel di \code{src/ops/cuda/} sono scritti così: il codice di un thread, che legge il suo indice e lavora sul suo pezzo.}
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Dalle maschere alla divergenza}{ric:div}
+\cpugpu{Un \code{if} su dati vettoriali si fa a mano: si calcolano entrambi i rami e si sceglie lane per lane con una maschera \code{k} (\cpuR{14}).}
+{Un \code{if} si scrive normalmente. Se i 32 thread di un warp vanno da parti diverse, l'hardware esegue \emph{entrambi} i rami, uno dopo l'altro, spegnendo i thread che non ci devono stare.}
+\textbf{1. Che cosa succede.} Il warp ha un solo flusso di istruzioni. Quando la condizione vale per alcuni thread e non per altri, lo scheduler esegue prima il ramo \code{if} con attivi solo i thread che lo prendono, poi il ramo \code{else} con gli altri, e alla fine li riunisce. È la stessa maschera della CPU, ma la gestisce l'hardware.
+
+\textbf{2. Il costo.} Un warp divergente paga la somma dei due rami, non il massimo (figura~\ref{fig:div}). Se la condizione è la stessa per tutto il warp, per esempio dipende solo da \code{blockIdx} o dal numero del warp, non c'è divergenza e si paga solo il ramo preso.
+
+\textbf{Esempio.} Il ramo A costa 10 istruzioni, il ramo B 20.
+\begin{itemize}
+  \item \texttt{if (threadIdx.x \% 2 == 0) A(); else B();}: in ogni warp metà va in A e metà in B. Ogni warp paga 30 istruzioni, e in ognuna lavora metà dei thread.
+  \item \texttt{if ((threadIdx.x / 32) \% 2 == 0) A(); else B();}: i warp pari vanno tutti in A, i dispari tutti in B. Ogni warp paga 10 o 20 istruzioni, con tutti i thread attivi.
+\end{itemize}
+Stesso lavoro totale, ma la seconda forma è circa due volte più veloce.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.36cm,y=0.42cm,font=\scriptsize]
+  \node[anchor=west,font=\bfseries] at (0,4.6) {divergente: \texttt{threadIdx.x \% 2}};
+  \foreach \i in {0,...,15} {\pgfmathsetmacro{\c}{mod(\i,2)==0 ? "cc!55" : "gray!12"}\draw[fill=\c] (\i,2.8) rectangle ++(1,1);}
+  \foreach \i in {0,...,15} {\pgfmathsetmacro{\c}{mod(\i,2)==1 ? "cb!55" : "gray!12"}\draw[fill=\c] (\i,1.6) rectangle ++(1,1);}
+  \node[anchor=west] at (16.3,3.3) {ramo A: 10 istruzioni, metà thread};
+  \node[anchor=west] at (16.3,2.1) {ramo B: 20 istruzioni, metà thread};
+  \node[anchor=west] at (16.3,0.9) {totale: 30 istruzioni per warp};
+  \node[font=\tiny] at (8,0.9) {(16 thread di 32 disegnati)};
+  \begin{scope}[yshift=-2.7cm]
+    \node[anchor=west,font=\bfseries] at (0,4.6) {uniforme per warp: \texttt{(threadIdx.x / 32) \% 2}};
+    \foreach \i in {0,...,15} \draw[fill=cc!55] (\i,2.8) rectangle ++(1,1);
+    \foreach \i in {0,...,15} \draw[fill=cb!55] (\i,1.6) rectangle ++(1,1);
+    \node[anchor=east] at (-0.2,3.3) {warp 0}; \node[anchor=east] at (-0.2,2.1) {warp 1};
+    \node[anchor=west] at (16.3,3.3) {warp 0: solo A, 10 istruzioni, tutti attivi};
+    \node[anchor=west] at (16.3,2.1) {warp 1: solo B, 20 istruzioni, tutti attivi};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{In grigio i thread spenti. Nel caso divergente ogni warp attraversa entrambi i rami a metà carico.}
+\label{fig:div}
+\end{minipage}\end{center}
+\textbf{3. I cicli e i limiti.} Lo stesso vale per i cicli. Se un thread del warp fa 100 iterazioni e gli altri 10, il warp ne fa 100, e i 31 thread finiti aspettano spenti. Per questo un kernel di matmul gestisce il bordo della matrice con cura: i thread fuori dal bordo restano spenti per tutto il ciclo.
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Nascondere la latenza: dal fuori ordine al cambio di warp}{ric:latenza}
+\cpugpu{Un thread solo. Il core guarda avanti nel flusso (centinaia di istruzioni) e anticipa quelle indipendenti: esecuzione fuori ordine (\cpuR{3}, \cpuR{4}).}
+{Ogni warp esegue \emph{in ordine}: se un'istruzione aspetta un dato, quel warp si ferma. Lo scheduler, al ciclo dopo, lancia un'istruzione di un \emph{altro} warp pronto, senza costo.}
+\textbf{1. Perché cambiare warp è gratis.} Sulla CPU passare da un thread all'altro richiede al sistema operativo di salvare e ricaricare i registri: microsecondi. Sulla GPU i registri di tutti i warp residenti stanno \emph{già} nel register file. Lo scheduler sceglie semplicemente da quale warp prendere la prossima istruzione: zero cicli.
+
+\textbf{2. Quanti warp servono: la legge di Little.} Per tenere occupata un'unità servono tante istruzioni indipendenti in volo quanto è la latenza per il ritmo:
+\[ \text{lavoro in volo} = \text{latenza} \times \text{ritmo}. \]
+Le latenze misurate su GB203 sono molto diverse tra loro (arXiv 2507.10789):
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Operazione & Latenza (cicli) & A 2,85\,GHz \\
+\midrule
+FMA fp32 dipendente & 4 & 1,4\,ns \\
+lettura con hit in L1 & 30--40 & circa 12\,ns \\
+lettura con hit in L2 & circa 360 & circa 125\,ns \\
+lettura dalla VRAM & circa 880 & circa 310\,ns \\
+\bottomrule
+\end{tabular}
+\end{center}
+\textbf{Esempio 1, il calcolo.} Una partizione lancia un'istruzione per ciclo, e una FMA dipendente aspetta 4 cicli quella prima. Con un solo warp che fa una catena di FMA, la partizione lavora un ciclo su 4. Bastano 4 warp, o un warp con 4 catene indipendenti (\emph{ILP}, come i 4 accumulatori della CPU in \cpuR{21}), per riempirla.
+
+\textbf{Esempio 2, la memoria.} Ogni warp legge un valore dalla VRAM e poi fa 20 istruzioni che lo usano. Per coprire 880 cicli di attesa servono \(880/20 = 44\) warp pronti per partizione, ma ce ne stanno al massimo 12. Con un solo caricamento alla volta per warp la partizione resta ferma per tre quarti del tempo. La soluzione è avere \emph{più caricamenti in volo per warp}, cioè chiedere molti dati prima di usarli (\R{ric:volo}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.36cm,y=0.5cm,font=\scriptsize]
+  \foreach \w/\c in {0/ca,1/cb,2/cc,3/ce} {
+    \node[anchor=east] at (-0.2,-\w*0.9+0.45) {warp \w};
+  }
+  % issue slots: each warp issues one instruction then waits 3 cycles (FMA latency 4)
+  \foreach \t in {0,...,31} {
+    \pgfmathtruncatemacro{\w}{mod(\t,4)}
+    \ifcase\w \def\c{ca}\or \def\c{cb}\or \def\c{cc}\or \def\c{ce}\fi
+    \draw[fill=\c!60] (\t,-\w*0.9) rectangle ++(1,0.9);
+    \draw[fill=\c!12] (\t+1,-\w*0.9) rectangle ++(3,0.9);
+  }
+  \draw[-{Latex[length=1.2mm]}] (0,-4.0) -- (36,-4.0) node[below left] {cicli: lo scheduler lancia un'istruzione a ogni ciclo};
+\end{tikzpicture}
+\captionof{figure}{Quattro warp con catene di FMA (latenza 4): mentre uno aspetta il suo risultato (colore chiaro), lo scheduler lancia l'istruzione di un altro (colore pieno). Con un warp solo, tre cicli su quattro resterebbero vuoti.}
+\label{fig:latenza}
+\end{minipage}\end{center}
+\textbf{3. La conseguenza.} Sulla CPU un thread solo può andare al massimo della velocità. Sulla GPU no: un kernel deve avere \emph{molti} warp residenti, o molto lavoro indipendente in ogni warp, o entrambe le cose. Quanti warp possono stare in uno SM è l'\emph{occupancy} (\R{ric:occ}).
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Dai 32 registri \texttt{zmm} al register file condiviso}{ric:reg}
+\cpugpu{32 registri vettoriali per core, fissi, per un thread (\cpuR{2}). Il compilatore li usa tutti; se non bastano, spill in memoria.}
+{65\,536 registri da 32 bit per SM (256\,KB), \emph{divisi} tra tutti i thread residenti. Ogni thread ne usa quanti ne decide il compilatore, fino a 255.}
+\textbf{1. La divisione.} Il register file di uno SM è uno solo, e si divide tra i thread che vi abitano. Più registri usa ogni thread, meno thread ci stanno:
+\begin{center}\small
+\begin{tabular}{@{}rrrl@{}}
+\toprule
+Registri per thread & Thread per SM & Warp per SM & Nota \\
+\midrule
+32 & 1536 & 48 & il massimo di thread: 49\,152 registri usati su 65\,536 \\
+64 & 1024 & 32 & \\
+128 & 512 & 16 & il kernel Q8\_0 dei prompt di athanor (\R{ric:thr}) \\
+255 & 256 & 8 & il massimo per thread \\
+\bottomrule
+\end{tabular}
+\end{center}
+\textbf{2. Il compromesso.} Più registri per thread vogliono dire tile più grandi (\R{ric:tile}) e più dati in volo per thread. Meno registri vogliono dire più warp per coprire la latenza (\R{ric:latenza}). Non esiste un valore giusto in assoluto: è il primo parametro che si guarda in un kernel. \code{nvcc -Xptxas -v} stampa i registri di ogni kernel; \code{__launch_bounds__} chiede al compilatore di restare sotto un limite.
+
+\textbf{3. Lo spill.} Se un thread ha bisogno di più registri di quelli concessi, il compilatore salva valori in \emph{local memory}. Il nome inganna: è memoria privata del thread, ma sta in VRAM, passa per L1 e L2, e costa come una lettura vera. È lo spill della CPU, con conseguenze molto più gravi.
+
+\textbf{Esempio, i conti di grandezza.} Uno SM ha 256\,KB di registri, un core Zen 5 circa 24\,KB di registri vettoriali fisici (384 da 64 byte). La GPU ha più spazio nei registri che nella L1: è il livello di memoria più grande e più veloce che ha.
+\end{richiamo}
+
+\begin{richiamo}{cambia}{La gerarchia di memoria della GPU}{ric:mem}
+\cpugpu{Registri, L1 (48\,KB), L2 (1\,MB) per core, L3 (96\,MB) condivisa, RAM (62,7\,GB/s). Tutte le cache sono gestite dall'hardware (\cpuR{5}).}
+{Registri (256\,KB per SM), L1 e shared memory (128\,KB per SM), L2 (64\,MiB) condivisa da tutta la GPU, VRAM (16\,GB, 960\,GB/s). La shared memory la gestisce il programma.}
+\textbf{1. I livelli} (figura~\ref{fig:mem}). Sono gli stessi della CPU con due differenze. La prima: c'è un livello \emph{gestito a mano}, la shared memory. È la stessa memoria fisica della L1, ma ci finisce solo ciò che il kernel ci scrive, e la vedono tutti i thread di un blocco (\R{ric:spazi}). La seconda: la L2 è unica per tutta la GPU. Fa la parte della L3 della CPU, ed è il punto in cui gli SM si incontrano.
+
+\textbf{2. Latenze peggiori, banda migliore.} Una lettura dalla L1 della GPU costa 30--40 cicli contro i 4 della CPU, e una dalla VRAM circa 310\,ns contro i 70 della RAM. In compenso la banda verso la VRAM è 15 volte quella verso la RAM. È il principio di \R{ric:filosofie}: la GPU non rende veloce la singola lettura, ne fa moltissime insieme.
+
+\textbf{3. Oltre la VRAM.} Sotto la VRAM c'è il PCIe e poi la RAM della CPU: 63\,GB/s teorici, 15 volte meno della VRAM (\R{ric:pcie}). Tutto ciò che la GPU usa spesso deve stare in VRAM.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,y=0.62cm]
+  \node[anchor=west,font=\scriptsize\bfseries] at (3.8,0.75) {latenza};
+  \node[anchor=west,font=\scriptsize\bfseries] at (7.0,0.75) {capacità e banda};
+  \foreach \y/\w/\c/\t/\l/\b in {
+     0/2.6/nuovofr!32/{Registri}/{nessuna}/{256 KB per SM},
+    -1/3.8/nuovofr!24/{L1 / shared memory}/{30--40 cicli (12 ns)}/{128 KB per SM},
+    -2/5.0/nuovofr!17/{L2, condivisa}/{circa 360 cicli (125 ns)}/{64 MiB, tutta la GPU},
+    -3/6.2/nuovofr!11/{VRAM GDDR7}/{circa 880 cicli (310 ns)}/{16 GB, 960 GB/s},
+    -4.3/7.2/cambiafr!12/{PCIe 5.0 x16, poi RAM della CPU}/{µs per una copia}/{63 GB/s per direzione}} {
+    \draw[fill=\c,draw=accent] (-\w/2,\y) rectangle (\w/2,\y-0.85);
+    \node at (0,\y-0.42) {\t};
+    \node[anchor=west] at (3.8,\y-0.42) {\l};
+    \node[anchor=west] at (7.0,\y-0.42) {\b};
+  }
+  \draw[dashed,gray] (-3.9,-3.95) -- (10.4,-3.95); \node[anchor=north east,gray] at (-3.9,-3.95) {fuori dalla GPU};
+  \draw[-{Latex[length=1.6mm]},gray] (-4.1,-3.85) -- (-4.1,0) node[midway,sloped,above] {più vicina, più veloce};
+\end{tikzpicture}
+\captionof{figure}{La gerarchia della RTX 5080. Capacità dal whitepaper NVIDIA e dal driver; latenze misurate su GB203 (arXiv 2507.10789), convertite a 2,85\,GHz; per confronto Chips and Cheese misura circa 122--133\,ns di L2 e 329\,ns di VRAM su altri chip Blackwell.}
+\label{fig:mem}
+\end{minipage}\end{center}
+\textbf{Esempio.} I pesi dello 0.8B (1,5\,GB) non entrano nella L2 (64\,MiB): ogni token li rilegge tutti dalla VRAM, ed è il tetto del decode. Il vettore \(x\) di un token (2\,KB) invece sta comodo in L1, e ogni riga di pesi lo rilegge da lì.
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Dal prefetch ai caricamenti in volo}{ric:volo}
+\cpugpu{Il \emph{prefetcher} riconosce le letture in sequenza e carica le linee prima che servano (\cpuR{7}).}
+{Il programma chiede \emph{molti} dati prima di usarli: più caricamenti in volo per thread, caricamenti larghi, copie asincrone verso la shared memory.}
+\textbf{1. Il problema.} Per la legge di Little (\R{ric:latenza}) la banda della VRAM si raggiunge solo se ci sono abbastanza byte in volo: \(960\,\text{GB/s}\times310\,\text{ns}\approx 300\,\text{KB}\) in ogni istante, su tutta la GPU, e di più sotto carico, perché la latenza cresce (\R{ric:little}). Un thread che legge un float e lo usa subito ne tiene in volo 4 byte.
+
+\textbf{2. Le tre leve.}
+\begin{itemize}
+  \item \textbf{Caricamenti larghi}: un thread legge 16 byte in un'istruzione (\code{float4}, \code{uint4}). Un warp chiede così 512 byte in una volta.
+  \item \textbf{Più caricamenti prima dell'uso}: il thread lancia 4 letture e solo dopo comincia a calcolare. Le 4 attese si sovrappongono (figura~\ref{fig:volo}).
+  \item \textbf{Copie asincrone} (\code{cp.async}): la copia dalla VRAM alla shared memory parte e il thread continua a calcolare sul pezzo precedente. È il doppio buffer, e fa da prefetch fatto a mano.
+\end{itemize}
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.32cm,y=0.5cm,font=\scriptsize]
+  \node[anchor=west,font=\bfseries] at (0,3.9) {un caricamento alla volta};
+  \foreach \k in {0,1,2,3} {
+    \draw[fill=ca!45] (\k*11,2.6) rectangle ++(1,0.9);
+    \draw[fill=ca!10] (\k*11+1,2.6) rectangle ++(9,0.9);
+    \draw[fill=cc!55] (\k*11+10,2.6) rectangle ++(1,0.9);}
+  \node[anchor=west] at (44.5,3.05) {4 attese in fila};
+  \node[anchor=west,font=\bfseries] at (0,1.6) {quattro caricamenti in volo};
+  \foreach \k in {0,1,2,3} {
+    \draw[fill=ca!45] (\k,0.3-\k*0.25) rectangle ++(1,0.9);
+    \draw[fill=ca!10] (\k+1,0.3-\k*0.25) rectangle ++(9,0.9);}
+  \foreach \k in {0,1,2,3} \draw[fill=cc!55] (13+\k,0.3) rectangle ++(1,0.9);
+  \node[anchor=west] at (18,0.75) {un'attesa sola: circa 4 volte più byte al secondo};
+  \draw[-{Latex[length=1.2mm]}] (0,-1.2) -- (46,-1.2) node[below left] {tempo};
+  \node[anchor=west] at (0,-2.0) {\tikz\draw[fill=ca!45] (0,0) rectangle (0.3,0.25); richiesta \quad \tikz\draw[fill=ca!10] (0,0) rectangle (0.3,0.25); attesa della VRAM \quad \tikz\draw[fill=cc!55] (0,0) rectangle (0.3,0.25); calcolo};
+\end{tikzpicture}
+\captionof{figure}{La stessa quantità di dati, letta con un caricamento alla volta o con quattro in volo.}
+\label{fig:volo}
+\end{minipage}\end{center}
+\inathanor{i GEMV del decode (step 9) leggono i pesi a pezzi da 16 byte, 4 in volo per lane, con \code{ld.global.nc.L1::no_allocate}, cioè senza farli passare dalla L1. Così la L1 tiene il vettore \(x\), che serve a tutte le righe: +6\,\% sull'intero decode. Le matrici medie arrivano a 650--800\,GB/s, la lm\_head a 905\,GB/s.}
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Dagli shuffle AVX-512 agli shuffle di warp}{ric:shfl}
+\cpugpu{Gli shuffle e le permutazioni spostano valori tra le lane di un registro (\cpuR{15}, \cpuR{16}).}
+{\code{__shfl_xor_sync(mask, v, h)}: ogni thread riceve il valore \code{v} del thread il cui indice è il suo con il bit \(h\) invertito. Senza passare dalla memoria.}
+\textbf{1. Che cosa fa.} Dentro un warp un thread non vede i registri degli altri. Lo shuffle è il modo di scambiarsi valori: in un'istruzione ogni lane \(j\) legge il registro della lane \(j \oplus h\), dove \(\oplus\) è lo XOR bit per bit. Con \(h=1\) si scambiano 0 con 1, 2 con 3 e così via; con \(h=2\), 0 con 2, 1 con 3; con \(h=16\), 0 con 16.
+
+\textbf{2. La riduzione a farfalla.} Per sommare i 32 valori di un warp:
+\begin{lstlisting}[style=cu]
+for (int h = 16; h >= 1; h /= 2)
+    v += __shfl_xor_sync(0xffffffff, v, h);   // 5 passi: tutte le lane hanno la somma
+\end{lstlisting}
+Dopo 5 passi ogni lane ha la somma di tutti. L'albero è fisso, sempre lo stesso, quindi il risultato ha sempre gli stessi bit (figura~\ref{fig:shfl}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=1.15cm,y=0.95cm,font=\scriptsize,
+  v/.style={draw,fill=nuovofr!12,minimum width=0.85cm,minimum height=0.42cm,inner sep=1pt}]
+  \foreach \j in {0,...,7} {\node[v] (a\j) at (\j,0) {\(a_\j\)};}
+  \foreach \j in {0,...,7} {\node[v] (b\j) at (\j,-1.3) {};}
+  \foreach \j in {0,...,7} {\node[v] (c\j) at (\j,-2.6) {};}
+  \foreach \j in {0,...,7} {\node[v,fill=cc!25] (d\j) at (\j,-3.9) {\(\Sigma\)};}
+  \foreach \j in {0,...,7} {\pgfmathtruncatemacro{\k}{\j<4 ? \j+4 : \j-4}\draw[-{Latex[length=1mm]},cb] (a\k.south) -- (b\j.north);}
+  \foreach \j in {0,...,7} {\pgfmathtruncatemacro{\k}{mod(\j,4)<2 ? \j+2 : \j-2}\draw[-{Latex[length=1mm]},cc] (b\k.south) -- (c\j.north);}
+  \foreach \j in {0,...,7} {\pgfmathtruncatemacro{\k}{mod(\j,2)==0 ? \j+1 : \j-1}\draw[-{Latex[length=1mm]},ce] (c\k.south) -- (d\j.north);}
+  \node[anchor=west] at (8,-0.65) {\(h=4\): \(j\) legge \(j\oplus4\)};
+  \node[anchor=west] at (8,-1.95) {\(h=2\)};
+  \node[anchor=west] at (8,-3.25) {\(h=1\)};
+\end{tikzpicture}
+\captionof{figure}{La farfalla su 8 lane (su 32 i passi sono 5). A ogni passo ogni lane somma il valore della lane accoppiata: dopo \(h=4\) la lane 0 ha \(a_0{+}a_4\), dopo \(h=2\) ha \((a_0{+}a_4){+}(a_2{+}a_6)\), dopo \(h=1\) la somma di tutti. Alla fine tutte le lane hanno la somma, con lo stesso albero.}
+\label{fig:shfl}
+\end{minipage}\end{center}
+\inathanor{l'ordine canonico del prodotto Q8\_0 dello step 12 sfrutta proprio questo. Le 16 somme parziali si riducono con "lane \(j\) += lane \(j \oplus h\)": sulla CPU sono le 16 lane di un registro AVX-512, sulla GPU mezzo warp con \code{__shfl_xor_sync}. Stesso albero, stessi bit sulle due macchine.}
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Da \texttt{VDPBF16PS} ai tensor core}{ric:tc}
+\cpugpu{\code{VDPBF16PS}: 16 lane, ognuna somma 2 prodotti bf16 nel suo accumulatore fp32. 32 moltiplicazioni-somme per istruzione.}
+{\code{mma.sync.m16n8k16}: un \emph{warp} moltiplica una matrice \(16\times16\) per una \(16\times8\) in bf16 e somma in una \(16\times8\) fp32. 2048 moltiplicazioni-somme per istruzione.}
+\textbf{1. Che cosa calcola.} \(D = A\cdot B + C\), con \(A\) di \(16\times16\) e \(B\) di \(16\times8\) in bf16, \(C\) e \(D\) di \(16\times8\) in fp32 (figura~\ref{fig:mma}). È un'istruzione \emph{del warp}: le matrici sono sparse nei registri dei 32 thread, in pezzi chiamati \emph{frammenti}. Ogni thread tiene 8 valori di \(A\) (4 registri), 4 di \(B\) (2 registri) e 4 di \(C\).
+
+\textbf{2. Quanto rende.} Le misure sulla 5080 (\R{ric:thr}):
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Istruzione & Molt.-somme per ciclo per SM & Picco misurato \\
+\midrule
+\code{FFMA} fp32 sui core CUDA & 128 & circa 60 TFLOP/s \\
+\code{mma} bf16 \(\to\) fp32 & 256 & circa 124 TFLOP/s \\
+\code{mma} int8 \(\to\) int32 & 1024 & 470--495 TOPS \\
+\bottomrule
+\end{tabular}
+\end{center}
+Sulle GeForce il bf16 con accumulo fp32 va "solo" il doppio dei core CUDA. L'fp16 con accumulo fp16 va, secondo la specifica, il doppio ancora, ma athanor accumula in fp32. L'int8 va 4 volte il bf16, ed è la strada dei kernel quantizzati di llama.cpp (MMQ).
+
+\textbf{3. La condizione.} I tensor core rendono solo se i dati arrivano abbastanza in fretta: un'istruzione consuma 384 valori bf16 di \(A\) e \(B\). Servono tile grandi in shared memory (\R{ric:tile}) e caricamenti in volo (\R{ric:volo}). Per il decode a batch 1 non servono: lì il limite è la banda (\R{ric:roof}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.26cm,y=0.26cm,font=\scriptsize]
+  \draw[fill=ca!25] (0,0) rectangle (16,16); \node at (8,3.5) {\(A\): \(16\times16\) bf16};
+  \node at (17.5,8) {\(\times\)};
+  \draw[fill=cc!25] (19,4) rectangle (27,20); \node[align=center] at (23,12) {\(B\):\\\(16\times8\)\\bf16};
+  \node at (28.5,8) {+};
+  \draw[fill=cb!25] (30,4) rectangle (38,20); \node[align=center] at (34,12) {\(C\):\\\(16\times8\)\\fp32};
+  \node at (39.5,8) {=};
+  \draw[fill=keyw!20] (41,4) rectangle (49,20); \node[align=center] at (45,12) {\(D\):\\\(16\times8\)\\fp32};
+  % thread 0 fragment of A: rows 0 and 8, columns 0-1 and 8-9
+  \foreach \r/\c in {0/0,0/8,8/0,8/8} \draw[fill=keyw!70] (\c,15-\r) rectangle ++(2,1);
+  \node[anchor=north west,align=left] at (0,-0.5) {in rosso i valori di \(A\) che tiene il thread 0: \(16\times16/32 = 8\) per thread};
+\end{tikzpicture}
+\captionof{figure}{Un'istruzione \code{mma.sync.m16n8k16}: 2048 moltiplicazioni-somme, sparse sui 32 thread di un warp. La disposizione esatta dei frammenti è fissata dalla documentazione PTX.}
+\label{fig:mma}
+\end{minipage}\end{center}
+\inathanor{l'attention del prefill dello step 10 è una FlashAttention con \code{mma.sync}. Il kernel Q8\_0 dei prompt invece non usa i tensor core, per tenere l'ordine canonico dei bit (\R{ric:tcnum}).}
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Dal dispatch a runtime alla compute capability}{ric:cc}
+\cpugpu{Un binario x86 solo. All'avvio \code{cpu_has()} chiede alla CPU se ha AVX-512 e sceglie il percorso. Le istruzioni x86 sono documentate una per una.}
+{Il codice GPU si compila per una \emph{compute capability} (qui 12.0, \code{sm_120}). Il binario porta il codice macchina per quella, più una forma intermedia (PTX) che il driver può ricompilare.}
+\textbf{1. I due livelli} (figura~\ref{fig:cc}).
+\begin{itemize}
+  \item \textbf{PTX}: un assembly \emph{virtuale}, stabile e documentato, uguale per tutte le GPU NVIDIA. Ha registri illimitati e istruzioni come \code{add.f32}, \code{ld.global}, \code{mma.sync}.
+  \item \textbf{SASS}: il codice macchina vero di una generazione (\code{FFMA}, \code{LDG}, \code{HMMA}, \code{I2F.S8}). Cambia da una generazione all'altra, e NVIDIA lo documenta poco.
+\end{itemize}
+\textbf{2. Il percorso.} \code{nvcc} divide un file \code{.cu}: il codice dell'host va a gcc, quello della GPU diventa PTX, e \code{ptxas} lo traduce in SASS per l'architettura richiesta. Il risultato (\emph{fatbinary}) finisce dentro l'eseguibile. All'avvio il driver usa il SASS se corrisponde alla GPU. Altrimenti ricompila il PTX al volo (JIT), e così un programma vecchio gira su una GPU nuova.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,node distance=0.45cm,
+  b/.style={draw,rounded corners=2pt,fill=#1,minimum height=0.6cm,align=center,inner sep=3pt}]
+  \node[b=gray!10] (cu) {\code{matmul.cu}};
+  \node[b=cambiafr!15,above right=0.1cm and 0.9cm of cu] (host) {codice host\\\(\to\) gcc \(\to\) x86};
+  \node[b=nuovofr!12,below right=0.1cm and 0.9cm of cu] (ptx) {PTX\\(virtuale)};
+  \node[b=nuovofr!25,right=of ptx] (sass) {\code{ptxas} \(\to\)\\SASS \code{sm_120}};
+  \node[b=keyw!15,right=1.2cm of sass] (fat) {fatbinary\\(SASS + PTX)};
+  \node[b=gray!15,above=0.55cm of fat] (exe) {eseguibile};
+  \draw[-{Latex}] (cu) -- (host); \draw[-{Latex}] (cu) -- (ptx);
+  \draw[-{Latex}] (ptx) -- (sass); \draw[-{Latex}] (sass) -- (fat);
+  \draw[-{Latex}] (host) -| (exe); \draw[-{Latex}] (fat) -- (exe);
+  \node[b=cc!20,right=1.0cm of exe,text width=3.4cm] (drv) {all'avvio, il driver: SASS se combacia con la GPU, altrimenti compila il PTX (JIT)};
+  \draw[-{Latex}] (exe) -- (drv);
+\end{tikzpicture}
+\captionof{figure}{Da un file CUDA all'esecuzione.}
+\label{fig:cc}
+\end{minipage}\end{center}
+\textbf{Esempio.} \code{cuobjdump -sass} mostra il SASS di un kernel, come \code{objdump -d} per x86. È così che si è visto che il kernel Q8\_0 dei prompt fa 512 \code{FFMA}, 128 \code{I2F.S8} e 168 \code{LDS} per gruppo di 512 elementi (\R{ric:thr}).
+\inathanor{\code{make cuda} compila per \code{sm_120} con il toolkit CUDA 13.5 in \code{~/opt}; i kernel stanno in \code{src/ops/cuda/}.}
+\end{richiamo}
+
+\begin{richiamo}{cambia}{Frequenza e potenza}{ric:freq}
+\cpugpu{Frequenza variabile con carico, temperatura e potenza; l'affinità decide su quale core gira un thread (\cpuR{19}).}
+{Stessa idea, più marcata: la GPU sale e scende di frequenza in pochi millisecondi entro un limite di potenza (360\,W per la 5080).}
+\textbf{1. I numeri.} La specifica dà un boost di 2617\,MHz, il driver riporta un massimo di 3120\,MHz, e sotto un carico di calcolo continuo la scheda sta intorno ai 2,85\,GHz. La memoria invece va a frequenza fissa: 30\,Gbps per pin.
+
+\textbf{2. La conseguenza per le misure.} I picchi di specifica sono calcolati al boost. La specifica dà 56,3\,TFLOP/s fp32 a 2617\,MHz; le misure danno circa 60, perché la frequenza vera era più alta. Un microbenchmark deve quindi ricavare il picco dal tempo misurato, non dalla frequenza dichiarata. Anche il contatore di cicli (\code{clock64}) inganna: il compilatore sposta istruzioni attorno alla sua lettura.
+\end{richiamo}

@@ -1,0 +1,1161 @@
+% Report tecnico su athanor su CPU, parte I: il ripasso (architettura, aritmetica, AVX-512,
+% sistemi operativi, modelli di prestazione, misure, decodifica speculativa). La parte II e' implementazione-cpu.tex.
+% I riferimenti alla parte II passano da xr-hyper: compilare le due parti nella stessa cartella
+% di output, ognuna due o tre volte, con quella cartella in TEXINPUTS, per esempio
+%   TEXINPUTS=/tmp/out//: xelatex -output-directory=/tmp/out ripasso-cpu.tex
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,left=2.1cm,right=2.1cm,top=2cm,bottom=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{LibertinusSerif}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,
+  ItalicFont=*-Italic,BoldItalicFont=*-BoldItalic]
+\setsansfont{LibertinusSans}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Italic]
+\setmonofont{Inconsolatazi4}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,Scale=0.92]
+\setmathfont{LibertinusMath-Regular.otf}
+\usepackage[italian]{babel}
+\usepackage{microtype}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage[font=small,labelfont=bf,skip=4pt,hypcap=false]{caption}
+\usepackage{enumitem}
+\setlist{itemsep=1pt,topsep=3pt,parsep=0pt}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{multicol}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage{xr-hyper}
+\usepackage[hidelinks]{hyperref}
+\externaldocument[I-]{implementazione-cpu}[implementazione-cpu.pdf]
+% a section or table of part II
+\newcommand{\impl}[1]{\S\ref{I-#1} dell'implementazione}
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{codebg}{HTML}{F4F6F8}
+\definecolor{codecomment}{HTML}{5A6B7B}
+\definecolor{keyw}{HTML}{8B1E3F}
+\definecolor{richbg}{HTML}{FDF6EC}
+\definecolor{richframe}{HTML}{A0522D}
+\definecolor{ca}{HTML}{4C78A8}
+\definecolor{cb}{HTML}{F58518}
+\definecolor{cc}{HTML}{54A24B}
+\definecolor{cd}{HTML}{E45756}
+
+\titleformat{\section}{\large\bfseries\sffamily\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily\color{accent}}{\thesubsection}{0.5em}{}
+\titleformat{\paragraph}[runin]{\bfseries}{}{}{}[.]
+\titlespacing*{\section}{0pt}{12pt}{4pt}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+\titlespacing*{\paragraph}{0pt}{4pt}{0.6em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily athanor su CPU \textendash\ parte I: ripasso}
+\fancyhead[R]{\small\sffamily\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\emergencystretch=3em
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\reg}[1]{\texttt{\%#1}}
+
+\lstdefinestyle{c}{
+  language=C, basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg},
+  keywordstyle=\color{keyw}\bfseries, commentstyle=\color{codecomment},
+  frame=none, xleftmargin=4pt, xrightmargin=4pt, aboveskip=5pt, belowskip=5pt,
+  columns=fullflexible, keepspaces=true, showstringspaces=false,
+  morekeywords={int64_t,int32_t,uint32_t,uint16_t,__m512,__m512bh,__mmask16,bool}}
+\lstdefinestyle{asm}{
+  basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg},
+  frame=none, xleftmargin=4pt, aboveskip=5pt, belowskip=5pt, columns=fullflexible,
+  keepspaces=true, commentstyle=\color{codecomment}, morecomment=[l]{\#}}
+
+\tcbset{sommario/.style={colback=accent!4,colframe=accent,boxrule=0.6pt,arc=2pt,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries\sffamily}}
+
+% Richiami: all the boxes in part I, a strip in part II wherever a concept is used.
+\newcounter{richiamo}
+\renewcommand{\therichiamo}{\arabic{richiamo}}
+\newtcolorbox{richiamobox}[1]{enhanced,breakable,colback=richbg,colframe=richframe,
+  boxrule=0.5pt,arc=2pt,left=6pt,right=6pt,top=3pt,bottom=4pt,
+  fonttitle=\bfseries\sffamily\small,coltitle=white,title={#1},before skip=6pt,after skip=6pt}
+\newenvironment{richiamo}[2]{%
+  \refstepcounter{richiamo}\label{#2}%
+  \addcontentsline{ric}{richiamoentry}{\protect\numberline{R\therichiamo}#1}%
+  \begin{richiamobox}{Richiamo R\therichiamo\ \textendash\ #1}\small}{\end{richiamobox}}
+\newcommand{\ricorda}[2]{%
+  \begin{tcolorbox}[enhanced,breakable,colback=richbg!70,colframe=richframe,boxrule=0pt,
+    leftrule=2pt,arc=0pt,left=5pt,right=4pt,top=1pt,bottom=1pt,fontupper=\small,
+    before skip=4pt,after skip=4pt]%
+  \textsf{\textbf{\color{richframe}R\ref{#1}}}\ {\color{richframe}\scriptsize(p.~\pageref{#1})}\enspace #2%
+  \end{tcolorbox}}
+\newcommand{\R}[1]{R\ref{#1}}
+\makeatletter
+\newcommand{\listofrichiami}{\@starttoc{ric}}
+\newcommand*{\l@richiamoentry}{\@dottedtocline{1}{0.8em}{2.4em}}
+\newcommand*{\l@richiamogroup}[2]{\par\addvspace{3pt}\noindent{\bfseries\sffamily #1}\par\nobreak}
+\renewcommand*{\l@section}{\@dottedtocline{1}{0em}{1.6em}}
+\newcommand{\indicesezioni}{\@starttoc{toc}}
+\newcommand{\indiceappendice}{\@starttoc{app}}
+\makeatother
+\setcounter{tocdepth}{1}
+% a part: a full-width banner, a bookmark and a label for the index
+\newcommand{\parte}[3]{%
+  \phantomsection\pdfbookmark[0]{Parte #1: #2}{parte#1}\label{parte:#1}%
+  \begin{tcolorbox}[enhanced,colback=accent,colframe=accent,coltext=white,arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=2pt,after skip=8pt]
+  {\sffamily\bfseries\Large Parte #1\quad #2}\par\smallskip
+  {\small #3}
+  \end{tcolorbox}}
+
+% the appendix: a banner like a part's, and sections listed in their own index
+\newcommand{\appendice}[2]{%
+  \phantomsection\pdfbookmark[0]{Appendice: #1}{appendice}\label{parte:app}%
+  \begin{tcolorbox}[enhanced,colback=accent,colframe=accent,coltext=white,arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=2pt,after skip=8pt]
+  {\sffamily\bfseries\Large Appendice\quad #1}\par\smallskip
+  {\small #2}
+  \end{tcolorbox}}
+\newcommand{\appsection}[2]{\section{#1}\label{#2}\addcontentsline{app}{section}{\protect\numberline{\thesection}#1}}
+
+% one cell of the pipeline diagram: column, row, label, colour
+\newcommand{\pipecell}[4]{\draw[fill=#4!40] (#1,-#2) rectangle ++(1,-1); \node at ($(#1,-#2)+(0.5,-0.5)$) {#3};}
+% one cell of the transpose diagram: x, y, letter, index, colour (the caller ends the path)
+\newcommand{\tcell}[5]{\draw[fill=#5!30] (#1,#2) rectangle ++(1,-1); \node at ($(#1,#2)+(0.5,-0.5)$) {$#3_{#4}$}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\sffamily\color{accent} athanor su CPU}\\[3pt]
+{\large\sffamily Parte I: ripasso}\\[4pt]
+{\small Architettura del calcolatore, virgola mobile, AVX-512, sistemi operativi, modelli di prestazione, misure e decodifica speculativa, passo per passo e con i numeri di questa macchina --- 18 dicembre 2026}
+\end{center}
+
+\begin{tcolorbox}[sommario,title=In breve]
+\textbf{Cosa è}: la prima metà del report tecnico su athanor su CPU. La seconda metà, \code{implementazione-cpu.pdf}, racconta come il motore è costruito negli step C1--C6 del ramo \code{cpu-only}; ogni volta che usa un concetto lo riassume in una striscia e rimanda qui, con il numero del richiamo e la pagina.
+
+\textbf{Com'è fatto}: 32 riquadri \emph{Richiamo R\(n\)}, raggruppati per disciplina (sezioni A--G), più un'appendice di approfondimenti sul determinismo e sulla libreria matematica. R1--R22 sono i richiami della parte I del report del 17 dicembre (\code{ottimizzazioni-cpu.pdf}), nello stesso ordine e con gli stessi numeri: il ripasso GPU li cita come CPU-R\(n\). R23--R25 sono nuovi e servono allo step C4: i set della cache, la coerenza tra core, come si misura senza farsi ingannare. R26--R32 servono allo step C6, la decodifica speculativa con la testa MTP: bozza e verifica, accettazione, da dove viene la bozza, perché i token non cambiano, come si torna indietro, il vocabolario parziale, quando non conviene.
+
+\textbf{Che cosa è stato corretto} rispetto al report del 17 dicembre:
+\begin{itemize}
+  \item \textbf{il picco degli 8 core}: era calcolato a 5,27 GHz, il clock di un core solo. Con 8 core sotto carico AVX-512 il clock misurato è tra 4,73 e 4,88 GHz, quindi il picco è circa 2,4 TFLOP/s in fp32 e 4,9 TFLOP/s con \code{vdpbf16ps}, non 2,7 e 5,4 (\R{ric:super}, \R{ric:power}, tabella~\ref{tab:macchina});
+  \item \textbf{la soglia del roofline} scende di conseguenza da 86 a 78 flop per byte (\R{ric:roof});
+  \item \textbf{il front end di Zen 5}: 8 è il numero di micro-operazioni smistate per ciclo; i decodificatori sono due gruppi da 4, e un thread solo ne usa uno (\R{ric:super}).
+\end{itemize}
+
+\textbf{Come leggere}: i riquadri si leggono di seguito, come un corso. Ognuno spiega un concetto passo per passo e chiude con un esempio preso da athanor.
+\end{tcolorbox}
+
+\begin{tcolorbox}[sommario,title=Indice dei richiami]
+\small
+\begin{multicols}{2}
+\listofrichiami
+\end{multicols}
+\vspace{-2pt}{\sffamily\bfseries Appendice \textendash\ Approfondimenti} \hfill p.~\pageref{parte:app}
+\indiceappendice
+\end{tcolorbox}
+
+\clearpage
+\parte{I}{Ripasso}{I concetti di architettura dei calcolatori, aritmetica, sistemi operativi e sistemi di calcolo che servono all'implementazione, uno per riquadro, passo per passo e con i numeri di questa macchina.}
+\renewcommand{\thesection}{\Alph{section}}
+\renewcommand{\theHsection}{I.\arabic{section}}
+
+\section{Architettura del calcolatore: il core e la memoria}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Architettura del calcolatore}
+La CPU di tutte le misure è un Ryzen 7 9800X3D con 64 GB di DDR5: 8 core Zen 5 su un solo chiplet. Il ripasso parte dal core, passa per registri, pipeline ed esecuzione superscalare, e scende lungo la gerarchia di memoria fino alla RAM. La tabella~\ref{tab:macchina}, alla fine della sezione, raccoglie i numeri.
+
+\begin{richiamo}{Core, thread e SMT}{ric:core}
+\begin{enumerate}
+  \item Un \textbf{core} è un processore completo. Legge un flusso di istruzioni e lo esegue con i suoi registri, le sue unità di calcolo e le sue cache L1 e L2. Il 9800X3D ha 8 core su un solo chiplet (\emph{CCD}), che condividono la L3 e il collegamento con la RAM.
+  \item Un \textbf{thread} è un flusso di istruzioni del programma con il suo stato: registri, stack, punto di esecuzione. Il sistema operativo assegna i thread ai core e li può spostare o sospendere. Con 8 thread su 8 core liberi ogni thread ha un core per sé.
+  \item Con l'\textbf{SMT} (\emph{simultaneous multithreading}) un core tiene lo stato di \emph{due} thread e mescola le loro istruzioni nelle stesse unità di calcolo. Conviene quando un thread da solo lascia le unità ferme, per esempio mentre aspetta la memoria. Non conviene quando un thread da solo le riempie già.
+\end{enumerate}
+\textbf{Esempio.} La tile fp32 della matmul (\impl{sec:matmul}) tiene occupate a ogni ciclo tutte e quattro le unità vettoriali del core: moltiplicazioni su due, somme sulle altre due. Due thread sullo stesso core andrebbero ciascuno a metà velocità, e in più si dividerebbero L1 e L2. Su questa macchina l'SMT è spento: 8 CPU logiche, 8 thread.
+\end{richiamo}
+
+\begin{richiamo}{Registri: generali, vettoriali, maschere e speciali}{ric:reg}
+Un registro è una cella di memoria \emph{dentro} il core. Un'istruzione lo legge e lo scrive senza attese, mentre un dato nella cache L1 costa almeno 4 cicli (\R{ric:cache}). I dati del programma stanno in tre famiglie di registri; attorno ci sono alcuni registri speciali (punto 4).
+\begin{enumerate}
+  \item \textbf{Registri generali}: 16 da 64 bit (\code{rax}, \code{rbx}, \code{rcx}, \code{rdx}, \code{rsi}, \code{rdi}, \code{rbp}, \code{rsp}, \code{r8}--\code{r15}). Contengono interi e indirizzi: contatori dei cicli, indici, puntatori. Si chiamano \emph{generali} perché un'istruzione intera li accetta tutti come operandi. Fa eccezione solo per convenzione \code{rsp}, il puntatore allo stack, che \code{push}, \code{pop}, \code{call} e \code{ret} usano in modo implicito. Nell'assembly della matmul \reg{rsi} e \reg{rcx} sono i puntatori ai pesi e a \(x\).
+  \item \textbf{Registri vettoriali}: AVX-512 ne ha 32, da \code{zmm0} a \code{zmm31}, da 512 bit cioè 64 byte. Lo stesso registro si legge come 16 float (fp32), 8 double, 32 bf16 o 64 byte: lo decide l'istruzione. Ognuno di questi pezzi si chiama \textbf{lane} (corsia). Il registro è la fila di caselle, la lane è una casella: \code{zmm0} non è una lane, è \emph{un} registro che contiene 16 lane fp32, numerate da 0 a 15 (figura~\ref{fig:zmm}). Il numero di lane dipende dal tipo: 512 bit divisi per i bit di un elemento. La metà bassa di \code{zmm}\(i\) è \code{ymm}\(i\) (256 bit, AVX2), il quarto basso è \code{xmm}\(i\) (128 bit, SSE).
+  \item \textbf{Registri maschera}: 8, da \code{k0} a \code{k7}, un bit per lane. Dicono a un'istruzione quali lane scrivere (\R{ric:mask}).
+  \item \textbf{Registri speciali}. Non sono operandi qualunque: ognuno lo leggono o lo scrivono certe istruzioni, spesso senza nominarlo. Li vediamo alla fine del richiamo, dopo i registri vettoriali.
+\end{enumerate}
+
+Un'istruzione vettoriale fa la \emph{stessa} operazione su tutte le lane nello stesso momento, e la lane \(i\) del risultato dipende solo dalle lane \(i\) degli operandi (figura~\ref{fig:zmm}). Spostano dati tra lane diverse solo gli shuffle e le permutazioni (\R{ric:shuffle}). In memoria la lane \(i\) di un registro corrisponde ai byte \(4i\ldots4i{+}3\) dei 64 caricati: un vettore caricato da un array contiene 16 elementi consecutivi.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.78cm,y=0.48cm,font=\scriptsize]
+  \foreach \i in {0,...,15} {\draw[fill=accent!12] (\i,0) rectangle ++(1,1); \node at (\i+0.5,0.5) {\i};}
+  \node[anchor=east] at (-0.15,0.5) {16 × fp32};
+  \draw[decorate,decoration={brace,amplitude=3pt}] (0,1.2) -- (4,1.2) node[midway,above=2pt] {\texttt{xmm}: 128 bit};
+  \draw[decorate,decoration={brace,amplitude=3pt}] (0,2.4) -- (8,2.4) node[midway,above=2pt] {\texttt{ymm}: 256 bit};
+  \draw[decorate,decoration={brace,amplitude=3pt}] (0,3.6) -- (16,3.6) node[midway,above=2pt] {\texttt{zmm}: 512 bit = 64 byte = una cache line};
+  \foreach \i in {0,...,31} \draw[fill=keyw!8] (\i*0.5,-0.3) rectangle ++(0.5,-1);
+  \node at (0.25,-0.8) {0}; \node at (0.75,-0.8) {1}; \node at (15.75,-0.8) {31};
+  \node[anchor=east] at (-0.15,-0.8) {32 × bf16};
+  \foreach \i in {0,...,7} {\draw[fill=yellow!22] (\i*2,-1.6) rectangle ++(2,-1); \node at (\i*2+1,-2.1) {\i};}
+  \node[anchor=east] at (-0.15,-2.1) {8 × fp64};
+  \begin{scope}[yshift=-1.95cm]
+    \foreach \i in {0,...,15} {
+      \pgfmathtruncatemacro{\a}{\i+1}\pgfmathtruncatemacro{\s}{\i+11}
+      \draw (\i,0) rectangle ++(1,-1); \node at (\i+0.5,-0.5) {\a};
+      \draw (\i,-1.2) rectangle ++(1,-1); \node at (\i+0.5,-1.7) {10};
+      \draw[fill=accent!12] (\i,-2.7) rectangle ++(1,-1); \node at (\i+0.5,-3.2) {\s};
+      \draw[-{Latex[length=1mm]},gray] (\i+0.5,-2.25) -- (\i+0.5,-2.65);
+    }
+    \node[anchor=east] at (-0.15,-0.5) {\texttt{zmm1}};
+    \node[anchor=east] at (-0.15,-1.7) {\texttt{zmm2}};
+    \node[anchor=east] at (-0.15,-3.2) {\texttt{zmm0}};
+    \node[anchor=west] at (16.15,-1.1) {+};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{Sopra: un registro \code{zmm} letto come 16 fp32, 32 bf16 o 8 double; ogni casella è una lane, e la parte bassa del registro è \code{ymm} e \code{xmm}. Sotto: \code{vaddps} fa \(\texttt{zmm0} = \texttt{zmm1} + \texttt{zmm2}\), 16 somme indipendenti, lane per lane: la lane 3 di \code{zmm0} (14) è la lane 3 di \code{zmm1} (4) più la lane 3 di \code{zmm2} (10).}
+\label{fig:zmm}
+\end{minipage}\end{center}
+
+\textbf{Registri fisici e rinomina.} I 32 nomi sono quelli che vede il programma. Il core ha 384 registri vettoriali \emph{fisici} da 512 bit, e a ogni scrittura assegna al nome un registro fisico libero. Così due istruzioni che riusano lo stesso nome come temporaneo, per esempio \code{zmm21} nella tile della matmul, non si aspettano a vicenda: contano solo le dipendenze vere, quando un'istruzione legge il risultato di un'altra.
+
+\textbf{Perché il numero conta.} Un valore che non trova posto nei 32 registri va salvato in memoria e riletto (\emph{spill}): un caricamento e una scrittura in più. Per questo la forma dei kernel parte dal conto dei registri (\R{ric:reuse}).
+
+\textbf{Come li usa il codice.} athanor si compila con \code{-O2}, senza \code{-march=native}. Le funzioni AVX-512 hanno l'attributo \code{target("avx512f")} e le sceglie all'avvio \code{cpu_has()}, che chiede alla CPU quali estensioni ha; con \code{ATH_NO_AVX512=1} si usano i percorsi senza AVX-512. Nel C si scrivono con le \emph{intrinsic}, funzioni come \code{_mm512_add_ps} che il compilatore traduce in una sola istruzione (qui \code{vaddps}).
+
+\textbf{4. I registri speciali.} Quelli che un programma normale incontra sono quattro.
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Registro & Che cosa contiene e chi lo usa \\
+\midrule
+\code{rip} & L'indirizzo della prossima istruzione (\emph{instruction pointer}). Avanza da solo a ogni istruzione; lo cambiano i salti, \code{call} e \code{ret}, mai una \code{mov}. Serve anche da base per leggere le costanti scritte accanto al codice: \texttt{vbroadcastsd 0x28465(\%rip),\%zmm3}. \\
+\code{rflags} & I bit di stato dell'ultima operazione intera: ZF (risultato zero), SF (negativo), CF (riporto), OF (overflow), PF (parità). Li scrivono \code{cmp}, \code{test}, \code{add}, \code{sub}, \code{and}; li leggono i salti condizionati (\code{je}, \code{jne}, \code{jl}, \dots), \code{setcc} e \code{cmovcc}. È il registro degli \code{if} e dei cicli. Le istruzioni vettoriali non lo toccano: un confronto vettoriale scrive una maschera \code{k}. \\
+\code{mxcsr} & Il controllo dei calcoli in virgola mobile SSE e AVX: modo di arrotondamento, DAZ e FTZ (\R{ric:sub}), eccezioni. athanor non lo cambia mai: arrotondamento al più vicino, subnormali attivi. \\
+\code{fs}, \code{gs} & Registri di segmento, un resto dell'x86 a 16 bit. In 64 bit vale solo il loro indirizzo base, e su Linux \code{fs} punta ai dati \emph{del thread corrente}: \code{ath_pool_self()} è \texttt{mov \%fs:0xff\dots fc,\%eax}, cioè legge 4 byte prima di quella base. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Esempio: un ciclo, in assembly.} La fine del ciclo sui \(k\) nella tile bf16 della matmul, estratta dal binario:
+\begin{lstlisting}[style=asm]
+add       $0x40,%rcx              # advance the x pointer by 64 bytes  (rflags written, unused)
+...                               # 16 vpbroadcastd + 16 vdpbf16ps
+cmp       %rcx,%rsi               # rsi - rcx, result discarded: ZF = 1 if rcx reached the end
+jne       1e590                   # reads ZF: if 0, rip jumps back to the top of the loop
+\end{lstlisting}
+Il \code{for} del C diventa così: un contatore in un registro generale, un confronto che scrive \code{rflags}, un salto che legge \code{rflags} e scrive \code{rip}.
+
+\textbf{Gli altri registri.} Altri li può toccare solo il kernel. \code{cr3} contiene l'indirizzo della page table del processo in esecuzione (\R{ric:vm}), e il kernel lo ricarica a ogni cambio di processo; \code{cr2} contiene l'indirizzo che ha causato l'ultimo page fault. Ci sono poi i registri di debug \code{dr0}--\code{dr7}, che \code{gdb} usa per i watchpoint, e centinaia di \emph{MSR} (\emph{model-specific register}) per frequenza, contatori di prestazione e altro. \code{xcr0} dice quali registri il sistema operativo salva quando sospende un thread. Se non salva gli \code{zmm}, AVX-512 non si può usare anche se la CPU lo ha, e \code{__builtin_cpu_supports}, su cui si basa \code{cpu_has()}, lo controlla con l'istruzione \code{xgetbv}. Per compatibilità restano infine gli 8 registri x87 da 80 bit (\code{st0}--\code{st7}), con gli MMX sovrapposti: athanor non li usa.
+\end{richiamo}
+
+\begin{richiamo}{Pipeline: latenza e throughput}{ric:pipe}
+\textbf{1. Gli stadi.} Un'istruzione non si esegue in un colpo solo. Attraversa una sequenza di stadi: \emph{fetch} (si leggono i suoi byte), \emph{decodifica} (diventa una o più micro-operazioni), \emph{rinomina} (\R{ric:reg}), attesa nello \emph{scheduler} finché gli operandi sono pronti, \emph{esecuzione} in un'unità di calcolo (punto 2), \emph{ritiro}. Ogni stadio lavora su un'istruzione diversa nello stesso ciclo, come in una catena di montaggio: mentre una si esegue, la successiva si decodifica.
+
+\textbf{2. Le unità di esecuzione.} Lo stadio di esecuzione non è un circuito solo. Il core ha più circuiti di calcolo separati, le \emph{unità di esecuzione}, chiamate anche \emph{pipe} (AMD) o \emph{porte} (Intel). Ognuna sa fare solo alcune operazioni, perché un moltiplicatore e un sommatore sono circuiti diversi. Per le istruzioni vettoriali Zen 5 ne ha quattro, larghe 512 bit, chiamate FP0, FP1, FP2 e FP3:
+\begin{itemize}
+  \item FP0 e FP1 hanno i moltiplicatori: \code{vmulps}, le FMA, \code{vdpbf16ps};
+  \item FP2 e FP3 hanno i sommatori: \code{vaddps};
+  \item FP1 e FP2 sanno fare anche gli shuffle, che spostano valori tra lane (\R{ric:shuffle}).
+\end{itemize}
+Lo scheduler manda ogni istruzione pronta a una delle unità che la sanno eseguire, se in quel ciclo ne è libera una. Le unità sono \emph{del core}, non dei registri: tutte e quattro leggono e scrivono qualunque registro, e tutti i 32 registri passano per le stesse quattro unità. Un'unità da 512 bit ha dentro 16 circuiti affiancati, uno per lane: una sola istruzione la occupa tutta e fa 16 operazioni insieme. Gli interi e i caricamenti dalla memoria hanno unità proprie, separate da queste (\R{ric:super}, figura~\ref{fig:core}).
+
+\textbf{3. Anche ogni unità è a stadi.} È il principio del punto 1, applicato dentro un'unità. Una somma in virgola mobile allinea gli esponenti, somma le mantisse, normalizza e arrotonda: su Zen 5 è troppo lavoro per un ciclo da 0,19 ns (a 5,27 GHz). Il circuito è quindi tagliato in due pezzi fisicamente distinti, gli \emph{stadi}, con in mezzo un piccolo registro interno. Alla fine del primo ciclo lo stadio 1 consegna il risultato parziale allo stadio 2, che finisce la somma nel ciclo successivo. Come sia diviso il lavoro tra i due stadi AMD non lo documenta; si misura solo il totale. Quindi \code{vaddps} impiega 2 cicli (latenza 2), ma lo stadio 1 si libera dopo il primo ciclo e accetta subito la somma successiva:
+\begin{center}\begin{minipage}{\linewidth}\centering\small
+\begin{tabular}{@{}lcccc@{}}
+\multicolumn{5}{@{}l}{\textbf{A, B, C indipendenti}} \\ \toprule
+ciclo & 1 & 2 & 3 & 4 \\ \midrule
+stadio 1 & A & B & C & \\
+stadio 2 & & A & B & C \\
+esce & & A & B & C \\ \bottomrule
+\end{tabular}\qquad\qquad
+\begin{tabular}{@{}lcccccc@{}}
+\multicolumn{7}{@{}l}{\textbf{A, B, C dipendenti}} \\ \toprule
+ciclo & 1 & 2 & 3 & 4 & 5 & 6 \\ \midrule
+stadio 1 & A & -- & B & -- & C & -- \\
+stadio 2 & & A & -- & B & -- & C \\
+esce & & A & & B & & C \\ \bottomrule
+\end{tabular}
+\end{minipage}\end{center}
+A sinistra ogni somma dura 2 cicli, ma ne esce una a ogni ciclo: è come lavatrice e asciugatrice, dove un bucato richiede due ore ma mentre il primo asciuga il secondo è già in lavatrice. A destra B usa il risultato di A e C quello di B: B non può entrare finché A non è uscita, e lo stadio 1 resta vuoto un ciclo su due (punto 5).
+
+\textbf{4. Due numeri per ogni istruzione.}
+\begin{itemize}
+  \item la \textbf{latenza}: i cicli tra quando gli operandi sono pronti e quando il risultato si può usare;
+  \item il \textbf{throughput}: quante istruzioni di quel tipo partono per ciclo. Ogni unità ne accetta una nuova a ogni ciclo, quindi è il numero di unità che le sanno eseguire.
+\end{itemize}
+
+\begin{center}\begin{minipage}{\linewidth}\centering\small
+\begin{tabular}{@{}llccl@{}}
+\toprule
+Istruzione (registri da 512 bit) & Cosa fa & Latenza & Per ciclo & Unità \\
+\midrule
+\code{vaddps} & 16 somme fp32 & 2 & 2 & FP2, FP3 \\
+\code{vmulps} & 16 moltiplicazioni fp32 & 3 & 2 & FP0, FP1 \\
+\code{vfmadd231ps} & 16 moltiplicazioni-somme fuse (\R{ric:fma}) & 3 & 2 & FP0, FP1 \\
+\code{vdpbf16ps} & 32 moltiplicazioni-somme bf16 & 5 & 2 & FP0, FP1 \\
+\code{vshuff32x4} & sposta blocchi da 128 bit tra registri & 4--5 & 2 & FP1, FP2 \\
+\bottomrule
+\end{tabular}
+\captionof{table}{Zen 5, misure di uops.info. Per confronto Zen 4 ha \code{vaddps} a 3 cicli e, con 512 bit, una sola istruzione per ciclo.}
+\label{tab:lat}
+\end{minipage}\end{center}
+
+La colonna \emph{Unità} dice dove può andare ogni istruzione, e spiega la colonna \emph{Per ciclo}: \code{vaddps} ha due unità, quindi ne partono 2 per ciclo. \code{vmulps} e \code{vaddps} usano unità diverse e non si disturbano: nello stesso ciclo possono partire 2 moltiplicazioni e 2 somme. \code{vdpbf16ps} e gli shuffle invece si contendono FP1.
+
+\textbf{5. Le dipendenze.} Se B legge il risultato di A, B parte solo quando A ha finito. Una \emph{catena} di somme dipendenti, \code{acc = acc + t0; acc = acc + t1; ...}, ne completa una ogni 2 cicli, per quanto larga sia la macchina. Le unità di somma sono due e accetterebbero due somme nuove a ogni ciclo: lavorano al 25\% (figura~\ref{fig:pipe}, sopra).
+
+\textbf{6. Quante catene servono: la legge di Little.} Vale per qualunque sistema in cui delle cose entrano, restano dentro per un po' e poi escono, a regime:
+\[ \text{in volo} \;=\; \text{ritmo} \times \text{durata}. \]
+Si usa in due versi. \emph{In avanti}: per avere un certo ritmo con una durata fissa, quante cose devono essere in volo. \emph{All'indietro}, ritmo \(=\) in volo / durata: con tot cose in volo, il ritmo massimo che si ottiene.
+
+\textbf{Esempio: la lavanderia} (punto 3). Un bucato dura 2 ore, 1 in lavatrice e 1 in asciugatrice. Per farne uno all'ora servono \(1/\text{ora}\times 2\ \text{ore} = 2\) bucati in volo, uno per macchina. Chi aspetta che un bucato sia asciutto prima di lavare il successivo ne ha 1 in volo, e ne fa uno ogni 2 ore: le macchine lavorano a metà.
+
+\textbf{Nella CPU} la durata è la latenza, il ritmo è quante istruzioni partono per ciclo, e in volo sono quelle partite e non ancora finite. Siccome un'istruzione dipendente non può partire prima che esca quella da cui dipende, ogni catena ha al massimo un'istruzione in volo: \emph{in volo} è al massimo il numero di catene indipendenti.
+\begin{center}\begin{minipage}{\linewidth}\centering\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Sistema & Durata & Ritmo voluto & In volo (avanti) & Con meno in volo (all'indietro) \\
+\midrule
+lavanderia & 2 ore & 1 all'ora & 2 bucati & 1 bucato: uno ogni 2 ore \\
+\code{vaddps} & 2 cicli & 2 per ciclo & \(2\times2 = 4\) catene & 1 catena: \(1/2\) per ciclo, il 25\% \\
+\code{vdpbf16ps} & 5 cicli & 2 per ciclo & \(5\times2 = 10\) catene & 4 catene: \(4/5\) per ciclo, il 40\% \\
+RAM (\R{ric:prefetch}) & circa 75 ns & 62,7 GB/s & 4700 byte \(\approx\) 73 linee & 1 linea: 64 B / 75 ns \(\approx\) 0,85 GB/s \\
+\bottomrule
+\end{tabular}
+\end{minipage}\end{center}
+La durata la decide l'hardware; l'unica leva per alzare il ritmo è avere più lavoro \emph{in volo}, cioè più lavoro indipendente. Per \code{vaddps} servono 4 catene (figura~\ref{fig:pipe}, sotto), per \code{vdpbf16ps} 10. Sono i numeri da tenere a mente per tutto il report: ogni kernel deve offrire abbastanza catene indipendenti, e noi le troveremo tra uscite diverse, mai spezzando una somma (\R{ric:order}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.8cm,y=0.42cm,font=\scriptsize]
+  \foreach \yy/\ttl in {0/{Una catena: $a_{i+1} = a_i + t_i$}, -6.6/{Quattro catene indipendenti $a$, $b$, $c$, $d$}} {
+    \begin{scope}[yshift=\yy*0.42cm]
+      \node[anchor=west,font=\small\bfseries] at (-3.3,1.4) {\ttl};
+      \foreach \c in {1,...,10} \node at (\c-0.5,0.45) {\c};
+      \node[anchor=east] at (-0.1,0.45) {ciclo};
+      \foreach \r/\t in {0/FP2 stadio 1,1/FP2 stadio 2,2/FP3 stadio 1,3/FP3 stadio 2} {
+        \node[anchor=east] at (-0.1,-\r-0.5) {\t};
+        \foreach \c in {0,...,9} \draw[gray!40] (\c,-\r) rectangle ++(1,-1);
+      }
+    \end{scope}
+  }
+  \foreach \i in {0,...,4} {\pipecell{2*\i}{0}{$a_{\i}$}{ca}\pipecell{2*\i+1}{1}{$a_{\i}$}{ca}}
+  \node[anchor=west,text width=3.3cm] at (10.3,-2) {una somma ogni 2 cicli: le due unità sono usate al 25\%};
+  \begin{scope}[yshift=-6.6*0.42cm]
+    \foreach \i in {0,...,4} {
+      \pipecell{2*\i}{0}{$a_{\i}$}{ca}\pipecell{2*\i+1}{1}{$a_{\i}$}{ca}
+      \pipecell{2*\i}{2}{$c_{\i}$}{cc}\pipecell{2*\i+1}{3}{$c_{\i}$}{cc}
+      \pgfmathtruncatemacro{\nx}{2*\i+2}
+      \pipecell{2*\i+1}{0}{$b_{\i}$}{cb}\pipecell{2*\i+1}{2}{$d_{\i}$}{cd}
+      \ifnum\nx<10 \pipecell{\nx}{1}{$b_{\i}$}{cb}\pipecell{\nx}{3}{$d_{\i}$}{cd}\fi
+    }
+    \node[anchor=west,text width=3.3cm] at (10.3,-2) {4 somme in volo: una nuova per unità a ogni ciclo, 100\%};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{La stessa unità con una catena e con quattro. Ogni somma occupa i due stadi in due cicli consecutivi; \(a_1\) non può entrare prima che esca \(a_0\).}
+\label{fig:pipe}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Superscalare e fuori ordine}{ric:super}
+\textbf{1. Più istruzioni per ciclo.} Un core \emph{superscalare} ha più unità di esecuzione e lancia più istruzioni nello stesso ciclo, una per unità. Zen 5 rinomina e smista fino a 8 micro-operazioni per ciclo. Le prende dalla \emph{op cache}, che conserva le istruzioni già decodificate, o dai decodificatori: due gruppi da 4 istruzioni per ciclo, di cui un thread solo ne usa uno (Chips and Cheese). Per i calcoli vettoriali ha le quattro unità da 512 bit già viste in \R{ric:pipe}:
+\begin{itemize}
+  \item \textbf{FP0 e FP1}: moltiplicazioni, FMA e \code{vdpbf16ps};
+  \item \textbf{FP2 e FP3}: somme;
+  \item gli shuffle vanno su FP1 e FP2.
+\end{itemize}
+In più ci sono sei unità intere (contatori, indirizzi, confronti) e le unità di caricamento, che leggono dalla L1 due vettori da 64 byte per ciclo (figura~\ref{fig:core}).
+
+\textbf{2. Fuori ordine.} Le istruzioni entrano in ordine, ma nello scheduler aspettano solo i propri operandi: la prima pronta parte, anche se una precedente è ancora bloccata. Il \emph{reorder buffer} (448 posti su Zen 5) ricorda l'ordine originale e rende definitivi i risultati in quell'ordine, così il programma non se ne accorge. La CPU trova da sola il parallelismo tra istruzioni vicine e indipendenti; ma se il codice è una sola catena non c'è niente da anticipare.
+
+\textbf{3. Il picco.} Un \emph{flop} è un'operazione in virgola mobile su un numero: una somma o un prodotto (\R{ric:roof}). Si contano i flop, non le istruzioni: una \code{vaddps} lavora su 16 lane e fa 16 somme, cioè 16 flop. Il massimo si raggiunge quando ogni pipe riceve un'istruzione a ogni ciclo. Con moltiplicazioni e somme separate partono per ciclo 2 \code{vmulps} (FP0, FP1) e 2 \code{vaddps} (FP2, FP3):
+\begin{center}\small
+\(\underbrace{2\times16}_{\text{moltiplicazioni}} + \underbrace{2\times16}_{\text{somme}} = 64\) flop per ciclo \textbf{per core};\qquad \(64\times8\ \text{core} = 512\) flop per ciclo.
+\end{center}
+Il clock però dipende da quanti core lavorano (\R{ric:power}). Con un core solo arriva a 5,27 GHz: 337 GFLOP/s. Con tutti gli 8 core sotto carico AVX-512, durante un prefill, il clock misurato è stato tra 4,73 e 4,88 GHz, circa 4,75: \(512 \times 4{,}75\cdot10^9 \approx 2{,}4\) TFLOP/s sugli 8 core. Con \code{vdpbf16ps}, che fa 32 moltiplicazioni-somme (64 flop) per istruzione, 2 per ciclo, il picco raddoppia: 128 flop per ciclo per core, 674 GFLOP/s su un core a 5,27 GHz e circa \textbf{4,9 TFLOP/s} sugli 8 core a 4,75 GHz. Sono i tetti da usare per gli 8 core. Misurato: il kernel della matmul su un core fa circa 610 GFLOP/s, circa 1,8 \code{vdpbf16ps} per ciclo.
+
+\textbf{4. Tre livelli di parallelismo.} Si moltiplicano tra loro, ma sono cose diverse.
+\begin{itemize}
+  \item \textbf{Lane} (SIMD): le operazioni dentro \emph{una} istruzione, 16 in fp32 (\R{ric:reg}).
+  \item \textbf{Unità} (superscalare): le istruzioni che \emph{partono} nello stesso ciclo, fino a 4 vettoriali.
+  \item \textbf{Stadi} (pipeline): le istruzioni \emph{in volo} nella stessa unità, 2 per \code{vaddps} e 5 per \code{vdpbf16ps} (\R{ric:pipe}).
+\end{itemize}
+Lane per unità danno il picco, \(16\times4 = 64\) flop per ciclo per core. Gli stadi non aggiungono flop: servono a raggiungere il picco, e chiedono catene indipendenti.
+
+\textbf{Esempio.} Nella tile della matmul, per ogni \(k\) ci sono 1 caricamento di pesi, 16 \code{vmulps} e 16 \code{vaddps}, indipendenti tra le 16 righe. Le moltiplicazioni tengono occupate FP0 e FP1 per 8 cicli e le somme FP2 e FP3 per altrettanti. Il fuori ordine sovrappone il tutto: mentre le somme di un \(k\) finiscono, partono già le moltiplicazioni del successivo.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,
+  blk/.style={draw=accent,fill=accent!6,rounded corners=2pt,align=center,inner sep=3pt,minimum height=0.85cm},
+  pipe/.style={draw=keyw,fill=keyw!7,rounded corners=1pt,align=left,inner sep=2pt,minimum width=4.1cm,minimum height=0.46cm,anchor=west}]
+  \node[blk] (fe) {Fetch, decodifica\\e op cache};
+  \node[blk,right=0.35cm of fe] (rn) {Rinomina: 8 \textmu op/ciclo\\384 \texttt{zmm} fisici};
+  \node[blk,right=0.35cm of rn] (sc) {Scheduler\\aspetta gli operandi};
+  \node[pipe] (p0) at ($(sc.east)+(0.6,1.25)$) {FP0: mul, FMA, \texttt{vdpbf16ps}};
+  \node[pipe,below=0.1cm of p0.south west,anchor=north west] (p1) {FP1: mul, FMA, \texttt{vdpbf16ps}, shuffle};
+  \node[pipe,below=0.1cm of p1.south west,anchor=north west] (p2) {FP2: add, shuffle};
+  \node[pipe,below=0.1cm of p2.south west,anchor=north west] (p3) {FP3: add};
+  \node[pipe,below=0.25cm of p3.south west,anchor=north west,draw=accent,fill=yellow!18] (ld) {load/store \(\leftrightarrow\) L1d: 2 × 64 B/ciclo};
+  \node[blk,minimum width=6.2cm] (rob) at (rn |- ld) {Reorder buffer (448): ritiro in ordine};
+  \draw[-{Latex[length=1.6mm]}] (fe) -- (rn);
+  \draw[-{Latex[length=1.6mm]}] (rn) -- (sc);
+  \foreach \p in {p0,p1,p2,p3,ld} \draw[-{Latex[length=1.4mm]}] (sc.east) -- (\p.west);
+  \draw[-{Latex[length=1.4mm]},dashed] (rn.south) -- (rob.north);
+  \draw[-{Latex[length=1.4mm]},dashed] (ld.west) -- (rob.east);
+\end{tikzpicture}
+\captionof{figure}{Il percorso di un'istruzione vettoriale in un core Zen 5, semplificato. Le frecce tratteggiate: l'ordine di ingresso e i risultati arrivano al reorder buffer, che li rende definitivi in ordine.}
+\label{fig:core}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Cache e RAM}{ric:cache}
+\textbf{1. Il problema.} Una lettura dalla RAM costa oltre 70 ns, quasi 400 cicli a 5,27 GHz: il tempo di 800 istruzioni vettoriali. Senza qualcosa in mezzo il core passerebbe quasi tutto il tempo ad aspettare.
+
+\textbf{2. La gerarchia.} Tra registri e RAM ci sono memorie più piccole e più vicine, le \emph{cache} (figura~\ref{fig:cache}). Ognuna tiene una copia dei dati usati di recente. Una lettura cerca il dato in L1, poi in L2, poi in L3, e solo alla fine va in RAM. Se il dato manca a un livello (un \emph{miss}) si paga la latenza del livello sotto.
+
+\textbf{3. La cache line.} Le cache non gestiscono byte singoli ma blocchi di 64 byte allineati, le \emph{cache line}. Leggere un float porta in L1 anche i 15 vicini. Una linea è grande quanto un registro \code{zmm}: 16 fp32 o 32 bf16.
+
+\textbf{4. La località.} Le cache funzionano se il programma riusa i dati presto (\emph{località temporale}) e usa tutti i byte delle linee che carica (\emph{località spaziale}). Quando un livello è pieno, una linea nuova ne sfratta una vecchia, di solito la meno usata di recente.
+
+\textbf{5. La banda.} Ogni livello ha anche un ritmo massimo. La L1 dà al core 128 byte per ciclo (due caricamenti da 64), la L2 ne dà 64 alla L1, la L3 32 a ogni core. La RAM dà 62,7 GB/s a tutto il chip, circa 12 byte per ciclo da dividere tra 8 core. Il collegamento tra il chiplet dei core e il resto del chip porta in lettura 32 byte per ciclo di fabric, 64 GB/s a 2 GHz (Chips and Cheese): il nostro 62,7 è lì, quindi il tetto che misuriamo è con ogni probabilità questo collegamento, più che la DDR5.
+
+\textbf{6. Il prefetch.} Un'unità della CPU, il \emph{prefetcher}, riconosce le letture in sequenza e carica le linee successive prima che servano (\R{ric:prefetch}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,y=0.62cm]
+  \node[anchor=west,font=\scriptsize\bfseries] at (4.5,0.75) {latenza};
+  \node[anchor=west,font=\scriptsize\bfseries] at (8.2,0.75) {banda};
+  \foreach \y/\w/\c/\t/\l/\b in {
+     0/2.6/accent!32/{Registri: 32 \texttt{zmm} = 2 KiB}/{nessuna}/{3 operandi per istruzione},
+    -1/4.0/accent!24/{L1d: 48 KiB, per core}/{4 cicli (un vettore qualcuno in più)}/{128 B/ciclo verso i registri},
+    -2/5.4/accent!17/{L2: 1 MiB, per core}/{14 cicli}/{64 B/ciclo verso la L1},
+    -3/6.8/accent!11/{L3: 96 MiB, condivisa}/{circa 50--60 cicli}/{32 B/ciclo per core},
+    -4/8.2/accent!5/{RAM: 64 GB DDR5}/{oltre 70 ns, quasi 400 cicli}/{62,7 GB/s per tutto il chip}} {
+    \draw[fill=\c,draw=accent] (-\w/2,\y) rectangle (\w/2,\y-0.85);
+    \node at (0,\y-0.42) {\t};
+    \node[anchor=west] at (4.5,\y-0.42) {\l};
+    \node[anchor=west] at (8.2,\y-0.42) {\b};
+  }
+  \draw[-{Latex[length=1.6mm]},gray] (-4.6,-4.85) -- (-4.6,0) node[midway,sloped,above] {più piccola, più vicina, più veloce};
+\end{tikzpicture}
+\captionof{figure}{La gerarchia di memoria del 9800X3D. Latenze e bande di L1, L2 e L3 da Chips and Cheese su Zen 5; la banda della RAM è la nostra misura con 8 thread.}
+\label{fig:cache}
+\end{minipage}\end{center}
+
+\textbf{Esempio.} Con \(K=1024\) una riga di pesi del checkpoint è di 2 KiB, 32 cache line. Leggerla tutta in sequenza costa quasi solo la banda, perché il prefetcher anticipa le linee. Leggerne invece un valore ogni 2 KiB porta 64 byte per usarne 2, e paga la latenza a ogni lettura.
+\end{richiamo}
+
+\begin{richiamo}{Allineamento}{ric:align}
+\textbf{1.} Un indirizzo è allineato a 64 se è un multiplo di 64: i suoi 6 bit bassi sono zero.
+
+\textbf{2.} Un caricamento di 64 byte da un indirizzo allineato tocca \emph{una} cache line. Da un indirizzo non allineato ne tocca due, e costa due accessi alla cache (figura~\ref{fig:align}).
+
+\textbf{3.} \code{vmovaps} pretende l'allineamento (altrimenti il programma si ferma con un errore), \code{vmovups} no. Usare la prima è anche un controllo gratuito che il formato sia quello previsto.
+
+\textbf{Esempio.} L'arena di athanor (\impl{sec:mem}) arrotonda la posizione al multiplo successivo con una maschera di bit: \code{at = (p + 63) & ~63}. Con \code{p = 0x1234}: \code{0x1234 + 63 = 0x1273}, e azzerando i 6 bit bassi si ottiene \code{0x1240}.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=2.4cm,y=0.5cm,font=\scriptsize]
+  \foreach \i/\a in {0/0x1200,1/0x1240,2/0x1280,3/0x12C0} {\draw[fill=accent!8] (\i,0) rectangle ++(1,-1); \node[above] at (\i,0) {\texttt{\a}};}
+  \node[anchor=east] at (-0.05,-0.5) {cache line da 64 byte};
+  \foreach \x in {1,2,3} \draw[dashed,gray] (\x,0) -- (\x,-3.9);
+  \draw[fill=cc!35] (1,-1.5) rectangle (2,-2.4); \node at (1.5,-1.95) {da \texttt{0x1240}: una linea};
+  \draw[fill=cd!30] (1.25,-2.9) rectangle (2.25,-3.8); \node at (1.75,-3.35) {da \texttt{0x1250}: due linee};
+  \node[anchor=east] at (-0.05,-1.95) {caricamento allineato};
+  \node[anchor=east] at (-0.05,-3.35) {non allineato};
+\end{tikzpicture}
+\captionof{figure}{Cache line da 64 byte: un caricamento allineato ne legge una, uno spostato di 16 byte ne tocca due.}
+\label{fig:align}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Il prefetch}{ric:prefetch}
+\textbf{1. Il prefetcher hardware} osserva gli indirizzi che mancano in cache. Quando vede una sequenza (linea \(n\), \(n+1\), \(n+2\), \dots) chiede in anticipo le linee successive. Segue un numero limitato di flussi, ha bisogno di qualche accesso per riconoscerne uno e di norma non attraversa il confine di una pagina da 4 KiB.
+
+\textbf{2. Il prefetch software}: istruzioni come \code{prefetcht0} (verso la L1) e \code{prefetcht1} (verso la L2) chiedono una linea senza aspettarla e senza scrivere registri. Se l'indirizzo poi non serve, non succede nulla di male.
+
+\textbf{3. Perché servono tante richieste in volo.} Per la legge di Little (\R{ric:pipe}), per avere 62,7 GB/s con una latenza di circa 75 ns servono \(62{,}7\ \mathrm{GB/s}\times 75\ \mathrm{ns} \approx 4700\) byte in viaggio: circa 73 cache line per tutto il chip, una decina per core. All'indietro: un core che chiede una linea, la aspetta e solo dopo chiede la successiva ha 1 linea in volo, e ottiene \(64\ \mathrm{B}/75\ \mathrm{ns} \approx 0{,}85\) GB/s, 74 volte meno. Qualcuno deve chiedere le linee prima che servano, così ce ne sono tante in viaggio insieme: il prefetcher, o il programma.
+\end{richiamo}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Core & 8 Zen 5 su un solo chiplet, SMT spento; 5,27 GHz con un core attivo, circa 4,75 GHz misurati con 8 core in AVX-512 (\R{ric:core}, \R{ric:power}) \\
+Registri & 16 generali da 64 bit; 32 \code{zmm} da 512 bit (384 fisici); 8 maschere (\R{ric:reg}) \\
+Unità vettoriali & FP0 e FP1: moltiplicazioni, FMA, \code{vdpbf16ps}; FP2 e FP3: somme. per core 64 flop per ciclo in fp32 (moltiplicazione più somma), 128 con \code{vdpbf16ps} (\R{ric:pipe}, \R{ric:super}) \\
+Cache & L1d 48 KiB e L2 1 MiB per core; L3 96 MiB condivisa (3D V-Cache); linee da 64 byte (\R{ric:cache}) \\
+RAM & 64 GB DDR5; 62,7 GB/s in lettura, misurati con 8 thread che scorrono un buffer \\
+Picco degli 8 core & circa 2,4 TFLOP/s in fp32 (moltiplicazione più somma) e 4,9 TFLOP/s con \code{vdpbf16ps}, al clock misurato di 4,75 GHz; un core da solo: 337 e 674 GFLOP/s a 5,27 GHz \\
+\bottomrule
+\end{tabularx}
+\caption{La macchina in numeri.}
+\label{tab:macchina}
+\end{table}
+
+
+\section{Aritmetica del calcolatore: la virgola mobile}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Aritmetica del calcolatore}
+Il vincolo del progetto (\impl{sec:regola}) riguarda i bit dei numeri in virgola mobile: come sono fatti, come arrotonda ogni operazione, perché l'ordine delle somme e la FMA cambiano il risultato, che cosa succede vicino allo zero e come si lavora direttamente sui bit.
+
+\begin{richiamo}{Numeri in virgola mobile: fp32, bf16, double}{ric:float}
+\textbf{1. fp32.} Un float da 32 bit ha 1 bit di segno \(s\), 8 di esponente \(e\) e 23 di mantissa \(m\), e vale \((-1)^s\cdot 1{,}m\cdot 2^{\,e-127}\) (figura~\ref{fig:float}). L'1 davanti alla virgola è implicito, quindi la precisione è di 24 bit, circa 7 cifre decimali. Esempio: 1,0 è \code{0x3F800000}: segno 0, esponente 127, mantissa 0.
+
+\textbf{2. I float sono una griglia.} Tra \(2^n\) e \(2^{n+1}\) ci sono \(2^{23}\) float equidistanti. La distanza tra due vicini, l'\emph{ulp}, vale \(2^{n-23}\): \(1{,}19\cdot 10^{-7}\) tra 1 e 2, ma 8 tra \(2^{26}\) e \(2^{27}\) (tra 67 e 134 milioni).
+
+\textbf{3. Ogni operazione arrotonda.} Lo standard IEEE 754 chiede che somma, prodotto, divisione e FMA diano il risultato \emph{esatto} arrotondato al float più vicino; a parità di distanza vince quello con l'ultimo bit pari (\emph{round to nearest even}, RNE). Esempio: \(1 + 2^{-24}\) cade esattamente a metà tra 1 e \(1+2^{-23}\), e vince 1, che ha la mantissa pari. Una singola operazione è quindi deterministica: stessi input, stessi bit, su qualunque CPU conforme.
+
+\textbf{4. bf16.} Il bfloat16 è la metà alta di un fp32: segno, gli stessi 8 bit di esponente, 7 bit di mantissa. Ha lo stesso intervallo di valori ma solo 8 bit di precisione: l'ulp tra 1 e 2 è \(2^{-7} \approx 0{,}0078\). Esempio: \(\pi\) in fp32 è \code{0x40490FDB}; in bf16 diventa \code{0x4049}, cioè 3,140625. I pesi del modello sono in bf16; le somme si fanno in fp32.
+
+\textbf{5. Una proprietà che useremo.} Il prodotto di due bf16 ha al più \(8+8 = 16\) bit significativi, quindi sta \emph{esatto} in un fp32, che ne ha 24: moltiplicare due bf16 in fp32 non arrotonda mai (salvo valori minuscoli, \R{ric:sub}).
+
+\textbf{6. double.} Il fp64 ha 11 bit di esponente e 52 di mantissa, 53 bit di precisione. Lo usa l'esponenziale (\impl{sec:exp}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.42cm,y=0.5cm,font=\scriptsize]
+  \draw[fill=keyw!25] (0,0) rectangle (1,1); \node at (0.5,0.5) {s};
+  \draw[fill=accent!22] (1,0) rectangle (9,1); \node at (5,0.5) {esponente (8)};
+  \draw[fill=yellow!30] (9,0) rectangle (32,1); \node at (20.5,0.5) {mantissa (23)};
+  \node[anchor=east] at (-0.2,0.5) {fp32};
+  \foreach \x/\b in {0.5/31,1.5/30,8.5/23,9.5/22,31.5/0} \node[above] at (\x,1) {\b};
+  \draw[fill=keyw!25] (0,-0.5) rectangle (1,-1.5); \node at (0.5,-1) {s};
+  \draw[fill=accent!22] (1,-0.5) rectangle (9,-1.5); \node at (5,-1) {esponente (8)};
+  \draw[fill=yellow!30] (9,-0.5) rectangle (16,-1.5); \node at (12.5,-1) {mantissa (7)};
+  \node[anchor=east] at (-0.2,-1) {bf16};
+  \draw[dashed,gray] (16,1) -- (16,-1.5);
+  \node[anchor=west,text width=6.3cm] at (16.3,-1) {i 16 bit alti di un fp32: convertire bf16 \(\to\) fp32 è aggiungere 16 zeri};
+  \node[anchor=west,font=\scriptsize\ttfamily] at (0,-2.3) {1,0 = 0 01111111 00000000000000000000000 = 0x3F800000};
+\end{tikzpicture}
+\captionof{figure}{I campi di fp32 e bf16.}
+\label{fig:float}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{L'ordine delle somme}{ric:order}
+\textbf{1. La somma dei float non è associativa.} Nei reali \((a+b)+c = a+(b+c)\). Nei float ogni somma arrotonda (\R{ric:float}), e arrotondamenti diversi danno risultati diversi. Esempio in fp32, dove vicino a \(10^8\) l'ulp vale 8:
+\[ (10^8 + 1) - 10^8 = 10^8 - 10^8 = 0, \qquad\qquad (10^8 - 10^8) + 1 = 1. \]
+Nel primo ordine l'1 si perde quando si arrotonda \(10^8+1\).
+
+\textbf{2. Ogni ordine è un albero.} Una somma di \(K\) termini si può fare in fila, a coppie, con due accumulatori (pari e dispari) uniti alla fine, e in molti altri modi (figura~\ref{fig:alberi}). Matematicamente sono tutti corretti, ma ognuno dà i suoi bit.
+
+\textbf{3. Perché si cambia ordine.} La somma in fila è una catena: un passo ogni latenza di \code{vaddps} (\R{ric:pipe}). Le altre forme spezzano la catena in pezzi indipendenti che le pipe possono fare insieme. È il trucco standard per la velocità, e lo usa anche llama.cpp.
+
+\textbf{4. La conseguenza per noi.} Se il riferimento somma in fila, un percorso veloce che vuole gli stessi bit deve sommare in fila: \emph{la stessa catena}, nello stesso ordine. Il parallelismo va cercato altrove (\impl{sec:lane}).
+
+\textbf{5. Il massimo è diverso.} \(\max\) non arrotonda: in qualunque ordine lo si prenda il risultato è lo stesso, salvo il segno di uno zero (\(+0\) contro \(-0\)). Lo sfrutta l'attention (\impl{sec:attn-decode}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,
+  leaf/.style={draw,circle,inner sep=0.5pt,minimum size=0.55cm,fill=accent!10},
+  op/.style={draw,circle,inner sep=0pt,minimum size=0.42cm,fill=keyw!12}]
+  \foreach \i in {0,...,3} \node[leaf] (a\i) at (\i*0.8,0) {$a_\i$};
+  \node[op] (s1) at (0.4,0.85) {+}; \node[op] (s2) at (1.0,1.65) {+}; \node[op] (s3) at (1.7,2.45) {+};
+  \draw (a0)--(s1) (a1)--(s1) (s1)--(s2) (a2)--(s2) (s2)--(s3) (a3)--(s3);
+  \node[align=center] at (1.2,-0.85) {(a) in fila: \(((a_0{+}a_1){+}a_2){+}a_3\)\\3 passi dipendenti};
+  \begin{scope}[xshift=5.2cm]
+    \foreach \i in {0,...,3} \node[leaf] (b\i) at (\i*0.8,0) {$a_\i$};
+    \node[op] (t1) at (0.4,0.85) {+}; \node[op] (t2) at (2.0,0.85) {+}; \node[op] (t3) at (1.2,1.75) {+};
+    \draw (b0)--(t1) (b1)--(t1) (b2)--(t2) (b3)--(t2) (t1)--(t3) (t2)--(t3);
+    \node[align=center] at (1.2,-0.85) {(b) a coppie: \((a_0{+}a_1){+}(a_2{+}a_3)\)\\2 passi};
+  \end{scope}
+  \begin{scope}[xshift=10.4cm]
+    \foreach \i in {0,...,3} \node[leaf] (c\i) at (\i*0.8,0) {$a_\i$};
+    \node[op] (u1) at (0.8,0.95) {+}; \node[op] (u2) at (1.6,1.35) {+}; \node[op] (u3) at (1.2,2.15) {+};
+    \draw (c0)--(u1) (c2)--(u1) (c1)--(u2) (c3)--(u2) (u1)--(u3) (u2)--(u3);
+    \node[align=center] at (1.2,-0.85) {(c) due accumulatori:\\\((a_0{+}a_2){+}(a_1{+}a_3)\)};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{Tre ordini per la stessa somma di quattro termini: tre risultati che possono differire nell'ultimo bit.}
+\label{fig:alberi}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{FMA: moltiplicazione e somma fuse}{ric:fma}
+\textbf{1. Che cosa fa.} \code{vfmadd231ps} calcola \(a\cdot b + c\) in \emph{una} istruzione e con \emph{un} arrotondamento: il prodotto entra esatto nella somma, e si arrotonda solo il risultato. La coppia \code{vmulps} più \code{vaddps} arrotonda due volte: \(\mathrm{rnd}(\mathrm{rnd}(a\cdot b) + c)\).
+
+\textbf{2. Esempio in fp32.} \(a = b = 1 + 2^{-12}\) e \(c = -(1+2^{-11})\). Il prodotto esatto è \(1 + 2^{-11} + 2^{-24}\).
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+& due arrotondamenti (\code{vmulps}, \code{vaddps}) & uno (\code{vfmadd231ps}) \\
+\midrule
+\(a\cdot b\) & a metà tra \(1{+}2^{-11}\) e \(1{+}2^{-11}{+}2^{-23}\): vince il pari, \(1{+}2^{-11}\) & resta esatto: \(1{+}2^{-11}{+}2^{-24}\) \\
+\(+\,c\) & \(0\) & \(2^{-24} \approx 5{,}96\cdot10^{-8}\), il valore vero \\
+\bottomrule
+\end{tabular}
+\end{center}
+La FMA è più precisa, ma è \emph{diversa}: un codice che deve dare i bit di \code{acc + x*w} scritto in C non la può usare.
+
+\textbf{3. I costi su Zen 5} (tabella~\ref{tab:lat}).
+\begin{itemize}
+  \item \textbf{Throughput}: 2 FMA per ciclo su FP0 e FP1 fanno 32 moltiplicazioni-somme. Con le operazioni separate partono 2 \code{vmulps} su FP0 e FP1 e 2 \code{vaddps} su FP2 e FP3: ancora 32 moltiplicazioni-somme per ciclo. Su questa CPU la FMA non dà più flop, libera solo due pipe.
+  \item \textbf{Latenza}: in una catena \code{acc += x*w} la moltiplicazione non dipende da \code{acc}, quindi esce dalla catena. Un passo costa la sola somma, 2 cicli; con la FMA ne costerebbe 3.
+\end{itemize}
+
+\textbf{4. Il compilatore.} Con \code{-std=c11} GCC non fonde da solo \code{acc + x*w} in una FMA (\code{-ffp-contract=off} è il default nei dialetti ISO). La FMA si chiede in modo esplicito, con \code{fmaf()} o con l'intrinsic.
+\end{richiamo}
+
+\begin{richiamo}{Subnormali, DAZ e FTZ}{ric:sub}
+\textbf{1.} Il più piccolo fp32 \emph{normale} è \(2^{-126}\approx 1{,}2\cdot10^{-38}\). Sotto, con il campo esponente a zero, ci sono i \emph{subnormali}: senza l'1 implicito, la griglia resta a passo \(2^{-149}\) fino a zero e la precisione cala man mano (figura~\ref{fig:sub}).
+
+\textbf{2.} Servono a garantire che \(a - b = 0\) solo se \(a = b\), ma sono un caso raro e scomodo per l'hardware. Esistono due scorciatoie: con \textbf{DAZ} (\emph{denormals are zero}) un input subnormale conta come zero; con \textbf{FTZ} (\emph{flush to zero}) un risultato subnormale diventa zero. Per le istruzioni normali si accendono con due bit del registro di controllo MXCSR, spenti di default nei programmi C.
+
+\textbf{3.} \code{VDPBF16PS} applica DAZ e FTZ sempre, qualunque sia MXCSR. Il dettaglio sottile è \emph{quando} azzera rispetto a quando arrotonda (\impl{sec:bf16}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=1cm,y=0.5cm,font=\scriptsize]
+  \fill[cd!12] (0,-0.2) rectangle (3.5,1.2);
+  \node[cd!70!black] at (1.75,1.6) {subnormali: DAZ e FTZ li fanno 0};
+  \draw[-{Latex[length=1.5mm]}] (0,0) -- (14.4,0);
+  \foreach \i in {0,...,15} \draw (\i*0.4375,0) -- ++(0,0.35);
+  \foreach \i in {0,...,7} \draw (7+\i*0.875,0) -- ++(0,0.35);
+  \draw[thick] (14,0) -- ++(0,0.5);
+  \foreach \x/\l in {0/0,3.5/2^{-126},7/2^{-125},14/2^{-124}} {\draw[thick] (\x,0) -- ++(0,0.5); \node[below] at (\x,0) {$\l$};}
+  \node[anchor=north] at (5.25,-0.6) {stesso passo};
+  \node[anchor=north] at (10.5,-0.6) {passo doppio};
+\end{tikzpicture}
+\captionof{figure}{I float vicino allo zero, in scala lineare e con 8 valori per intervallo invece di \(2^{23}\). I subnormali continuano la griglia di \([2^{-126}, 2^{-125})\) fino a zero.}
+\label{fig:sub}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Lavorare sui bit di un double}{ric:bits}
+\textbf{1. I campi letti come intero.} Un double positivo normale con esponente \(e\) e mantissa \(m\) ha i bit \((e \ll 52) \mid m\) (\R{ric:float}). Sommare \(n \ll 52\) ai suoi bit \emph{come intero} somma \(n\) all'esponente, cioè moltiplica per \(2^n\) senza fare moltiplicazioni.
+
+\textbf{2. Arrotondare a intero con una somma.} Tra \(2^{52}\) e \(2^{53}\) i double distano esattamente 1: ogni valore in quell'intervallo è un intero. Sommando \(1{,}5\cdot 2^{52}\) a un numero piccolo \(z\), l'arrotondamento della somma porta \(z\) all'intero più vicino, e quell'intero si legge nei bit bassi della mantissa. Il fattore 1,5 tiene la somma nello stesso intervallo anche per \(z\) negativo.
+
+\textbf{Esempio.} \(z = 46{,}17\): \(1{,}5\cdot 2^{52} + z = 6\,755\,399\,441\,055\,790{,}17\), che arrotondato diventa \(6\,755\,399\,441\,055\,790\). Nei bit della mantissa c'è \(2^{51} + 46\): i bit bassi contengono 46. Sottraendo di nuovo \(1{,}5\cdot 2^{52}\) si ottiene 46,0 esatto.
+
+\textbf{3. I polinomi.} Servono anche loro all'esponenziale (\impl{sec:exp}). Su un intervallo piccolo una funzione liscia si approssima bene con un polinomio di grado basso. Per \(|r| \le 1/2\), \(2^{r/32}\) resta tra 0,989 e 1,011, e un polinomio di grado 3 basta per la precisione di un fp32. I coefficienti non sono quelli di Taylor ma quelli che rendono minimo l'errore massimo sull'intervallo.
+\end{richiamo}
+
+\section{Le istruzioni AVX-512 in pratica}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Le istruzioni AVX-512}
+Come si legge il codice che esce dal compilatore, e le istruzioni che non lavorano lane per lane: le maschere, che scelgono quali lane scrivere, e gli shuffle e le permutazioni, che spostano valori tra lane.
+
+\begin{richiamo}{Leggere l'assembly x86-64}{ric:asm}
+\code{objdump} mostra il codice nella sintassi AT\&T:
+\begin{itemize}
+  \item i registri hanno il prefisso \texttt{\%}, le costanti \texttt{\$};
+  \item \textbf{la destinazione è l'ultimo operando}: \texttt{vaddps \%zmm21,\%zmm16,\%zmm16} significa \(\texttt{zmm16} = \texttt{zmm16} + \texttt{zmm21}\);
+  \item un operando in memoria si scrive \texttt{spiazzamento(\%base)}: \texttt{-0x40(\%rcx)} è l'indirizzo in \reg{rcx} meno 64;
+  \item \code{{1to16}} dopo un operando in memoria è un \emph{broadcast}: legge un solo float e lo ripete su 16 lane, senza un'istruzione in più;
+  \item i suffissi dicono il tipo: \code{ps} = vettore di float (\emph{packed single}), \code{pd} = vettore di double, \code{ss} = un float solo (\emph{scalar single}).
+\end{itemize}
+Quindi \texttt{vmulps -0x40(\%rcx)\{1to16\},\%zmm0,\%zmm21} si legge: \code{zmm21} = \code{zmm0} × (il float all'indirizzo \reg{rcx}\(-64\), ripetuto su 16 lane).
+\end{richiamo}
+
+\begin{richiamo}{Confronti e maschere}{ric:mask}
+\textbf{1. Un confronto produce una maschera.} \code{vcmpps} confronta 16 lane e scrive 16 bit in un registro \code{k}: il bit \(i\) vale 1 se il confronto è vero nella lane \(i\).
+
+\textbf{2. Le operazioni con maschera.} Quasi ogni istruzione AVX-512 accetta una maschera: le lane con il bit a 0 restano come erano o vanno a zero. \code{vblendmps} sceglie lane per lane tra due registri.
+
+\textbf{3. Esempio: aggiornare il massimo.} \code{if (s > max) max = s} su 16 lane:
+\begin{center}\small\ttfamily
+\begin{tabular}{@{}ll@{}}
+max      & 3   5   1   7  \dots \\
+s        & 4   2   1   9  \dots \\
+s > max  & 1   0   0   1  \dots\ \ (maschera k) \\
+blend    & 4   5   1   9  \dots \\
+\end{tabular}
+\end{center}
+Ogni lane fa la stessa scelta del codice scalare. Il confronto \code{_CMP_GT_OQ} è falso se uno dei due è NaN, come \code{>} in C.
+
+\textbf{4. Maschere costruite con gli interi.} Un registro maschera si può anche calcolare: \code{0xffff << 3} accende le lane 3--15.
+\end{richiamo}
+
+\begin{richiamo}{Shuffle e trasposte in registro}{ric:shuffle}
+\textbf{1. Le lane non si parlano.} Le istruzioni aritmetiche lavorano lane per lane (\R{ric:reg}). Per spostare valori tra lane servono istruzioni apposite: \emph{shuffle} e \emph{permutazioni}.
+
+\textbf{2. A blocchi da 128 bit.} Molti shuffle di AVX-512 estendono quelli SSE: lavorano \emph{dentro} ogni blocco da 128 bit (4 float), in modo indipendente per ogni blocco. Altri spostano blocchi interi da 128 bit tra registri (\code{vshuff32x4}); altri ancora prendono qualunque lane da due registri (\code{vpermt2ps}, \code{vpermt2q}, \R{ric:perm}).
+
+\textbf{3. Esempio: la trasposta 4×4.} Quattro registri da 4 float contengono le righe \(a, b, c, d\) (figura~\ref{fig:tr4}).
+\begin{enumerate}
+  \item \code{unpcklps}\((a,b)\) intreccia le prime metà: \(a_0\,b_0\,a_1\,b_1\); \code{unpckhps}\((a,b)\) le seconde: \(a_2\,b_2\,a_3\,b_3\). Lo stesso per \(c\) e \(d\).
+  \item \code{shufps} prende due coppie da 64 bit da due registri: dalle prime metà di \(a_0 b_0 a_1 b_1\) e \(c_0 d_0 c_1 d_1\) esce \(a_0\,b_0\,c_0\,d_0\), la colonna 0; dalle seconde metà la colonna 1; e così via.
+\end{enumerate}
+In 8 istruzioni le righe sono diventate colonne. Su \code{zmm} le stesse istruzioni fanno quattro trasposte 4×4 alla volta, una per blocco da 128 bit; per la 16×16 serve un terzo stadio che sposta i blocchi tra registri.
+
+\textbf{4. Il costo.} Gli shuffle vanno su FP1 e FP2, 2 per ciclo (\R{ric:super}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.6cm,y=0.5cm,font=\scriptsize]
+  \foreach \r/\l/\c in {0/a/ca,1/b/cb,2/c/cc,3/d/cd}
+    \foreach \i in {0,...,3} \tcell{\i}{-\r*1.3}{\l}{\i}{\c};
+  \foreach \i/\l/\n/\c in {0/a/0/ca,1/b/0/cb,2/a/1/ca,3/b/1/cb} \tcell{7+\i}{0}{\l}{\n}{\c};
+  \foreach \i/\l/\n/\c in {0/a/2/ca,1/b/2/cb,2/a/3/ca,3/b/3/cb} \tcell{7+\i}{-1.3}{\l}{\n}{\c};
+  \foreach \i/\l/\n/\c in {0/c/0/cc,1/d/0/cd,2/c/1/cc,3/d/1/cd} \tcell{7+\i}{-2.6}{\l}{\n}{\c};
+  \foreach \i/\l/\n/\c in {0/c/2/cc,1/d/2/cd,2/c/3/cc,3/d/3/cd} \tcell{7+\i}{-3.9}{\l}{\n}{\c};
+  \foreach \r in {0,...,3}
+    \foreach \i/\l/\c in {0/a/ca,1/b/cb,2/c/cc,3/d/cd} \tcell{14+\i}{-\r*1.3}{\l}{\r}{\c};
+  \node at (2,1) {righe};
+  \node at (9,1) {dopo \texttt{unpcklps}/\texttt{unpckhps}};
+  \node at (16,1) {dopo \texttt{shufps}: colonne};
+  \draw[-{Latex[length=1.6mm]},thick,gray] (4.3,-2.4) -- (6.7,-2.4);
+  \draw[-{Latex[length=1.6mm]},thick,gray] (11.3,-2.4) -- (13.7,-2.4);
+\end{tikzpicture}
+\captionof{figure}{La trasposta 4×4 in due stadi; ogni colore è una riga di partenza.}
+\label{fig:tr4}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Una tabella in due registri: \texttt{vpermt2q}}{ric:perm}
+\textbf{1.} Per leggere \(T[i]\) con 16 indici diversi in un colpo si potrebbe usare un \emph{gather}, che fa 16 caricamenti ed è lento. Una tabella piccola conviene tenerla nei registri.
+
+\textbf{2.} \code{vpermt2q} prende due registri da 8 double, cioè 16 voci, e un registro di indici: ogni lane riceve la voce indicata dai 4 bit bassi del suo indice (figura~\ref{fig:perm}). È una ricerca in una tabella da 16 voci per 8 lane, in un'istruzione.
+
+\textbf{3.} La tabella dell'esponenziale (\impl{sec:exp}) ha 32 voci, quindi quattro registri. Una \code{vpermt2q} cerca tra le voci 0--15, un'altra tra le 16--31, e il bit 4 dell'indice, trasformato in maschera (\R{ric:mask}), sceglie lane per lane quale dei due risultati tenere.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.62cm,y=0.5cm,font=\scriptsize]
+  \foreach \i in {0,...,7} {\draw[fill=accent!12] (\i,0) rectangle ++(1,-1); \node at (\i+0.5,-0.5) {$T_{\i}$};}
+  \foreach \i in {8,...,15} {\draw[fill=accent!25] (\i+0.6,0) rectangle ++(1,-1); \node at (\i+1.1,-0.5) {$T_{\i}$};}
+  \node[anchor=east] at (-0.1,-0.5) {tabella};
+  \node[above] at (4,0) {registro 1}; \node[above] at (12.6,0) {registro 2};
+  \foreach \i/\v in {0/14,1/3,2/9,3/0,4/7,5/12,6/1,7/5} {
+    \draw (\i+4.3,-2.3) rectangle ++(1,-1); \node at (\i+4.8,-2.8) {\v};
+    \draw[fill=cc!25] (\i+4.3,-4.3) rectangle ++(1,-1); \node at (\i+4.8,-4.8) {$T_{\v}$};
+  }
+  \node[anchor=east] at (4.2,-2.8) {indici};
+  \node[anchor=east] at (4.2,-4.8) {risultato};
+  \draw[fill=cb!45] (14.6,0) rectangle ++(1,-1); \node at (15.1,-0.5) {$T_{14}$};
+  \draw[fill=cb!45] (4.3,-4.3) rectangle ++(1,-1); \node at (4.8,-4.8) {$T_{14}$};
+  \draw[fill=cd!35] (3,0) rectangle ++(1,-1); \node at (3.5,-0.5) {$T_{3}$};
+  \draw[fill=cd!35] (5.3,-4.3) rectangle ++(1,-1); \node at (5.8,-4.8) {$T_{3}$};
+\end{tikzpicture}
+\captionof{figure}{\code{vpermt2q}: ogni lane del risultato prende dalla tabella di 16 voci la voce scritta nella lane corrispondente degli indici. In colore due esempi: l'indice 14 prende \(T_{14}\) dal secondo registro, l'indice 3 prende \(T_3\) dal primo.}
+\label{fig:perm}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\section{Sistemi operativi}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Sistemi operativi}
+Ciò che il sistema operativo e il firmware fanno attorno al programma: thread e sincronizzazione, memoria virtuale e file mappati, frequenza e affinità.
+
+\begin{richiamo}{Thread, mutex e operazioni atomiche}{ric:atomic}
+\textbf{1. Memoria condivisa.} I thread di un processo vedono la stessa memoria. Per lavorare insieme devono accordarsi su chi fa cosa e su quando i dati sono pronti.
+
+\textbf{2. Mutex e condition variable.} Un \emph{mutex} è un lucchetto: un solo thread alla volta esegue il codice tra \code{lock} e \code{unlock}. Una \emph{condition variable} permette a un thread di dormire finché un altro non lo sveglia (\code{pthread_cond_wait}, \code{pthread_cond_broadcast}). Addormentarsi e svegliarsi passa dal kernel del sistema operativo e costa qualche microsecondo, cioè decine di migliaia di cicli.
+
+\textbf{3. Operazioni atomiche.} \code{atomic_fetch_add(&next, 1)} legge il contatore, lo incrementa e restituisce il valore vecchio come \emph{un'unica} operazione indivisibile; su x86 è l'istruzione \code{lock xadd}. Se due thread la eseguono insieme con \code{next = 5}, uno riceve 5 e l'altro 6, mai entrambi 5. È il modo più semplice di distribuire i task senza lucchetti.
+
+\textbf{4. Il costo nascosto: la coerenza delle cache.} Ogni core ha la sua L1, ma tutti devono vedere lo stesso valore del contatore. L'hardware sposta la cache line nel core che la modifica: se l'ultimo a toccarla era un altro core, l'operazione aspetta qualche decina di nanosecondi. Va bene per qualche centinaio di task per run; un'atomica per elemento sarebbe un disastro.
+
+\textbf{5. L'ordine della memoria.} Un'atomica \emph{relaxed} garantisce solo che il contatore non si rompa. Non garantisce che gli altri dati scritti prima siano già visibili agli altri core. Lock e unlock del mutex invece fanno da barriera: ciò che un thread scrive prima dell'unlock, l'altro lo vede dopo il suo lock.
+\end{richiamo}
+
+\begin{richiamo}{Memoria virtuale, pagine e \texttt{mmap}}{ric:vm}
+\textbf{1. Indirizzi virtuali.} Ogni indirizzo che un programma usa è \emph{virtuale}. La CPU lo traduce in un indirizzo fisico della RAM con una tabella che il kernel tiene per ogni processo, la \emph{page table}, a blocchi da 4 KiB: le \emph{pagine} (o 2 MiB per le \emph{huge page}).
+
+\textbf{2. Il TLB.} Consultare la tabella a ogni accesso costerebbe troppo, quindi il core tiene le traduzioni recenti in una piccola cache, il TLB. Un miss nel TLB costa una visita alla page table, che passa a sua volta dalle cache.
+
+\textbf{3. Page fault.} Una pagina virtuale può non avere ancora una pagina fisica dietro. Al primo accesso la CPU interrompe il programma e chiama il kernel (\emph{page fault}), che trova una pagina fisica, la azzera o la riempie da un file, aggiorna la tabella e fa ripartire l'istruzione. Costa da circa un microsecondo in su per pagina.
+
+\textbf{4. \texttt{mmap} di un file.} Il kernel fa apparire un file nello spazio degli indirizzi senza leggerlo subito: ogni pagina arriva al primo accesso dalla \emph{page cache}, la copia dei file che il kernel tiene in RAM (figura~\ref{fig:vm}). Se il file è già lì, per esempio al secondo avvio, la pagina si collega senza toccare il disco. In sola lettura il programma usa quella copia direttamente, senza duplicarla.
+
+\textbf{5. \texttt{malloc}.} Per i blocchi grandi glibc chiede pagine nuove al kernel con \code{mmap} e le restituisce con \code{free}. Allocare e liberare ogni volta un buffer da 16 MiB vuol dire 4096 page fault ogni volta.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,
+  seg/.style={draw=accent,minimum width=3.2cm,minimum height=0.55cm,align=center},
+  phys/.style={draw=keyw,minimum width=3.4cm,minimum height=0.55cm,align=center}]
+  \node[font=\scriptsize\bfseries] at (0,2.05) {spazio virtuale di athanor};
+  \node[seg,fill=gray!12] (code) at (0,1.5) {codice};
+  \node[seg,fill=accent!15] (w) at (0,0.85) {pesi: \texttt{mmap}, 1,7 GB};
+  \node[seg,fill=yellow!25] (ar) at (0,0.2) {arene: blocchi \texttt{malloc}};
+  \node[seg,fill=gray!12] (st) at (0,-0.45) {stack dei thread};
+  \node[draw,fill=white,align=center,minimum height=1.5cm,text width=2.2cm] (pt) at (3.6,0.5) {page table\\(traduzioni recenti nel TLB)\\pagine da 4 KiB};
+  \node[font=\scriptsize\bfseries] at (7.3,2.05) {RAM fisica};
+  \node[phys,fill=accent!15] (pc) at (7.3,1.2) {page cache: il file dei pesi};
+  \node[phys,fill=yellow!25] (an) at (7.3,0.2) {pagine anonime (azzerate)};
+  \node[draw,fill=gray!10,align=center] (disk) at (11.7,1.2) {disco:\\\texttt{model.safetensors}};
+  \draw[-{Latex[length=1.4mm]}] (w.east) -- (pt.west |- w.east);
+  \draw[-{Latex[length=1.4mm]}] (ar.east) -- (pt.west |- ar.east);
+  \draw[-{Latex[length=1.4mm]}] (pt.east |- pc.west) -- (pc.west);
+  \draw[-{Latex[length=1.4mm]}] (pt.east |- an.west) -- (an.west);
+  \draw[-{Latex[length=1.4mm]},dashed] (disk.west) -- (pc.east) node[midway,below,align=center] {al primo\\uso};
+\end{tikzpicture}
+\captionof{figure}{I pesi sono pagine della page cache viste attraverso la page table: nessuna copia. Le arene sono pagine anonime, che il kernel fornisce azzerate al primo accesso.}
+\label{fig:vm}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Frequenza, potenza e affinità}{ric:power}
+\textbf{1. La frequenza non è fissa.} Il firmware la alza (\emph{boost}) finché il chip resta dentro i limiti di potenza, corrente e temperatura. Con pochi core attivi sale di più; con tutti i core sotto carico vettoriale sale meno. Su questa macchina: 5,27 GHz con un core, tra 4,73 e 4,88 GHz con 8 core durante un prefill (letti in \code{/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq}). Per questo il picco degli 8 core si calcola con circa 4,75 GHz (\R{ric:super}).
+
+\textbf{2. Aspettare costa.} Un core che aspetta girando in un ciclo (\emph{spin}) esegue istruzioni e consuma potenza anche se non produce niente. L'istruzione \code{pause} dice al core che sta aspettando e rallenta il ciclo, ma non lo spegne. Un core che dorme nel kernel quasi non consuma.
+
+\textbf{3. Affinità.} Fissare un thread a un core impedisce al sistema operativo di spostarlo. Evita di perdere le cache L1 e L2 già calde, ma toglie al kernel la libertà di bilanciare quando un core è occupato da altro.
+
+\textbf{4. Quando i core non bastano.} Se i thread pronti a girare sono più dei core, il kernel divide il tempo: ogni thread riceve turni di qualche millisecondo. Un thread che gira a vuoto in attesa di lavoro è sempre pronto, quindi si prende turni che non usa e li toglie agli altri. \code{sched_yield} gli fa cedere il core quando qualcun altro lo aspetta, e torna subito se non lo aspetta nessuno. athanor la usa dallo step C5 (\impl{sec:c5-pool}).
+\end{richiamo}
+
+\section{Sistemi di calcolo: modelli di prestazione}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Modelli di prestazione}
+Tre modelli semplici dicono quanto può andare veloce un calcolo e dove cercare il guadagno: il roofline tra calcolo e memoria, lo stesso conto spostato nei registri, e la legge di Amdahl per i thread.
+
+\begin{richiamo}{Calcolo o memoria: il roofline}{ric:roof}
+\textbf{1. Flop.} Un flop è un'operazione in virgola mobile. Una moltiplicazione-somma \(\mathit{acc} + x\cdot w\) ne vale 2. Una matmul con \(N\) righe di \(x\), \(K\) canali e \(M\) uscite fa \(N\cdot K\cdot M\) moltiplicazioni-somme, cioè \(2NKM\) flop.
+
+\textbf{2. Due tetti.} Un calcolo non va più veloce del picco di calcolo (\R{ric:super}) e non legge la RAM più in fretta della sua banda (\R{ric:cache}). Il tempo minimo è il più grande dei due limiti:
+\[ t\ \ge\ \max\Bigl(\frac{\text{flop}}{\text{picco}},\ \frac{\text{byte letti dalla RAM}}{\text{banda}}\Bigr). \]
+
+\textbf{3. L'intensità aritmetica} è il rapporto tra flop e byte letti dalla RAM, e decide quale dei due tetti comanda. La soglia è picco diviso banda: con \code{vdpbf16ps} \(4{,}9\ \mathrm{TFLOP/s} / 62{,}7\ \mathrm{GB/s} \approx 78\) flop per byte. Sotto la soglia comanda la banda, sopra il calcolo (figura~\ref{fig:roof}).
+
+\textbf{Esempio, decode.} Un token alla volta: ogni peso bf16 (2 byte) serve a una sola moltiplicazione-somma (2 flop), 1 flop per byte, quasi cento volte sotto la soglia. Il tempo minimo è quello di leggere tutti i pesi, 1,50 GB per token (tabella~\ref{I-tab:matmul} dell'implementazione).
+
+\textbf{Esempio, prefill.} La matmul gate\_proj (\(K=1024\), \(M=3584\)) con 8192 token fa \(2\cdot 8192\cdot 1024\cdot 3584 = 60\) GFLOP e muove 83 MB (pesi 7, \(x\) 17, uscita 59): circa 700 flop per byte. Comanda il calcolo.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.72cm,y=1.35cm,font=\scriptsize]
+  \draw[-{Latex[length=1.5mm]}] (-2,0) -- (12.6,0) node[anchor=north east,yshift=-9pt] {flop per byte letto dalla RAM};
+  \draw[-{Latex[length=1.5mm]}] (-2,0) -- (-2,3.25) node[anchor=south west] {GFLOP/s, 8 core};
+  \foreach \x/\l in {-2/0{,}25,0/1,2/4,4/16,6/64,8/256,10/1024,12/4096} {\draw (\x,0) -- (\x,-0.06); \node[below] at (\x,-0.06) {\l};}
+  \foreach \y/\l in {0/10,1/100,2/1000,3/10\,000} {\draw (-2,\y) -- (-2.08,\y); \node[left] at (-2.08,\y) {\l};}
+  \draw[thick,accent] (-2,0.195) -- (6.29,2.690) -- (12.3,2.690);
+  \draw[thick,accent,dashed] (5.28,2.386) -- (12.3,2.386);
+  \node[anchor=west,accent] at (12.35,2.72) {picco \texttt{vdpbf16ps}: 4,9 TFLOP/s};
+  \node[anchor=west,accent] at (12.35,2.36) {picco fp32, mul + add: 2,4 TFLOP/s};
+  \node[anchor=south,accent,rotate=29.4] at (2.5,1.6) {banda: 62,7 GB/s};
+  \draw[dotted] (6.29,0) -- (6.29,2.690); \node[anchor=west,accent] at (6.36,0.3) {soglia: 78 flop/byte};
+  \fill[keyw] (0,0.797) circle (2.2pt) node[right=3pt,text width=3.5cm] {decode (GEMV): 1 flop/byte, al massimo 63 GFLOP/s};
+  \fill[keyw] (9.45,2.69) circle (2.2pt); \draw[keyw] (9.45,2.69) -- (9.45,1.95);
+  \node[anchor=north,keyw,text width=3.4cm,align=center] at (9.5,1.95) {prefill, gate\_proj a 8192 token: 700 flop/byte};
+\end{tikzpicture}
+\captionof{figure}{Il roofline della macchina, in scala logaritmica, con i picchi degli 8 core al clock misurato (4,75 GHz). Un punto non può stare sopra le due rette: il decode tocca quella della banda, il prefill quella del calcolo.}
+\label{fig:roof}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Il riuso nei registri}{ric:reuse}
+\textbf{1. Il conto.} Ogni moltiplicazione-somma usa un \(x\) e un \(w\). Se arrivano entrambi dalla memoria servono 2 caricamenti per 2 flop, e le unità di caricamento (2 vettori per ciclo, \R{ric:super}) diventano il limite molto prima delle pipe di calcolo.
+
+\textbf{2. Il riuso.} Una \emph{tile} di \(r\) righe di \(x\) per \(c\) uscite tiene \(r\times c\) accumulatori nei registri. Per ogni \(k\) carica \(c\) pesi e \(r\) valori di \(x\) e fa \(r\times c\) moltiplicazioni-somme: ogni peso caricato serve \(r\) volte, ogni \(x\) serve \(c\) volte.
+
+\textbf{3. I due vincoli.} Gli accumulatori devono stare nei 32 registri (\R{ric:reg}) e devono essere abbastanza catene indipendenti per coprire la latenza (\R{ric:pipe}): almeno 4 registri per \code{vaddps}, 10 per \code{vdpbf16ps}.
+
+\begin{center}\small
+\begin{tabular}{@{}lccccl@{}}
+\toprule
+Tile (righe × uscite) & Acc. & Caricamenti per \(k\) & Molt.-somme per \(k\) & Rapporto & Catene \\
+\midrule
+1 × 1 (riferimento) & 1 & 2 & 1 & 2 & 1: un passo ogni 2 cicli \\
+1 × 16 & 1 & 1 + 1 & 16 & 0,13 & 1: somme al 25\% \\
+4 × 16 & 4 & 1 + 4 & 64 & 0,08 & 4: giuste per \code{vaddps} \\
+16 × 16 & 16 & 1 + 16 & 256 & 0,07 & 16: bastano per \code{vdpbf16ps} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\emph{Rapporto} = caricamenti per moltiplicazione-somma; \emph{Acc.} = registri accumulatori. La 16×16 lascia ancora registri liberi per il vettore dei pesi e per i temporanei.
+
+\textbf{4. Con \code{vdpbf16ps} si contano le istruzioni.} Un'istruzione fa 32 moltiplicazioni-somme, quindi conviene contare i caricamenti per \emph{istruzione}. La tile 16×16 a coppie di \(k\) fa 17 caricamenti (un vettore di pesi e 16 valori di \(x\)) ogni 16 istruzioni: più di uno per istruzione, e a 2 istruzioni per ciclo più di 2 caricamenti per ciclo. Il blocco di oneDNN, 6 righe × 64 uscite in 24 registri, ne fa 10 (4 vettori di pesi e 6 valori di \(x\)) ogni 24 istruzioni: meno di mezzo. athanor lo usa dallo step C4 nei prompt lunghi (\impl{sec:c4-gemm}).
+\end{richiamo}
+
+\begin{richiamo}{La legge di Amdahl}{ric:amdahl}
+Se una frazione \(s\) del tempo resta su un thread e il resto si divide perfettamente su \(n\) thread, il tempo diventa \(T\,\bigl(s + (1-s)/n\bigr)\). Lo speedup non supera \(1/\bigl(s + (1-s)/n\bigr)\), e mai \(1/s\), con qualunque numero di thread: la parte seriale diventa il pavimento.
+
+\textbf{Esempio: il prefill prima dello step C1} (\impl{sec:thread}). Su un prompt di 1298 token il prefill durava 40,1 s, e circa 27 erano su un thread solo (\(s \approx 0{,}67\)). Anche con le parti parallele infinitamente veloci non si poteva scendere sotto 27 s: l'unica leva era ridurre la parte seriale.
+\end{richiamo}
+
+\section{Misurare: cache, coerenza, profili}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Misurare (step C4)}
+Tre richiami nuovi, nati dallo step C4: come la cache sceglie dove mettere una linea, che cosa succede quando più core scrivono vicino, e come si misura un programma senza scambiare il rumore, o il compilatore, per un risultato.
+
+\begin{richiamo}{Associatività: i set della cache}{ric:assoc}
+\textbf{1. Dove può stare una linea.} Una cache non mette una linea dove capita. L'indirizzo diviso per 64, cioè il numero della linea, sceglie un \emph{set}, un gruppo di posti; la linea può stare solo in uno dei posti di quel set, le \emph{vie}. La L1 dati di Zen 5 ha 48 KiB in 12 vie:
+\[ \frac{48\,\mathrm{KiB}}{64\ \mathrm{B} \times 12} = 64 \text{ set}, \qquad \text{set}(a) = (a / 64) \bmod 64. \]
+Due indirizzi a distanza multipla di 4 KiB cadono quindi nello stesso set.
+
+\textbf{2. I conflitti.} Se un programma usa più di 12 linee dello stesso set, si sfrattano a vicenda anche se il resto della cache è vuoto: sono \emph{miss di conflitto}. Succede con dati sparsi a passo regolare, per esempio una colonna di una matrice con righe lunghe una potenza di 2.
+
+\textbf{Esempio dallo step C4.} Lo stato di una testa del Gated DeltaNet è una matrice 128×128 in fp32: righe da 512 byte. Un task che lavora su 64 colonne legge 256 byte, 4 linee, ogni 512 byte: in tutto 512 linee, 32 KiB, che starebbero nei 48 KiB della L1. Ma la riga \(r\) cade nei set da \(8r\) a \(8r{+}3\) (modulo 64), quindi le 128 righe usano solo 32 set su 64, con 16 linee ciascuno: più delle 12 vie. Copiate in un buffer contiguo da 32 KiB, le stesse 512 linee si spargono su tutti i 64 set, 8 per set, e stanno in L1 (\impl{sec:c4-gdn}). È la spiegazione più probabile del guadagno misurato; i miss non li abbiamo contati con i contatori hardware.
+\end{richiamo}
+
+\begin{richiamo}{Più core sulle stesse linee: coerenza e falsa condivisione}{ric:coher}
+\textbf{1. La coerenza.} Ogni core ha L1 e L2 sue. Se due core leggono la stessa linea, ne tengono una copia ciascuno. Per scriverla un core deve averla da solo: il protocollo di coerenza (AMD usa una variante di MOESI) invalida le altre copie, e la linea viaggia da un core all'altro in decine di nanosecondi (\R{ric:atomic}, punto 4).
+
+\textbf{2. La falsa condivisione.} Se due core scrivono variabili \emph{diverse} che stanno nella stessa linea, la linea rimbalza tra loro a ogni scrittura, anche se nessun dato è davvero condiviso. Il rimedio è far scrivere a thread diversi linee diverse: separare i dati di ogni thread di almeno 64 byte, o dare a ogni thread un buffer suo.
+
+\textbf{3. Il prefetcher.} Il prefetcher (\R{ric:prefetch}) può portare in un core anche linee vicine a quelle che usa. Se quelle linee le scrive un altro core, nasce traffico di coerenza anche senza falsa condivisione in senso stretto.
+
+\textbf{Esempio dallo step C4.} Con 4 blocchi di colonne per task, due task scrivono le due metà delle stesse righe dello stato GDN: 256 byte ciascuno, quindi linee diverse. Su un prompt di 512 token la ricorrenza ha impiegato 100 ms quando le due metà giravano insieme su due core, 26 ms quando l'ordine dei task le teneva separate nel tempo. Il meccanismo preciso non l'abbiamo misurato; il punto 3 è un candidato. Con una copia privata per task (\R{ric:assoc}) il problema sparisce: 17 ms.
+\end{richiamo}
+
+\begin{richiamo}{Misurare senza farsi ingannare}{ric:measure}
+\textbf{1. Il profilo per operazione.} Un orologio monotono letto prima e dopo ogni operazione (\code{clock_gettime(CLOCK_MONOTONIC)}, una ventina di nanosecondi), sommato per tipo di operazione, dice dove va il tempo. Non dice perché: per quello servono un'ipotesi e una prova.
+
+\textbf{2. L'A/B.} La macchina cambia nel tempo: temperatura, frequenza, altri programmi. Per misurare una modifica si confrontano due binari, prima e dopo, \emph{alternati} più volte nella stessa sessione. Esempio: lo stesso binario ha dato circa 2180 e circa 2350 token/s su un prompt di 512 token in due momenti dello stesso pomeriggio; una misura per binario avrebbe scambiato quel rumore per un effetto.
+
+\textbf{3. Il clock vero.} Il clock dipende da quanti core lavorano (\R{ric:power}). Lo si legge mentre il programma gira, nel file \code{scaling_cur_freq} di ogni CPU, sotto \code{/sys/devices/system/cpu/}. Il contatore \code{rdtsc} non conta i cicli del core: avanza a frequenza fissa, 4,70 GHz su questa macchina, qualunque sia il clock.
+
+\textbf{4. Il microbenchmark e il compilatore.} Il compilatore toglie il lavoro il cui risultato non serve: un valore mai letto, o sovrascritto prima di essere letto, anche attraverso chiamate a funzioni marcate \code{noinline}, perché GCC analizza che cosa scrive una funzione. Le regole: usare ogni risultato (per esempio sommarlo in una variabile che si stampa), dare uscite distinte a chiamate distinte, e contare nel disassemblato (\code{objdump -d}) le chiamate e le istruzioni che si credono eseguite.
+
+\textbf{Esempio dallo step C4.} Un microbenchmark del kernel della matmul chiamava il kernel due volte per iterazione, sulla stessa uscita. GCC ha tolto la prima chiamata, e il kernel sembrava fare 1,1--1,2 TFLOP/s per core, circa 4 \code{vdpbf16ps} per ciclo. Il disassemblato mostrava una chiamata sola; con uscite distinte la misura è scesa a circa 610 GFLOP/s, 2 \code{vdpbf16ps} per ciclo, come athanor.
+
+\textbf{5. Il tetto come controllo.} Una misura che supera il picco teorico (\R{ric:super}) è sbagliata. Nell'esempio, 1,2 TFLOP/s per core contro un picco di 674 GFLOP/s era il segnale.
+\end{richiamo}
+
+
+\section{Decodifica speculativa}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Decodifica speculativa (step C6)}
+Sette richiami nuovi, per lo step C6: come si produce più di un token per lettura dei pesi, quanto rende, da dove viene la bozza, perché i token restano esattamente quelli della decodifica normale, come si torna indietro quando la bozza è sbagliata, quanto costa la testa d'uscita e quando tutto questo non conviene.
+
+\begin{richiamo}{Decodifica speculativa: bozza e verifica}{ric:spec}
+\textbf{1. Il limite del decode.} Un passo di decode produce un token e legge tutti i pesi: 1505 MB per Qwen3.5-0.8B (996 MB di layer, 509 MB di testa d'uscita). Con la banda di 62,7 GB/s il passo non scende sotto \(1505/62{,}7 \approx 24\) ms, cioè 41,7 token/s (\R{ric:roof}). athanor ne impiega 26,3: il 91\% della banda. Da qui, con un token per passo, c'è poco da guadagnare.
+
+\textbf{2. L'idea.} Un modello molto più piccolo, la \emph{bozza} (\emph{draft}), propone il token dopo il prossimo. Il modello grande esegue in \emph{una} passata il prossimo token, già scelto, e la proposta. La prima riga della passata dice quale token avrebbe scelto il modello dopo il prossimo: se è la proposta, anche la seconda riga è valida, e la passata produce due token. Se no, ne produce uno, come un passo normale, e il lavoro sulla proposta si butta.
+
+\textbf{3. Perché due righe costano come una.} Nel decode ogni peso letto fa una moltiplicazione-somma per riga. Con una riga sono 2 flop per 2 byte, cioè 1 flop per byte; con due righe 2 flop per byte. La soglia del roofline è 78 flop per byte: comanda ancora la banda, e il tempo è quello di leggere i pesi una volta.
+
+\textbf{Esempio misurato} (\impl{sec:c6-ris}). Una passata di un token impiega 26,3 ms; una di due o tre token circa 27 ms. Se la bozza fosse sempre giusta, due token costerebbero 27 ms: 13,5 ms per token, quasi il doppio della velocità.
+\end{richiamo}
+
+\begin{richiamo}{Accettazione e token per passata}{ric:accept}
+\textbf{1. Il tasso di accettazione} \(a\) è la frazione delle passate in cui il modello sceglie il token proposto dalla bozza. Dipende dal testo: è alto dove il seguito è prevedibile (codice, JSON), basso nella prosa libera.
+
+\textbf{2. Il conto con una proposta per passata.} Ogni passata produce \(1 + a\) token in media. Se la passata costa \(t_p\) e la proposta \(t_b\), il tempo per token è
+\[ t \approx \frac{t_p + t_b}{1 + a}. \]
+
+\textbf{3. Esempio.} Con \(t_p = 27\) ms e \(t_b = 1{,}7\) ms (la bozza dello step C6.5):
+\begin{itemize}
+  \item codice, \(a = 0{,}86\): \(28{,}7 / 1{,}86 \approx 15{,}4\) ms, circa 65 token/s (misurati 61,6);
+  \item una storia, \(a = 0{,}53\): \(28{,}7 / 1{,}53 \approx 18{,}8\) ms, circa 53 token/s (misurati 46,9).
+\end{itemize}
+Le misure stanno sotto il conto: dopo due proposte sbagliate di fila athanor esegue una passata che non produce token nuovi (\impl{sec:c6-step}), circa una su dieci nella prosa, e ogni passata copia lo stato (\R{ric:rollback}).
+
+\textbf{4. Più proposte per passata.} Con una catena di \(k\) proposte i token attesi per passata sono \(1 + a_1 + a_1 a_2 + \dots\), dove \(a_i\) è la probabilità che la proposta \(i\) sia giusta se lo sono le precedenti. Conviene solo se le proposte successive sono spesso giuste. llama.cpp, con 3 proposte invece di una: \(+6\) e \(+11\%\) su codice e JSON, \(-19\) e \(-24\%\) sulla prosa (\impl{sec:c6-ris}).
+\end{richiamo}
+
+\begin{richiamo}{Da dove viene la bozza: modelli piccoli, EAGLE, MTP}{ric:mtp}
+\textbf{1. Un modello bozza separato.} Un modello piccolo della stessa famiglia, con lo stesso tokenizer: per esempio uno da 0,5 miliardi di parametri per uno da 7. Ha i suoi pesi, il suo stato e la sua cache, e ogni proposta costa una sua passata intera.
+
+\textbf{2. EAGLE.} Una testa leggera, di uno strato, addestrata \emph{dopo} il modello: prende il vettore dell'ultimo strato del modello grande e l'embedding del token appena scelto e prevede il token successivo. È molto più piccola di un modello bozza perché riusa il lavoro del modello grande. EAGLE-3, per esempio, la fa uscire su un vocabolario ridotto ai token più frequenti.
+
+\textbf{3. MTP} (\emph{multi-token prediction}). La stessa idea, ma la testa è addestrata \emph{insieme} al modello, come parte del suo obiettivo: lo fanno DeepSeek-V3 e i Qwen3.5. Per la posizione \(p\), con \(h\) l'uscita del modello dopo la norma finale e \(t\) il token dopo \(p\):
+\[ x = \mathrm{fc}\bigl([\,\mathrm{norm}_e(\mathrm{embed}(t));\ \mathrm{norm}_h(h)\,]\bigr),\quad x = \mathrm{layer}(x),\quad \text{proposta} = \arg\max\ \mathrm{norm}(x)\cdot W_{\mathrm{out}}^{\top}. \]
+Lo strato è un'attention completa con la sua MLP e la sua cache KV; embedding e testa d'uscita sono quelli del modello.
+
+\textbf{Esempio.} In Qwen3.5-0.8B la testa MTP è nel checkpoint: 15 tensori, 41 MB (\code{fc} 4 MB, lo strato 37 MB). Ma la proposta legge anche la testa d'uscita condivisa, 509 MB: in tutto 550 MB, 8,9 ms, un terzo di un passo del modello (\R{ric:vocab}).
+\end{richiamo}
+
+\begin{richiamo}{Gli stessi token della decodifica normale}{ric:specexact}
+\textbf{1. Come si sceglie un token.} Il campionatore riceve i logit e un numero uniforme \(u\) in \([0,1)\), estratto da un generatore con seme. Ordina i token dal più probabile, li filtra (temperatura, top-k, top-p) e sceglie quello dove \(u\) cade nella distribuzione cumulativa. Esempio: probabilità 0,5, 0,3 e 0,2, \(u = 0{,}62\): \(0{,}5 \le 0{,}62 < 0{,}8\), esce il secondo. Il greedy (\(T = 0\)) prende il più probabile e ignora \(u\).
+
+\textbf{2. La verifica di athanor.} La passata sceglie il token dalla prima riga con lo \emph{stesso} \(u\) che avrebbe usato la decodifica normale. Se è la proposta, la seconda riga ha i logit che la decodifica normale avrebbe calcolato al passo dopo, e il token successivo si sceglie con il numero successivo. Così i token sono quelli della decodifica normale, uno per uno, con qualunque campionatore. È più forte del \emph{campionamento speculativo} classico, che accetta la proposta con probabilità \(\min(1, p/q)\): quello dà la stessa \emph{distribuzione}, non gli stessi token.
+
+\textbf{3. La condizione.} La riga \(i\) di una passata di 2 o 3 token deve avere gli stessi bit di una passata di un token. In athanor è così: la matmul calcola ogni uscita nell'ordine a coppie del prodotto scalare bf16 qualunque sia il numero di righe (\R{ric:order}), le norme hanno una lane per riga, la ricorrenza procede token per token. Con un GEMM che cambia l'ordine delle somme secondo il numero di righe, gli ultimi bit cambierebbero, e quando due logit sono quasi pari il greedy potrebbe scegliere un altro token.
+
+\textbf{4. Un numero per token, solo quando serve.} La decodifica normale estrae un numero per ogni token che sceglie, e si ferma dopo un token di fine testo o al limite di token. La verifica deve estrarre il numero del secondo token \emph{solo} se la decodifica normale lo estrarrebbe: un numero in più sposta tutti i successivi, e il turno dopo di una conversazione cambia (\impl{sec:c6-bug}).
+\end{richiamo}
+
+\begin{richiamo}{Tornare indietro: la cache KV e lo stato ricorrente}{ric:rollback}
+\textbf{1. La cache KV.} Un layer di attention tiene una riga di chiavi e valori per posizione. Se la passata ha scritto le posizioni \(n\) e \(n{+}1\) e la proposta era sbagliata, basta riportare \code{n_past} a \(n\): le righe da \(n\) in su non si leggono più, e la passata successiva le riscrive. Non serve copiare niente.
+
+\textbf{2. Lo stato ricorrente.} Un layer Gated DeltaNet tiene una matrice per testa, aggiornata sul posto a ogni token: \(S_t = f(S_{t-1}, \text{token}_t)\). Dopo la passata la matrice contiene il token sbagliato, e non c'è modo di toglierlo. Lo stesso per lo stato della convoluzione, gli ultimi \(K - 1\) ingressi. Per tornare indietro serve una copia presa \emph{prima} della passata.
+
+\textbf{3. I numeri di Qwen3.5-0.8B.}
+\begin{itemize}
+  \item Stato ricorrente: 18 layer × 16 teste × 128 × 128 valori fp32 = 18 MiB.
+  \item Convoluzione: 18 layer × 3 ingressi × 6144 canali bf16 = 0,66 MB.
+  \item L'ingresso della testa MTP in attesa: 1024 bf16, 2 KB.
+\end{itemize}
+Sono circa 19 MB da copiare per passata, che stanno nella L3 da 96 MiB (\R{ric:cache}). È poco rispetto ai 27 ms della passata.
+
+\textbf{4. L'alternativa.} Tenere lo stato dopo \emph{ogni} token di una passata breve: una proposta sbagliata ripristina lo stato dopo il token tenuto, invece di quello di prima della passata. È la proposta C7.1 (\impl{sec:resta}).
+\end{richiamo}
+
+\begin{richiamo}{La testa d'uscita e il vocabolario parziale}{ric:vocab}
+\textbf{1. Quanto pesa la testa.} La proiezione d'uscita ha una riga per token del vocabolario: 248\,320 × 1024 pesi bf16 = 509 MB. In Qwen3.5-0.8B è la stessa matrice dell'embedding (\emph{tied}). È un terzo dei 1505 MB di un passo, e la proposta MTP la legge tutta: 509 dei suoi 550 MB.
+
+\textbf{2. Gli id del BPE seguono la frequenza.} Un tokenizer BPE costruisce il vocabolario fondendo, una dopo l'altra, le coppie di simboli più frequenti nel testo di addestramento. Gli id seguono l'ordine delle fusioni, quindi gli id bassi sono, grosso modo, i token più frequenti. Sulle sei risposte delle misure:
+\begin{center}\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Id & token delle risposte & con gli id già visti nella conversazione \\
+\midrule
+sotto 8192 & 73,1\% & 83,5\% \\
+sotto 32768 & 85,5\% & 91,8\% \\
+sotto 65536 & 91,8\% & 95,3\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+Gli id già visti contano perché nomi, identificatori e parole rare tornano.
+
+\textbf{3. La proposta su una parte del vocabolario.} La proposta può scegliere solo tra i primi \(n\) id e quelli già comparsi nella sequenza. Un token fuori da questo insieme non verrà mai proposto, ma la proposta deve essere giusta \emph{spesso}, non sempre.
+
+\textbf{Esempio.} Con \(n = 32768\) la testa legge 32\,768 × 1024 × 2 byte = 67 MB invece di 509. La proposta passa da 550 a circa 108 MB, da 8,9 a 1,7 ms. L'accettazione perde da 1 a 6 punti, il decode guadagna il 20\% (\impl{sec:c6-vocab}).
+\end{richiamo}
+
+\begin{richiamo}{Quando la speculazione non conviene: senza AVX512\_BF16}{ric:nobf16}
+\textbf{1. Con \code{vdpbf16ps}.} Il decode legge un pannello di 16 uscite dei pesi e lo usa per tutte le righe della passata: una riga in più aggiunge calcolo ma non letture, e il calcolo resta sotto il tetto della banda (\R{ric:spec}, punto 3).
+
+\textbf{2. Senza.} Con \code{ATH_NO_AVX512=1} la matmul prende il percorso scalare, che fa un passo per elemento e per riga, e il suo picco è molto più basso. La soglia del roofline (picco diviso banda, \R{ric:roof}) scende vicino a 1 flop per byte: il decode stesso è limitato dal calcolo. Allora due righe costano quasi due volte una.
+
+\textbf{Esempio misurato.} Sugli stessi 96 token di una storia (prompt compreso), senza AVX-512: 11,6 s in decodifica normale, 17,3 s in speculativa. Gli stessi token, ma più lenti. La speculazione paga solo dove una passata di due token costa quanto una.
+\end{richiamo}
+
+
+\clearpage
+\appendice{Approfondimenti}{Due domande nate dalla lettura del report: perché lo stesso programma può dare bit diversi su macchine diverse, se una singola operazione non può (\ref{sec:app-det}); come la libreria matematica calcola \(e^x\), \(\sin x\) e \(\log x\), che la CPU non sa fare con un'istruzione (\ref{sec:app-funz}). La terza, quanto è deterministico athanor, è nell'appendice dell'implementazione (\ref{I-sec:app-athanor}).}
+\addtocontents{toc}{\protect\setcounter{tocdepth}{0}}
+\setcounter{section}{0}
+\renewcommand{\thesection}{A.\arabic{section}}
+\renewcommand{\theHsection}{A.\arabic{section}}
+
+\appsection{Un'operazione è deterministica, un programma no}{sec:app-det}
+
+Il richiamo \R{ric:float} (punto~3) dice che una singola operazione IEEE dà gli stessi bit su qualunque CPU conforme. Eppure si legge spesso che lo stesso programma, su processori diversi, dà risultati diversi. Sono vere tutte e due: lo standard fissa il risultato di \emph{ogni operazione}, non \emph{quali} operazioni fa un programma, né in che ordine, né con che precisione.
+
+\paragraph{Che cosa garantisce lo standard} IEEE~754 impone l'arrotondamento corretto, cioè il risultato esatto arrotondato al float più vicino, per somma, sottrazione, prodotto, divisione, radice quadrata, FMA e conversioni tra formati. Per queste operazioni c'è una sola risposta giusta, e ogni CPU conforme (Intel, AMD, ARM) la dà: \(1 + 10^{-8}\) in fp32 fa 1 su ogni macchina.
+
+\paragraph{Che cosa non garantisce} Le differenze tra due macchine vengono quasi sempre da cinque fonti. La figura~\ref{fig:fonti} mostra dove entra ciascuna, lungo il percorso dal sorgente ai bit.
+\begin{enumerate}
+  \item \textbf{L'ordine delle somme.} La somma non è associativa (\R{ric:order}): \((10^8+1)-10^8 = 0\), ma \((10^8-10^8)+1 = 1\). L'ordine cambia da solo con la larghezza SIMD (8 lane con AVX2, 16 con AVX-512: due alberi diversi), con il numero di thread che si dividono una somma, con il kernel che una libreria come BLAS o oneDNN sceglie per quella CPU. Se i thread sommano in un accumulatore comune con operazioni atomiche, come capita spesso sulle GPU, l'ordine cambia perfino da un'esecuzione all'altra sulla stessa macchina.
+  \item \textbf{La FMA.} \(\mathrm{fma}(a,b,c)\) arrotonda una volta, \(a\cdot b + c\) due (\R{ric:fma}): con \(a=b=1+2^{-12}\) e \(c=-(1+2^{-11})\) la prima dà \(2^{-24}\), la seconda 0. Cambiano i bit su una CPU senza FMA, o con un compilatore che fonde da solo \code{a*b+c}: GCC lo fa nei dialetti GNU (\code{-ffp-contract=fast}), clang anche in C standard (\code{-ffp-contract=on}).
+  \item \textbf{La precisione intermedia.} La FPU x87, usata dai programmi x86 a 32 bit, calcola con 64 bit di mantissa e arrotonda al formato del programma solo quando scrive in memoria: il risultato dipende da quali valori il compilatore tiene nei registri. Le unità tensoriali delle GPU accumulano con precisioni che cambiano da un modello all'altro.
+  \item \textbf{Le funzioni non di base.} Per \(e^x\), \(\log x\), \(\sin x\), \(x^y\) e \(\tanh x\) lo standard \emph{raccomanda} l'arrotondamento corretto, ma non lo impone. Ogni libreria matematica (glibc, musl, macOS, Windows, CUDA), e ogni sua versione, ha il suo algoritmo e sbaglia l'ultimo bit su input diversi (\ref{sec:app-funz}).
+  \item \textbf{I flag.} \code{-ffast-math} permette al compilatore di riassociare le somme e di usare istruzioni approssimate come \code{rcpps}, che su Intel e AMD danno bit diversi. Un eseguibile collegato con \code{-ffast-math} accende inoltre all'avvio FTZ e DAZ in \code{mxcsr} (\R{ric:sub}), per tutto il processo, librerie comprese.
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  st/.style={draw,rounded corners=2pt,fill=accent!10,minimum width=2.3cm,minimum height=0.8cm,align=center},
+  nt/.style={align=left,text width=3.2cm,anchor=north}]
+  \node[st] (src) at (0,0) {sorgente C};
+  \node[st] (cc) at (3.6,0) {compilatore\\e flag};
+  \node[st] (lib) at (7.2,0) {librerie\\(BLAS, libm)};
+  \node[st] (cpu) at (10.8,0) {CPU};
+  \node[st,fill=cc!20,minimum width=1.3cm] (bits) at (13.7,0) {bit};
+  \draw[-{Latex[length=1.6mm]}] (src) -- (cc);
+  \draw[-{Latex[length=1.6mm]}] (cc) -- (lib);
+  \draw[-{Latex[length=1.6mm]}] (lib) -- (cpu);
+  \draw[-{Latex[length=1.6mm]}] (cpu) -- (bits);
+  \node[nt] at (3.6,-0.55) {(2) fonde \code{a*b+c}?\\(5) \code{-ffast-math}?};
+  \node[nt] at (7.2,-0.55) {(1) quale kernel, quale ordine?\\(4) quale \code{expf}, \code{sinf}?};
+  \node[nt] at (10.8,-0.55) {(1) quante lane, quanti thread?\\(2) FMA in hardware?\\(3) x87 o SSE?\\(5) FTZ e DAZ accesi?};
+\end{tikzpicture}
+\caption{Dove un programma può cambiare bit tra due macchine. Ogni operazione resta deterministica: cambiano quali operazioni arrivano alla CPU, in che ordine e con che precisione.}
+\label{fig:fonti}
+\end{figure}
+
+\textbf{In una riga}: un'operazione di base dà gli stessi bit ovunque; un programma li dà solo se fissa quali operazioni fa, in che ordine, con che precisione, con quali funzioni e con quali flag.
+
+\appsection{Come si calcolano \texorpdfstring{\(e^x\), \(\sin x\) e \(\log x\)}{exp, sin e log}}{sec:app-funz}
+
+\paragraph{Nessuna istruzione} La CPU sa fare solo le operazioni di base: \(+\), \(-\), \(\times\), \(\div\), \(\sqrt{\phantom{x}}\) e FMA. In SSE e AVX non c'è un'istruzione per \(e^x\) o per \(\sin x\). La vecchia FPU x87 aveva \code{fsin} e \code{f2xm1}: lente e, nel caso di \code{fsin}, imprecise con argomenti grandi. Le GPU hanno unità dedicate che danno versioni approssimate, come \code{__expf} in CUDA. Una funzione come \code{expf} è quindi un piccolo programma della libm fatto di operazioni di base, e lo schema è quasi sempre lo stesso (figura~\ref{fig:quattro}).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  st/.style={draw,rounded corners=2pt,fill=accent!10,text width=2.5cm,minimum height=1.0cm,align=center},
+  ex/.style={align=center,text width=2.9cm,anchor=north,font=\scriptsize\itshape}]
+  \node (x) at (-0.2,0) {\(x\)};
+  \node[st] (s1) at (1.9,0) {\textbf{1. Casi speciali}\\NaN, \(\pm\infty\), overflow, underflow};
+  \node[st] (s2) at (5.2,0) {\textbf{2. Riduzione}\\\(x \to (k, r)\), con \(r\) piccolo};
+  \node[st] (s3) at (8.5,0) {\textbf{3. Polinomio}\\\(p(r) \approx f(r)\)};
+  \node[st] (s4) at (11.8,0) {\textbf{4. Ricostruzione}\\da \(k\) e \(p(r)\) a \(f(x)\)};
+  \node (y) at (14.9,0) {fp32};
+  \draw[-{Latex[length=1.6mm]}] (x) -- (s1);
+  \draw[-{Latex[length=1.6mm]}] (s1) -- (s2);
+  \draw[-{Latex[length=1.6mm]}] (s2) -- (s3);
+  \draw[-{Latex[length=1.6mm]}] (s3) -- (s4);
+  \draw[-{Latex[length=1.6mm]}] (s4) -- node[above,font=\tiny]{arrotonda} (y);
+  \node[ex] at (1.9,-0.7) {\(|x| \ge 88\)};
+  \node[ex] at (5.2,-0.7) {\(x\cdot 32/\!\ln 2 = k + r\),\\\(|r| \le 1/2\)};
+  \node[ex] at (8.5,-0.7) {grado 3, \(p(r) \approx 2^{r/32}\)};
+  \node[ex] at (11.8,-0.7) {\(2^{\lfloor k/32\rfloor}\cdot T[k \bmod 32]\cdot p(r)\)};
+\end{tikzpicture}
+\caption{Lo schema di quasi ogni funzione della libm. Sotto ogni passo, quello di \code{expf} (\impl{sec:exp}, tabella~\ref{I-tab:expf} dell'implementazione per \(x = 1\)). I passi 2--4 lavorano in double; si arrotonda a fp32 una volta sola, alla fine.}
+\label{fig:quattro}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{Casi speciali.} NaN, infiniti, overflow e underflow si riconoscono dai bit dell'input e si risolvono subito, senza calcoli.
+  \item \textbf{Riduzione dell'argomento.} Un polinomio di pochi termini approssima bene una funzione solo su un intervallo piccolo. Un'identità della funzione porta \(x\) in un intervallo piccolo (tabella~\ref{tab:riduzioni}).
+  \item \textbf{Polinomio.} Sull'intervallo piccolo la funzione si approssima con un polinomio di grado basso, valutato con FMA.
+  \item \textbf{Ricostruzione.} L'identità rimette insieme il risultato; per \(e^x\) basta sommare \(\lfloor k/32 \rfloor\) nel campo esponente (\R{ric:bits}).
+\end{enumerate}
+Lavorando in double l'errore accumulato resta molto sotto l'ulp del fp32, e l'unico arrotondamento che conta è l'ultimo.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+Funzione & Identità & Riduzione & Ricostruzione \\
+\midrule
+\(e^x\) & \(e^x = 2^{x/\ln 2}\) & \(x\cdot 32/\!\ln 2 = k + r\), \(|r| \le 1/2\) & \(2^{\lfloor k/32\rfloor}\cdot T[k \bmod 32]\cdot p(r)\) \\
+\(\sin x\), \(\cos x\) & periodo \(2\pi\) e simmetrie & \(x = n\cdot\pi/2 + r\), \(|r| \le \pi/4\) & \(\pm\sin r\) o \(\pm\cos r\), secondo \(n \bmod 4\) \\
+\(\log x\) & \(\log(2^e m) = e\ln 2 + \log m\) & \(x = 2^e m\), poi \(m = c\,(1+t)\) con \(c\) da una tabella e \(t\) piccolo & \(e\ln 2 + \log c + p(t)\) \\
+\(\log(1+x)\) & --- & per \(x\) piccolo nessuna: \(p(x)\) & senza mai calcolare \(1+x\), che perderebbe le cifre di \(x\) \\
+\(x^y\) & \(x^y = 2^{y\log_2 x}\) & \(\log_2 x\) in double, con bit in più & come \(e^x\); l'errore di \(\log_2 x\) si moltiplica per \(y\) \\
+\(\tanh x\) & \((e^{2x}-1)/(e^{2x}+1)\) & \(x\) piccolo: polinomio; \(x\) grande: \(\pm1\) & \(e^{2x}-1\) con \code{expm1}, per non perdere cifre \\
+\bottomrule
+\end{tabularx}
+\caption{Riduzione e ricostruzione per le funzioni più comuni; \(p\) è ogni volta un polinomio di grado basso.}
+\label{tab:riduzioni}
+\end{table}
+
+Perché esiste \code{log1p}: con \(x = 10^{-10}\), \(1+x\) arrotondato in fp32 è esattamente 1, e \(\log 1 = 0\); il valore vero di \(\log(1+x)\) è circa \(10^{-10}\). Per questo il softplus dei gate GDN si scrive \code{log1pf(exp(x))}.
+
+\paragraph{Esempio: \texorpdfstring{\(\sin 1000\)}{sin 1000}}
+\begin{enumerate}
+  \item \(n = \mathrm{round}(1000 / (\pi/2)) = 637\) e \(r = 1000 - 637\cdot\pi/2 = -0{,}597260\), dentro \([-\pi/4, \pi/4]\).
+  \item \(637 = 4\cdot 159 + 1\): il resto 1 dice che \(\sin(n\pi/2 + r) = \sin(\pi/2 + r) = \cos r\).
+  \item \(\cos(-0{,}597260) = 0{,}826880\), con un polinomio su \([-\pi/4, \pi/4]\).
+\end{enumerate}
+La trappola è il passo 1. \(1000 - 637\cdot\pi/2\) sottrae due numeri quasi uguali (1000 e 1000,597), quindi l'errore con cui si conosce \(\pi/2\), moltiplicato per 637, finisce tutto in \(r\). Con \(\pi/2\) arrotondato a fp32 (errore \(4{,}4\cdot10^{-8}\)) viene \(r = -0{,}597288\) e \(\sin 1000 = 0{,}826864\): sbagliato dalla quinta cifra, quando il fp32 ne ha sette. Con \(\pi/2\) in double (errore \(6\cdot10^{-17}\)) l'errore su \(r\) è \(4\cdot10^{-14}\), invisibile. Per argomenti enormi, come \(10^{30}\), servono centinaia di bit di \(\pi\): la libm usa una tabella dei bit di \(2/\pi\) (riduzione di Payne e Hanek). In RoPE gli angoli arrivano a qualche migliaio di radianti (posizione per frequenza), quindi la riduzione lavora davvero.
+
+\paragraph{Il polinomio: non quello di Taylor} La serie di Taylor è esatta in 0 e peggiora verso i bordi dell'intervallo. La libm usa invece il polinomio \emph{minimax} (algoritmo di Remez), che rende minimo l'errore massimo su tutto l'intervallo. I coefficienti di \code{expf} sono quasi quelli di Taylor, ritoccati (tabella~\ref{tab:coeff}). Con lo stesso grado, l'errore relativo massimo su \(|r| \le 1/2\) scende da \(5{,}8\cdot10^{-10}\) a \(9{,}8\cdot10^{-11}\), sei volte meno, e resta 600 volte sotto il mezzo ulp del fp32 (\(6\cdot10^{-8}\)).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Termine & Taylor: \((\ln 2/32)^j / j!\) & glibc & Differenza relativa \\
+\midrule
+\(r\) & \(2{,}166084939250\cdot10^{-2}\) & \(C_2 = 2{,}166084939661\cdot10^{-2}\) & \(+1{,}9\cdot10^{-10}\) \\
+\(r^2\) & \(2{,}345961982\cdot10^{-4}\) & \(C_1 = 2{,}345980979\cdot10^{-4}\) & \(+8{,}1\cdot10^{-6}\) \\
+\(r^3\) & \(1{,}693850972\cdot10^{-6}\) & \(C_0 = 1{,}693835925\cdot10^{-6}\) & \(-8{,}9\cdot10^{-6}\) \\
+\bottomrule
+\end{tabular}
+\caption{Il polinomio di \code{expf} per \(2^{r/32}\): Taylor contro minimax.}
+\label{tab:coeff}
+\end{table}
+
+\paragraph{Perché la libm non arrotonda sempre giusto} L'algoritmo calcola un'approssimazione \(\tilde y\) con un errore piccolo \(\varepsilon\): per \code{expf} circa \(10^{-10}\) relativo. Se il valore esatto \(y\) dista da un punto medio tra due float più di \(\varepsilon\), arrotondare \(\tilde y\) dà il float giusto. Se dista meno, \(\tilde y\) può cadere dall'altra parte (figura~\ref{fig:dilemma}). È il \emph{dilemma del costruttore di tabelle} (\emph{table maker's dilemma}).
+
+Un caso reale, con la \code{expf} di glibc 2.43: \(x = -39{,}188957\) (\code{-0x1.3982fcp+5}). Il valore esatto di \(e^x\) è \(9{,}55987316\ldots\cdot10^{-18}\). I due fp32 vicini sono \(f_1 = 9{,}5598727502\cdot10^{-18}\) e \(f_2 = 9{,}5598735774\cdot10^{-18}\), e il valore esatto dista 0,49935 ulp da \(f_1\): il risultato giusto è \(f_1\). glibc restituisce \(f_2\), con un errore di 0,50065 ulp. Il valore esatto era a 0,00065 ulp dal punto medio, dentro il margine d'errore dell'algoritmo.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[-{Latex[length=2mm]}] (-0.5,0) -- (12.5,0);
+  \draw[thick] (1,0.25) -- (1,-0.25); \node[below,align=center] at (1,-0.3) {\(f_1\)\\giusto};
+  \draw[thick] (11,0.25) -- (11,-0.25); \node[below,align=center] at (11,-0.3) {\(f_2\)\\restituito da glibc};
+  \draw[dashed] (6,0.9) -- (6,-0.6); \node[above] at (6,0.9) {punto medio};
+  \fill[cc!70!black] (5.6,0) circle (2.2pt); \node[below,cc!70!black,align=center] at (4.9,-0.3) {\(y\), valore esatto,\\0,00065 ulp prima del punto medio};
+  \draw[cd,thick,{|-|}] (5.55,0.45) -- (6.85,0.45); \fill[cd] (6.2,0.45) circle (2.2pt);
+  \node[right,cd!80!black,align=left] at (6.95,0.45) {\(\tilde y \pm \varepsilon\): l'approssimazione\\cade a destra, e si arrotonda a \(f_2\)};
+  \draw[{Latex[length=1.4mm]}-{Latex[length=1.4mm]}] (1,-1.25) -- node[below]{1 ulp} (11,-1.25);
+\end{tikzpicture}
+\caption{Il dilemma del costruttore di tabelle, non in scala. Se il valore esatto è più vicino al punto medio dell'errore dell'algoritmo, l'arrotondamento può scegliere il float sbagliato.}
+\label{fig:dilemma}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Per le operazioni di base il dilemma non c'è.} Per somma e prodotto il risultato esatto ha un numero finito di bit; per divisione e radice basta guardare il resto. L'hardware tiene pochi bit in più (guard, round e sticky) e sa sempre da che parte del punto medio cade.
+  \item \textbf{Per \(e^x\) sì.} Per un \(x\) float diverso da 0, \(e^x\) è irrazionale e può cadere vicino quanto si vuole a un punto medio. Quanta precisione basti lo si scopre solo cercando i casi peggiori: per il fp32 si possono provare tutti i \(2^{32}\) input, e lo fa il progetto CORE-MATH; per il double sono serviti anni di calcolo.
+  \item \textbf{Due strategie.} La maggior parte delle libm sceglie la velocità, con un errore massimo appena sopra 0,5 ulp. A campione, su glibc 2.43: \code{expf} sbaglia 227 input su 400.000 (lo 0,06\%, al peggio di 0,5015 ulp), \code{sinf} 2598 su 200.000 (l'1,3\%, al peggio di 0,56 ulp). L'alternativa è l'arrotondamento corretto: nei casi vicini a un punto medio si rifà il calcolo con più precisione. glibc lo ha adottato dalla versione 2.41 per diverse funzioni float prese da CORE-MATH, tra cui \code{log1pf}: 0 errori su 400.000 input.
+  \item \textbf{Deterministico non vuol dire corretto.} \code{ops_expf} ha i bit della \code{expf} di glibc, quindi sbaglia gli stessi input. Per la regola di athanor conta che sbagli \emph{sempre nello stesso modo}, su ogni macchina.
+\end{itemize}
+
+\paragraph{Perché due libm danno bit diversi} Ogni libm fa le sue scelte: quante voci nella tabella (la \code{expf} di glibc ne ha 32; altre 64, 128 o nessuna), grado e coefficienti del polinomio, calcolo in float o in double, quanti bit di \(\pi\) nella riduzione. Ogni combinazione sbaglia l'ultimo bit su un insieme diverso di input, dell'ordine dello 0,1--1\%. Due libm danno gli stessi bit ovunque solo se sono entrambe arrotondate correttamente: allora la risposta giusta, di nuovo, è una sola.
+
+\vspace{4pt}
+{\small\textbf{Fonti dell'appendice}: le misure su glibc 2.43 sono di questa macchina (Python con \code{ctypes} e \code{decimal} a 70 cifre; \code{nm -D}; \code{ld.so --list-diagnostics} per verificare che \code{GLIBC_TUNABLES} spegnesse FMA e AVX2). Le funzioni CORE-MATH di glibc 2.41 sono nelle note di rilascio di glibc 2.41 (gennaio 2025).}
+
+\end{document}

@@ -1,0 +1,22 @@
+% Sources.
+\section*{Fonti}
+\addcontentsline{ric}{richiamogroup}{Fonti}
+\small
+\textbf{Hardware della RTX 5080.}
+\begin{itemize}
+  \item NVIDIA, \emph{NVIDIA RTX Blackwell GPU Architecture} (whitepaper). Sezione \emph{SM Architecture}: 128 core CUDA, 4 tensor core di 5ª generazione, 256\,KB di registri e 128\,KB di L1/shared per SM; core INT32 e FP32 unificati. Appendice B, tabella 4: le specifiche della 5080. \url{https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf}
+  \item NVIDIA, \emph{Blackwell Tuning Guide} e \emph{CUDA Programming Guide} (13.5): 48 warp per SM, 64K registri, 255 per thread, shared fino a 100\,KB per SM e 99\,KB per blocco, 32 banchi; precisione delle funzioni matematiche (\code{expf} 2\,ulp, \code{__expf} \(2+\lfloor|1{,}173x|\rfloor\)\,ulp); default di \code{nvcc}. \url{https://docs.nvidia.com/cuda/blackwell-tuning-guide/}, \url{https://docs.nvidia.com/cuda/cuda-programming-guide/}, \url{https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/}
+  \item \code{cudaGetDeviceProperties} e \code{nvidia-smi} su questa macchina (18 dicembre 2026): 84 SM, L2 64\,MiB, 100\,KB di shared per SM, 24 blocchi per SM, 2 motori di copia, clock massimo 3120\,MHz, 360\,W.
+  \item \emph{Dissecting the NVIDIA Blackwell Architecture with Microbenchmarks}, arXiv 2507.10789: GB203, 4 partizioni per SM, latenza FP32 4 cicli, L1 30--40, L2 circa 358, VRAM circa 877 cicli (gli ultimi tre da un estratto della sezione VI). \url{https://arxiv.org/abs/2507.10789}
+  \item Chips and Cheese, \emph{Blackwell: Nvidia's Massive GPU} (giugno 2025): latenza L2 122--133\,ns e VRAM 329\,ns su RTX 5070 e RTX PRO 6000.
+  \item PCIe 5.0: 32\,GT/s per corsia, 128b/130b, 63,0\,GB/s per direzione su x16.
+\end{itemize}
+\textbf{Misure su questa macchina.}
+\begin{itemize}
+  \item Microbenchmark delle istruzioni, 28 novembre 2026 (vault: \code{wiki/concepts/rtx5080-throughput-istruzioni}).
+  \item Report di athanor su \code{main}: \code{docs/results/2026-11-25-step9-decode/}, \code{...-step10-prefill/}, \code{...-step12-moe/}; le lezioni nel vault (\code{decode-gpu-batch1-lezioni}, \code{prefill-gpu-lezioni}, \code{moe-offload-cpu-gpu-stessi-bit}).
+  \item Il codice: \code{src/ops/cuda/} (\code{kernel.cuh}, \code{mma.cuh}, \code{gdn_chunk.cu}), \code{src/backend/cuda/gpu.cu}, il \code{Makefile}.
+\end{itemize}
+\textbf{Numerica.} M. Fasi, N. J. Higham, M. Mikaitis, S. Pranesh, \emph{Numerical behavior of NVIDIA tensor cores}, PeerJ Computer Science 7:e330, 2021.\quad V. Volkov, \emph{Better performance at lower occupancy}, GTC 2010.
+
+\textbf{Il report CPU.} \code{docs/report-cpu/ottimizzazioni-cpu.pdf}, parte I: i richiami citati come \cpuR{n}.

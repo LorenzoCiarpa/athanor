@@ -1,0 +1,1862 @@
+% Report tecnico su athanor su CPU, parte II: l'implementazione (step C1--C6).
+% La parte I, il ripasso, e' ripasso-cpu.tex: le strisce \ricorda rimandano ai suoi richiami.
+% I riferimenti tra le due parti passano da xr-hyper: compilare le due parti nella stessa
+% cartella di output, ognuna due o tre volte, con quella cartella in TEXINPUTS, per esempio
+%   TEXINPUTS=/tmp/out//: xelatex -output-directory=/tmp/out implementazione-cpu.tex
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,left=2.1cm,right=2.1cm,top=2cm,bottom=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{LibertinusSerif}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,
+  ItalicFont=*-Italic,BoldItalicFont=*-BoldItalic]
+\setsansfont{LibertinusSans}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Italic]
+\setmonofont{Inconsolatazi4}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,Scale=0.92]
+\setmathfont{LibertinusMath-Regular.otf}
+\usepackage[italian]{babel}
+\usepackage{microtype}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage[font=small,labelfont=bf,skip=4pt,hypcap=false]{caption}
+\usepackage{enumitem}
+\setlist{itemsep=1pt,topsep=3pt,parsep=0pt}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{multicol}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage{xr-hyper}
+\usepackage[hidelinks]{hyperref}
+\externaldocument[R-]{ripasso-cpu}[ripasso-cpu.pdf]
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{codebg}{HTML}{F4F6F8}
+\definecolor{codecomment}{HTML}{5A6B7B}
+\definecolor{keyw}{HTML}{8B1E3F}
+\definecolor{richbg}{HTML}{FDF6EC}
+\definecolor{richframe}{HTML}{A0522D}
+\definecolor{ca}{HTML}{4C78A8}
+\definecolor{cb}{HTML}{F58518}
+\definecolor{cc}{HTML}{54A24B}
+\definecolor{cd}{HTML}{E45756}
+
+\titleformat{\section}{\large\bfseries\sffamily\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily\color{accent}}{\thesubsection}{0.5em}{}
+\titleformat{\paragraph}[runin]{\bfseries}{}{}{}[.]
+\titlespacing*{\section}{0pt}{12pt}{4pt}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+\titlespacing*{\paragraph}{0pt}{4pt}{0.6em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily athanor su CPU \textendash\ parte II: l'implementazione}
+\fancyhead[R]{\small\sffamily\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\emergencystretch=3em
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\reg}[1]{\texttt{\%#1}}
+
+\lstdefinestyle{c}{
+  language=C, basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg},
+  keywordstyle=\color{keyw}\bfseries, commentstyle=\color{codecomment},
+  frame=none, xleftmargin=4pt, xrightmargin=4pt, aboveskip=5pt, belowskip=5pt,
+  columns=fullflexible, keepspaces=true, showstringspaces=false,
+  morekeywords={int64_t,int32_t,uint32_t,uint16_t,__m512,__m512bh,__mmask16,bool}}
+\lstdefinestyle{asm}{
+  basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg},
+  frame=none, xleftmargin=4pt, aboveskip=5pt, belowskip=5pt, columns=fullflexible,
+  keepspaces=true, commentstyle=\color{codecomment}, morecomment=[l]{\#}}
+
+\tcbset{sommario/.style={colback=accent!4,colframe=accent,boxrule=0.6pt,arc=2pt,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries\sffamily}}
+
+% Richiami: the boxes are in ripasso-cpu.tex; here a strip wherever a concept is used.
+\newcounter{richiamo}
+\renewcommand{\therichiamo}{\arabic{richiamo}}
+\newtcolorbox{richiamobox}[1]{enhanced,breakable,colback=richbg,colframe=richframe,
+  boxrule=0.5pt,arc=2pt,left=6pt,right=6pt,top=3pt,bottom=4pt,
+  fonttitle=\bfseries\sffamily\small,coltitle=white,title={#1},before skip=6pt,after skip=6pt}
+\newenvironment{richiamo}[2]{%
+  \refstepcounter{richiamo}\label{#2}%
+  \addcontentsline{ric}{richiamoentry}{\protect\numberline{R\therichiamo}#1}%
+  \begin{richiamobox}{Richiamo R\therichiamo\ \textendash\ #1}\small}{\end{richiamobox}}
+\newcommand{\ricorda}[2]{%
+  \begin{tcolorbox}[enhanced,breakable,colback=richbg!70,colframe=richframe,boxrule=0pt,
+    leftrule=2pt,arc=0pt,left=5pt,right=4pt,top=1pt,bottom=1pt,fontupper=\small,
+    before skip=4pt,after skip=4pt]%
+  \textsf{\textbf{\color{richframe}R\ref{R-#1}}}\ {\color{richframe}\scriptsize(ripasso, p.~\pageref{R-#1})}\enspace #2%
+  \end{tcolorbox}}
+\newcommand{\R}[1]{R\ref{R-#1}}
+\makeatletter
+\newcommand{\listofrichiami}{\@starttoc{ric}}
+\newcommand*{\l@richiamoentry}{\@dottedtocline{1}{0.8em}{2.4em}}
+\newcommand*{\l@richiamogroup}[2]{\par\addvspace{3pt}\noindent{\bfseries\sffamily #1}\par\nobreak}
+\renewcommand*{\l@section}{\@dottedtocline{1}{0em}{1.6em}}
+\newcommand{\indicesezioni}{\@starttoc{toc}}
+\newcommand{\indiceappendice}{\@starttoc{app}}
+\makeatother
+\setcounter{tocdepth}{1}
+% a part: a full-width banner, a bookmark and a label for the index
+\newcommand{\parte}[3]{%
+  \phantomsection\pdfbookmark[0]{Parte #1: #2}{parte#1}\label{parte:#1}%
+  \begin{tcolorbox}[enhanced,colback=accent,colframe=accent,coltext=white,arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=2pt,after skip=8pt]
+  {\sffamily\bfseries\Large Parte #1\quad #2}\par\smallskip
+  {\small #3}
+  \end{tcolorbox}}
+
+% the appendix: a banner like a part's, and sections listed in their own index
+\newcommand{\appendice}[2]{%
+  \phantomsection\pdfbookmark[0]{Appendice: #1}{appendice}\label{parte:app}%
+  \begin{tcolorbox}[enhanced,colback=accent,colframe=accent,coltext=white,arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=2pt,after skip=8pt]
+  {\sffamily\bfseries\Large Appendice\quad #1}\par\smallskip
+  {\small #2}
+  \end{tcolorbox}}
+\newcommand{\appsection}[2]{\section{#1}\label{#2}\addcontentsline{app}{section}{\protect\numberline{\thesection}#1}}
+
+% one cell of the pipeline diagram: column, row, label, colour
+\newcommand{\pipecell}[4]{\draw[fill=#4!40] (#1,-#2) rectangle ++(1,-1); \node at ($(#1,-#2)+(0.5,-0.5)$) {#3};}
+% one cell of the transpose diagram: x, y, letter, index, colour (the caller ends the path)
+\newcommand{\tcell}[5]{\draw[fill=#5!30] (#1,#2) rectangle ++(1,-1); \node at ($(#1,#2)+(0.5,-0.5)$) {$#3_{#4}$}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\sffamily\color{accent} athanor su CPU}\\[3pt]
+{\large\sffamily Parte II: come lo implementiamo}\\[4pt]
+{\small Gli step C1--C6 del ramo \code{cpu-only}: le tecniche, il codice, le misure, il confronto con llama.cpp e vLLM --- 18 dicembre 2026}
+\end{center}
+
+\begin{tcolorbox}[sommario,title=In breve]
+\textbf{Cosa}: Qwen3.5-0.8B in bf16 su un Ryzen 7 9800X3D (8 core Zen 5), 8 thread, solo C11 con libc, libm e pthread. Gli altri motori, sulla stessa macchina: llama.cpp e vLLM, entrambi con i pesi bf16.
+
+\textbf{Il risultato, step per step}:
+\begin{itemize}
+  \item \textbf{C1}, il prefill su tutti i core: un prompt di 1298 token da 40,1 a 21,6 s; decode da 24,9 a 31,3 token/s.
+  \item \textbf{C2}, il prefill alla velocità di llama.cpp: a 8192 token da 40,6 a 1480 token/s (llama.cpp 1257 nella stessa sessione).
+  \item \textbf{C3}, il decode alla velocità di llama.cpp: 35,7 token/s a contesto vuoto e 32,0 a 8192 token (llama.cpp 35,4 e 31,4 a 8 thread, 37,5 e 33,8 a 7).
+  \item \textbf{C4}, il prefill verso vLLM. Nella suite run3: 2158,7 token/s a 128 token, 3003,0 a 512 e 2904,3 a 4096, contro i 1396, 1934 e 1791 di fine C3; vLLM 2112,9, 3078,2 e 2617,0.
+  \item \textbf{C5}, l'ultimo quarto: la ricorrenza in una passata e le sue gate sul pool, la matmul in una run per input, il pool che cede il core quando la macchina è occupata, due fusioni. A 4096 token athanor è avanti a vLLM del 16--18\% e fa circa il doppio di llama.cpp; a 512 è alla pari con vLLM, dentro la sua variabilità; il decode è alla pari con llama.cpp (§\ref{sec:c5}, §\ref{sec:confronto}).
+  \item \textbf{C6}, il decode speculativo con la testa MTP del modello, con gli stessi token della decodifica normale: sui prompt della chat da 37,3 a 53,6 token/s in media, 61,6 sul codice; llama.cpp con la sua MTP 41,8 (§\ref{sec:c6}).
+\end{itemize}
+
+\textbf{Il vincolo}: ogni percorso veloce dà \emph{gli stessi bit} del riferimento scalare, con qualunque numero di thread, con o senza AVX-512. Le modifiche ai numeri sono tre, tutte decise in modo esplicito: l'esponenziale di glibc riscritto (§\ref{sec:exp}), l'ordine del prodotto scalare bf16 nella matmul (§\ref{sec:bf16}) e, dal C4.11, lo stesso ordine nell'attention (§\ref{sec:c4-attn-bf16}). Gli altri passi degli step C4, C5 e C6 non hanno cambiato un bit.
+
+\textbf{Come leggere}: le sezioni seguono il motore, dal problema alla matmul, all'attention, al Gated DeltaNet. Le parti dello step C4 stanno dentro ogni sezione e hanno \emph{(C4)} nel titolo; gli step C5 e C6 hanno una sezione loro. Le strisce colorate riassumono in una riga un concetto del ripasso (\code{ripasso-cpu.pdf}) e ne danno il numero e la pagina.
+\end{tcolorbox}
+
+\begin{tcolorbox}[sommario,title=Indice]
+\small
+\begin{multicols}{2}
+\indicesezioni
+\end{multicols}
+\vspace{-2pt}{\sffamily\bfseries Appendice} \hfill p.~\pageref{parte:app}
+\setcounter{tocdepth}{1}
+\indiceappendice
+\end{tcolorbox}
+
+\clearpage
+\parte{II}{L'implementazione}{Gli step C1--C6 del ramo \code{cpu-only}: che cosa si calcola, la regola degli stessi bit, come si misura, i thread, la memoria, i kernel di matmul, esponenziale, attention e Gated DeltaNet, da dove viene la velocità, il decode speculativo con la testa MTP e dove siamo rispetto a llama.cpp e vLLM.}
+\setcounter{section}{0}
+\renewcommand{\thesection}{\arabic{section}}
+\renewcommand{\theHsection}{II.\arabic{section}}
+
+\section{Il problema}
+\label{sec:problema}
+La macchina è quella del ripasso (tabella~\ref{R-tab:macchina} del ripasso): un Ryzen 7 9800X3D, 8 core Zen 5, 64 GB di DDR5.
+
+\subsection{Che cosa si calcola}
+Qwen3.5-0.8B ha 24 layer con hidden 1024: 18 layer di Gated DeltaNet (GDN) e 6 di full attention, ripetuti nello schema 3+1. L'MLP SwiGLU ha 3584 canali intermedi e il vocabolario 248\,320 token; l'embedding è condiviso con la testa di uscita. Quasi tutto il calcolo è in prodotti \(\mathit{out} = x\,w^{\top}\), con il peso nel layout del checkpoint \([M,K]\): una riga per uscita. Ogni uscita è un prodotto scalare lungo \(K\): \(\mathit{out}[n][m] = \sum_k x[n][k]\,w[m][k]\).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lllr@{}}
+\toprule
+Blocco & Matrici \([M\times K]\) & Layer & Parametri \\
+\midrule
+Attention & q\_proj 4096×1024 (query e gate), k\_proj e v\_proj 512×1024, o\_proj 1024×2048 & 6 & 44,0\,M \\
+Gated DeltaNet & in\_proj\_qkv 6144×1024, z 2048×1024, a e b 16×1024, out\_proj 1024×2048 & 18 & 189,3\,M \\
+MLP & gate\_proj e up\_proj 3584×1024, down\_proj 1024×3584 & 24 & 264,2\,M \\
+Testa (lm\_head) & 248\,320×1024 (embedding condivisa) & 1 & 254,3\,M \\
+\midrule
+\multicolumn{3}{@{}l}{Totale letto per ogni token di decode (bf16, 2 byte per peso)} & \textbf{1,50 GB} \\
+\bottomrule
+\end{tabular}
+\caption{Le matmul del modello. Il resto (attention vera e propria, ricorrenza GDN, convoluzione, norme, attivazioni) non ha pesi grandi.}
+\label{tab:matmul}
+\end{table}
+
+Il resto: l'attention ha 8 teste di query e 2 teste KV (GQA 4:1), head dim 256 e RoPE sui primi 64 canali. Il GDN ha 16 teste con \(d_k=d_v=128\) e uno stato \(S\) di 128×128 in fp32 per testa, aggiornato token per token, più una convoluzione causale di lunghezza 4 su 6144 canali.
+
+\subsection{Prefill e decode sono due problemi diversi}
+
+\ricorda{ric:roof}{Il tempo minimo è il maggiore tra flop/picco e byte letti dalla RAM/banda. La soglia è circa 78 flop per byte: sotto comanda la banda, sopra il calcolo.}
+
+\paragraph{Prefill} \(T\) token in una sola chiamata. Ogni peso letto serve \(T\) righe, quindi il limite è il calcolo. A 8192 token le matmul fanno circa \(2\times 497\,\mathrm{M}\times 8192 \approx 8{,}2\) TFLOP: almeno 1,7 s al picco di \code{vdpbf16ps} degli 8 core, circa 4,9 TFLOP/s al clock misurato (\R{ric:super}). L'attention causale aggiunge circa 1,6 TFLOP (stima: \(8192^2/2\) coppie × 512 moltiplicazioni-somme × 8 teste × 6 layer).
+
+\paragraph{Decode} Un token alla volta. Ogni token legge dalla RAM tutti i pesi, 1,50 GB, che non stanno nella L3 da 96 MiB. Per ogni 2 byte letti si fanno solo 2 flop, quindi il limite è la banda. Il tetto teorico è \(62{,}7 / 1{,}50 \approx 41\) token/s per qualunque motore.
+
+\section{La regola che vincola tutto: gli stessi bit}
+\label{sec:regola}
+
+Il vincolo del progetto riguarda i bit dei numeri in virgola mobile.
+\ricorda{ric:float}{Un fp32 ha 24 bit di precisione, un bf16 8; ogni operazione IEEE arrotonda al float più vicino (RNE), quindi gli stessi input danno gli stessi bit su qualunque CPU.}
+
+\ricorda{ric:order}{La somma dei float non è associativa: ogni ordine dei termini è un albero diverso e dà i suoi bit. Il massimo invece non arrotonda.}
+
+\subsection{Riferimento e percorso veloce}
+Ogni operazione ha due versioni:
+\begin{itemize}
+  \item un riferimento \code{_ref}: scalare, ovviamente corretto, accumula in fp32 in un ordine fisso;
+  \item una versione \code{_fast}, che deve dare \emph{esattamente} gli stessi bit.
+\end{itemize}
+I bit non devono cambiare con 1 o 8 thread, con o senza AVX-512, con o senza la memoria di scratch. Lo verificano:
+\begin{itemize}
+  \item i test \code{*_fast_same_bits}, che confrontano bit per bit ogni combinazione di forme, dtype, pool e scratch (anche con \code{ATH_NO_AVX512=1});
+  \item il test golden: 906 tensori del modello vero, confrontati con transformers;
+  \item la KL del modello intero rispetto al riferimento fp32;
+  \item dopo ogni commit, l'md5 di una generazione greedy, con e senza AVX-512.
+\end{itemize}
+
+\subsection{Perché il riferimento è lento}
+\ricorda{ric:pipe}{Latenza = cicli prima di poter usare un risultato; una catena di somme dipendenti fa un passo ogni 2 cicli, mentre due pipe di somma ne accetterebbero due nuove per ciclo.}
+Un'uscita del riferimento è \emph{una} catena: \code{acc += x[k] * w[k]} per \(k = 0, 1, \dots\) L'ordine è fissato (\R{ric:order}), quindi ogni somma aspetta la precedente: una ogni 2 cicli, la latenza della somma. Un core arriva a 32 somme per ciclo, 2 pipe per 16 lane (\R{ric:super}): con una catena sola si usa \(1/64\) della macchina. Quasi tutto il lavoro di C2, C3 e C4 è riempire le pipe senza toccare l'ordine di nessuna catena.
+
+\subsection{Una lane, una catena}
+\label{sec:lane}
+\ricorda{ric:reg}{Un registro \code{zmm} ha 16 lane fp32; un'istruzione fa la stessa operazione su tutte, e la lane \(i\) del risultato dipende solo dalle lane \(i\) degli operandi.}
+Il principio di tutti i kernel: \textbf{le 16 lane di un registro contengono 16 risultati diversi, mai 16 termini della stessa somma}. A seconda dell'op, una lane è un'uscita della matmul, una query o una chiave dell'attention, una colonna dello stato GDN o un elemento. Ogni lane esegue la sequenza del riferimento nel suo ordine, quindi produce i suoi bit (figura~\ref{fig:lane}). Con 16 registri accumulatori ci sono 256 catene in volo, molte più delle 4 che servono a tenere piene le pipe di somma (\R{ric:pipe}).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=0.52cm,y=0.42cm,font=\scriptsize]
+  \node[anchor=west,font=\small\bfseries] at (-0.5,1.6) {Riferimento: una catena};
+  \foreach \k in {0,...,4} {
+    \draw[fill=accent!12] (\k*2.2,0) rectangle ++(1.8,-1);
+    \node at (\k*2.2+0.9,-0.5) {$+x_{\k}w_{\k}$};
+    \ifnum\k<4 \draw[-{Latex[length=1.6mm]}] (\k*2.2+1.8,-0.5) -- (\k*2.2+2.2,-0.5); \fi
+  }
+  \node at (11.6,-0.5) {$\cdots$};
+  \node[anchor=west,text width=5.2cm] at (0,-2.2) {ogni somma aspetta la precedente: \\ 1 somma ogni 2 cicli};
+  \begin{scope}[xshift=7cm]
+  \node[anchor=west,font=\small\bfseries] at (-0.5,1.6) {AVX-512: 16 catene in un registro};
+  \foreach \j in {0,...,15} {
+    \foreach \k in {0,...,3} {
+      \draw[fill=accent!15] (\j*0.6,-\k*0.9) rectangle ++(0.6,-0.7);
+    }
+    \draw[-{Latex[length=1mm]},accent] (\j*0.6+0.3,-0.1) -- (\j*0.6+0.3,-3.2);
+  }
+  \foreach \k in {0,...,3} \node[anchor=east] at (-0.1,-\k*0.9-0.35) {$k{=}\k$};
+  \node[anchor=north] at (0.3,-3.3) {$m_0$};
+  \node[anchor=north] at (9.3,-3.3) {$m_{15}$};
+  \node[anchor=west,text width=3.8cm] at (10.2,-1.4) {riga = una istruzione \code{vmulps}+\code{vaddps}; colonna = la catena del riferimento per un'uscita};
+  \end{scope}
+\end{tikzpicture}
+\caption{Una lane, una catena. A sinistra la somma del riferimento; a destra 16 uscite \(m_0\dots m_{15}\) calcolate insieme, ognuna nel suo ordine.}
+\label{fig:lane}
+\end{figure}
+
+\ricorda{ric:fma}{La FMA calcola \(a\cdot b+c\) con un solo arrotondamento; \code{vmulps} più \code{vaddps} arrotondano due volte e possono dare altri bit. Su Zen 5 la FMA non dà più flop e allunga la catena da 2 a 3 cicli.}
+
+Due conseguenze pratiche:
+\begin{itemize}
+  \item \textbf{Niente FMA dove il riferimento arrotonda due volte.} Il riferimento fa \code{acc + x*w}: prima arrotonda il prodotto, poi la somma. Una \code{vfmadd} arrotonderebbe una volta sola e cambierebbe i bit (\R{ric:fma}). Usiamo \code{vmulps} più \code{vaddps}, che su Zen 5 non costano throughput.
+  \item \textbf{Mai sommare in orizzontale le lane.} llama.cpp somma il prodotto scalare in due accumulatori e chiude con \code{_mm512_reduce_add_ps}, che somma le 16 lane a coppie: è più semplice, ma cambia l'albero della somma (\R{ric:order}). Noi non possiamo farlo, quindi ogni kernel va pensato in modo che la dimensione sommata scorra \emph{dentro} la lane, nel tempo, e non \emph{attraverso} le lane.
+\end{itemize}
+
+\subsection{Le decisioni numeriche}
+\begin{enumerate}
+  \item \textbf{\code{ops_expf}.} I riferimenti non chiamano più la \code{expf} di libm, ma una riscrittura dello stesso algoritmo di glibc. Sulla macchina di sviluppo coincide con libm su tutti i \(2^{32}\) input, ma non dipende più dalla libm installata ed esiste in versione a 16 lane (§\ref{sec:exp}).
+  \item \textbf{Il prodotto scalare bf16.} Una matmul con \(x\) e \(w\) entrambi bf16 somma nell'ordine dell'istruzione \code{VDPBF16PS} (§\ref{sec:bf16}). È una modifica dei numeri, presa sotto l'invariante~6 del progetto: la KL rispetto al riferimento fp32 è \emph{scesa} da \(3{,}018\cdot10^{-4}\) a \(1{,}907\cdot10^{-4}\).
+  \item \textbf{L'attention nello stesso ordine} (C4.11, 18 dicembre 2026). Con \(q\), \(k\) e \(v\) in bf16 i punteggi sommano le dimensioni a coppie e i valori pesati le chiavi a coppie, con gli \(e\) arrotondati a bf16 (§\ref{sec:c4-attn-bf16}). La KL è salita da \(1{,}907\cdot10^{-4}\) a \(2{,}129\cdot10^{-4}\), ancora meno della metà di quella dell'implementazione bf16 di transformers.
+\end{enumerate}
+
+\section{Come si misura}
+\label{sec:misurare}
+Ogni passo di questo report è nato da una misura: dove va il tempo, quanto vale una modifica, come ci confrontiamo con gli altri motori.
+
+\ricorda{ric:measure}{Un profilo dice dove va il tempo, non perché; una modifica si misura in A/B, alternando i due binari nella stessa sessione; il compilatore toglie il lavoro inutile, quindi un microbenchmark va controllato sul disassemblato.}
+
+\subsection{\texorpdfstring{\code{athanor bench}}{athanor bench} (C2.1)}
+\code{tools/bench.c} misura il prefill e il decode con i nomi di llama-bench, così le tabelle si confrontano riga per riga:
+\begin{itemize}
+  \item \code{ppN}: un prompt di \(N\) token in uno stato vuoto; token/s del prefill e tempo al primo token;
+  \item \code{tgN@dD}: \(N\) token generati uno alla volta, greedy, dopo un prompt di \(D\) token. Il prompt di profondità gira una volta sola; ogni run riparte da una copia dello stato (\code{ath_state_copy}).
+\end{itemize}
+Gli id dei token sono pseudo-casuali: costano al modello quanto un testo. Ogni test fa una run di riscaldamento e poi le run misurate; si riportano la mediana, il minimo e il massimo. Con \code{--json} il report contiene macchina, software (con il commit), file del modello, carico, metodo e ogni run, come chiede \code{docs/BENCHMARKS.md}.
+
+\subsection{La suite contro llama.cpp e vLLM (C4.1)}
+\code{tools/dev/cpu_suite.sh} misura i tre motori uno dopo l'altro, sulla stessa macchina e nella stessa sessione, ognuno per meno di un minuto:
+\begin{itemize}
+  \item test \code{pp128}, \code{pp512}, \code{pp4096}, \code{tg64@d0}, \code{tg64@d4096}, 3 run dopo una di riscaldamento;
+  \item \textbf{athanor} con 8 thread; \textbf{llama.cpp} (commit \code{5220a2d}, build solo CPU) con 8 thread e \code{-ub 512} per il prefill, 7 thread per il decode, \code{-fa 1}; \textbf{vLLM} 0.35.0 (wheel CPU) con 8 thread per il prefill e il suo binding di default, 7 thread, per il decode. Sono le impostazioni migliori trovate negli step C2 e C3.
+\end{itemize}
+Nessuno dei tre quantizza: pesi bf16 e cache KV a 16 bit. Nessuno usa il decoding speculativo: llama-bench non ha l'opzione MTP, e vLLM su CPU lo rifiuta per i modelli ibridi come questo. vLLM paga anche circa 30 secondi di avvio per processo, che la suite non conta. Una nota pratica: un prompt di 1 token fa fallire la convoluzione CPU di vLLM, quindi il suo \code{d0} è un prompt di 2 token.
+
+\subsection{Il profilo per operazione (C4.2)}
+Il contratto del modello ha un campo in più negli hook del forward: \code{ath_hooks.profile}, un \code{ath_profile} con i secondi per tipo di operazione (matmul, testa, attention, ricorrenza, convoluzione, norme, elementwise). In \code{forward.c} ogni chiamata di op passa per la macro \code{OP()}:
+\begin{lstlisting}[style=c]
+#define OP(f, kind, call)                                          \
+    do {                                                           \
+        const double op_t0_ = (f)->prof ? ath_clock_s() : 0.0;     \
+        ATH_CHECK(call);                                           \
+        if ((f)->prof)                                             \
+            (f)->prof->seconds[kind] += ath_clock_s() - op_t0_;    \
+    } while (0)
+\end{lstlisting}
+Senza profilo non si legge nessun orologio; con il profilo si misura solo il tempo, quindi i bit restano gli stessi. \code{ath_model_forward} aggiunge il tempo totale della chiamata, e la differenza è il resto (embedding, copie, contabilità). \code{athanor bench --profile} stampa sotto ogni test i millisecondi per chiamata:
+\begin{lstlisting}[style=asm]
+pp4096    2403.0 tok/s  (min 2401.8, max 2410.3)  TTFT 1704.7 ms
+  ms per call (4 calls): matmul 1106.847, head 9.105, attention 251.249, recurrence 140.249,
+  conv 52.316, norm 83.048, elementwise 63.693, rest 13.852, total 1720.360
+\end{lstlisting}
+
+\subsection{Come si accetta una modifica}
+Ogni commit dello step C4 è passato da quattro controlli:
+\begin{enumerate}
+  \item i test \code{*_same_bits} delle op, con e senza pool, con e senza \code{ATH_NO_AVX512=1}, con forme nuove per ogni percorso nuovo;
+  \item \code{test_golden} e \code{test_forward}, con la stessa KL media di prima (\(1{,}907\cdot10^{-4}\) fino al C4.10; dal C4.11 \(2{,}129\cdot10^{-4}\), §\ref{sec:c4-attn-bf16});
+  \item l'md5 di \code{athanor chat} greedy su un prompt di 635 token, 48 token generati: \code{36b52865…} fino al C4.10, \code{9a39e093…} dal C4.11 (l'unico commit che cambia i numeri, §\ref{sec:c4-attn-bf16}), con e senza AVX-512;
+  \item un A/B contro il commit precedente, alternando i due binari almeno due volte, con \code{--profile}.
+\end{enumerate}
+L'A/B serve perché la macchina non è mai identica a sé stessa: lo stesso binario ha dato circa 2180 e circa 2350 token/s a \code{pp512} nello stesso pomeriggio (\R{ric:measure}). Il clock si legge durante le misure: con 8 core in un prefill è stato tra 4,73 e 4,88 GHz (\R{ric:power}).
+
+
+\needspace{8\baselineskip}
+\section{I thread: il pool e la divisione del lavoro (step C1)}
+\label{sec:thread}
+
+\ricorda{ric:core}{Un thread è un flusso di istruzioni; il sistema operativo lo mette su un core. Con 8 core e SMT spento, 8 thread lavorano davvero in parallelo.}
+
+\ricorda{ric:atomic}{Mutex e condition variable fanno dormire e svegliare i thread passando dal kernel, qualche microsecondo; \code{atomic_fetch_add} dà a ogni thread un numero diverso senza lucchetti.}
+
+\subsection{Il pool}
+All'avvio si creano \(n-1\) pthread fissi, e il thread chiamante fa da \(n\)-esimo. \code{ath_pool_run(pool, n_tasks, fn, ctx)} funziona così (figura~\ref{fig:pool}):
+\begin{enumerate}
+  \item sotto mutex pubblica \code{fn}, \code{ctx} e \code{n_tasks}, azzera il contatore atomico \code{next}, imposta \code{pending} \(=n-1\), incrementa la generazione e sveglia i worker con un broadcast;
+  \item ogni thread, il chiamante compreso, prende un task alla volta con \code{t = atomic_fetch_add(&next, 1)} finché \(t \ge\) \code{n_tasks};
+  \item ogni worker decrementa \code{pending} e l'ultimo sveglia il chiamante.
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=1.15cm,y=0.5cm,font=\scriptsize]
+  \foreach \y/\n in {0/chiamante,-1.6/worker 1,-3.2/worker 2,-4.8/worker 3} \node[anchor=east] at (-0.1,\y-0.4) {\n};
+  \draw[fill=gray!25] (0,0) rectangle (1.2,-0.8); \node at (0.6,-0.4) {pubblica};
+  \foreach \y/\e in {-1.6/2.0,-3.2/2.4,-4.8/2.8} {\draw[dashed,gray] (0,\y) rectangle (\e,\y-0.8); \node[gray] at (\e/2,\y-0.4) {dorme};}
+  \foreach \y/\a/\b/\t/\c in {0/1.2/4.2/0/40, 0/4.2/6.2/4/25, 0/6.2/7.7/8/12,
+      -1.6/2.0/5.0/1/40, -1.6/5.0/7.0/5/25, -1.6/7.0/8.5/9/12,
+      -3.2/2.4/5.4/2/40, -3.2/5.4/7.4/6/25,
+      -4.8/2.8/5.8/3/40, -4.8/5.8/7.8/7/25} {
+    \draw[fill=accent!\c] (\a,\y) rectangle (\b,\y-0.8); \node at ({(\a+\b)/2},\y-0.4) {$t_{\t}$};
+  }
+  \draw[dashed,gray] (7.7,0) rectangle (8.7,-0.8); \node[gray] at (8.2,-0.4) {attende};
+  \draw[-{Latex[length=1.5mm]},keyw] (1.2,-0.8) -- (2.0,-1.6);
+  \node[anchor=east,keyw] at (1.35,-1.2) {broadcast};
+  \draw[-{Latex[length=1.5mm]},keyw] (8.5,-1.6) -- (8.7,-0.8);
+  \node[anchor=west,keyw,text width=2.6cm] at (8.8,-1.3) {l'ultimo worker che finisce sveglia il chiamante};
+  \node[anchor=west,text width=2.6cm] at (8.8,-3.6) {\(t_{10}\) non esiste: chi lo pesca smette};
+\end{tikzpicture}
+\caption{Una run del pool con 4 thread e 10 task, numerati dal più lungo. Ogni thread pesca il prossimo numero dal contatore appena è libero, quindi nessuno resta fermo finché ci sono task.}
+\label{fig:pool}
+\end{figure}
+
+Altri dettagli:
+\begin{itemize}
+  \item la generazione protegge dai risvegli spuri;
+  \item un secondo mutex, \code{turn}, serializza due run concorrenti;
+  \item il contatore usa operazioni \emph{relaxed}, perché argomenti e risultati viaggiano attraverso il mutex (\R{ric:atomic}, punto 5).
+\end{itemize}
+Una run costa un risveglio e un'attesa, qualche microsecondo. Sotto 262\,144 moltiplicazioni-somme (\code{MIN_WORK_PER_RUN}) un'op non sveglia il pool e gira tutta sul chiamante: a 64 flop per ciclo di un core sono circa 8000 cicli, 1,5 µs, meno di quanto costerebbe svegliare gli altri.
+
+\subsection{Distribuzione dinamica}
+Prima di C1 la matmul dava a ogni thread \(1/n\) fisso delle righe: un core occupato da un altro programma rallentava tutta la run, perché il thread su quel core si divideva il tempo con l'altro programma e tutti aspettavano lui. Con il contatore condiviso un task va al primo thread libero, e la matmul si divide in più task per thread: 4 in C1, 16 da C3 (+1,5\% sul decode, +3\% sul prefill di 2048 token).
+
+Misura di C1 con un core occupato da un altro programma: decode a 24,4 token/s con un task per thread, circa 30 con quattro.
+
+\subsection{Attention e GDN sul pool}
+\paragraph{Attention} Un task è una testa su un blocco di 16 query consecutive. Con la maschera causale la query \(t\) vede \(S-T+t+1\) chiavi, quindi gli ultimi blocchi costano di più. I task sono numerati \emph{dall'ultimo blocco al primo}: i lunghi partono per primi e i corti riempiono i buchi alla fine, come nella figura~\ref{fig:pool}. È lo scheduling \emph{longest processing time first}. Le teste di un gruppo GQA sono task consecutivi, quindi leggono le stesse chiavi più o meno nello stesso momento, mentre sono ancora in L3.
+
+\paragraph{Gated DeltaNet} In C1 un task è una testa di valore. Dentro la testa la ricorrenza resta in ordine di token.
+
+\ricorda{ric:amdahl}{Se una frazione \(s\) del tempo resta su un thread, lo speedup non supera \(1/s\), con qualunque numero di thread.}
+
+\paragraph{Risultato di C1} Su quel prompt il prefill passa da 40,1 a 21,6 s; la parte seriale scende da circa 27 a circa 5 s. Il decode passa da 24,9 a 31,3 token/s.
+
+\subsection{Le op per righe (C2.4)}
+\code{ops_par_rows(pool, rows, work, fn, ctx)} divide le righe in intervalli, 4 per thread, ed esegue su ognuno \emph{la stessa funzione per righe del riferimento}: i bit sono identici per costruzione, perché ogni riga fa le stesse operazioni nello stesso ordine, solo su un core diverso. Così girano sul pool norme, RoPE, SwiGLU, sigmoid-mul e somme residue, e la convoluzione per blocchi di canali. \code{ath_pool_self()} restituisce l'indice del thread corrente (una variabile \code{_Thread_local}, cioè con una copia per thread) e serve a dare a ogni thread il suo buffer di scratch (§\ref{sec:attn-prefill}).
+
+\section{La memoria}
+\label{sec:mem}
+
+\ricorda{ric:vm}{Gli indirizzi sono virtuali, a pagine da 4 KiB; \code{mmap} fa apparire un file in memoria senza copiarlo, e ogni pagina toccata per la prima volta costa un page fault.}
+
+\paragraph{I pesi} Il file safetensors (1,7 GB, circa 415\,000 pagine) è mappato in sola lettura con \code{mmap} (\code{PROT_READ}, \code{MAP_PRIVATE}): nessuna copia, le pagine le carica il kernel dalla page cache. I pesi sono nel layout del checkpoint, bf16 \([M,K]\) per righe. Fino al C3 restavano solo così, e la matmul li impacchettava a ogni chiamata nello scratch: una copia permanente sarebbe costata altri 1,5 GB (decisione~1 della proposta \code{cpu-matmul-avx512.md}). Dal C4 la copia impacchettata si fa una volta sola, in \code{ath_model_prepare}, e le pagine del checkpoint copiate si rilasciano: la memoria residente resta quasi la stessa (§\ref{sec:packed}).
+
+\paragraph{Le arene} Tutta la memoria di lavoro passa da arene: un allocatore lineare su blocchi concatenati (figura~\ref{fig:arena}).
+\begin{itemize}
+  \item \textbf{Allocare} è un incremento di puntatore con allineamento: niente liste di blocchi liberi, niente chiamate al kernel.
+  \item \textbf{\code{mark} e \code{reset}} salvano e ripristinano la posizione; i blocchi dopo il reset restano per le allocazioni successive. Le loro pagine hanno già fatto il page fault la prima volta, quindi le chiamate dopo la prima non ne fanno più (\R{ric:vm}, punto 5).
+  \item \code{arena.c} è l'unico posto del codice host che chiama \code{malloc}; un blocco è di 1 MiB, o più grande se l'allocazione lo richiede.
+\end{itemize}
+Due livelli:
+\begin{itemize}
+  \item \textbf{Il forward}: alloca le attivazioni di un layer con \code{tmp()} e fa \code{mark} prima del layer e \code{reset} dopo, quindi il picco è un layer solo.
+  \item \textbf{Matmul e attention}: ricevono la stessa arena come \emph{scratch}, fanno \code{mark} all'ingresso e \code{reset} all'uscita. I buffer di impacchettamento esistono solo durante la chiamata.
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=0.9cm,y=0.6cm,font=\scriptsize]
+  \draw[fill=accent!20] (0,0) rectangle (4,-1); \node at (2,-0.5) {blocco 1: pieno};
+  \draw[fill=accent!20] (5,0) rectangle (7.2,-1); \draw[fill=yellow!40] (7.2,0) rectangle (9,-1); \draw (9,0) rectangle (10,-1);
+  \node at (6.1,-0.5) {prima del layer};
+  \node at (8.1,-0.5) {layer \(\ell\)};
+  \draw[dashed] (11,0) rectangle (15,-1); \node at (13,-0.5) {blocco 3: libero, tenuto};
+  \draw[-{Latex[length=1.5mm]}] (4,-0.5) -- (5,-0.5);
+  \draw[-{Latex[length=1.5mm]}] (10,-0.5) -- (11,-0.5);
+  \draw[-{Latex[length=1.5mm]},keyw] (7.2,1.0) node[above] {\code{mark}} -- (7.2,0.05);
+  \draw[-{Latex[length=1.5mm]},accent] (9,1.0) node[above] {\code{used}} -- (9,0.05);
+  \draw[-{Latex[length=1.5mm]},keyw] (9,-1.1) to[bend left=40] node[below] {\code{reset}: \code{used} torna al mark} (7.2,-1.1);
+\end{tikzpicture}
+\caption{Un'arena con tre blocchi. Le allocazioni del layer \(\ell\) avanzano \code{used}; il \code{reset} lo riporta al mark e lo spazio si riusa per il layer successivo, senza \code{free} né page fault.}
+\label{fig:arena}
+\end{figure}
+
+\ricorda{ric:align}{Un caricamento da 64 byte da un indirizzo multiplo di 64 legge una cache line; spostato, ne tocca due.}
+
+\paragraph{Allineamento in athanor} Tutto lo scratch è allineato a 64 byte, cioè a una cache line, che è anche la larghezza di un registro \code{zmm}. I formati impacchettati sono scelti perché ogni caricamento vettoriale sia esattamente una cache line letta con \code{vmovaps}.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.4cm}@{}}
+\toprule
+Buffer & Formato & Dimensione (8192 token) \\
+\midrule
+\(x\) impacchettato (matmul) & {[tile][coppia di k][16 righe]}, coppie bf16 da 32 bit & 16 MiB (K=1024) \\
+Pesi impacchettati (matmul) & {[pannello][coppia di k][16 uscite]} & fino al C3 per chiamata, 7 MiB per gate\_proj; dal C4 una volta sola, 1,5 GB in tutto \\
+Chiavi, attention prefill & fp32 {[testa KV][tile di 16 chiavi][d][16]} & 16 MiB \\
+Valori, attention prefill & fp32 {[testa KV][S][dv]} & 16 MiB \\
+Punteggi, attention prefill & fp32 {[S][16]} \emph{per thread} & 512 KiB × 8 \\
+Punteggi, attention decode & fp32 {[coppia query-testa][S]} & 256 KiB \\
+\midrule
+Stato di una sequenza & KV bf16; conv {[3, 6144]}, dal C4 in tre parti {[3, 2048]} (q, k, v); ricorrente fp32 {[16,128,128]} & 18,6 MiB + 12 KiB/token \\
+\bottomrule
+\end{tabularx}
+\caption{La memoria di lavoro. Picco RSS di \code{athanor bench} con 8192 token in una chiamata, a fine C3: 6,8 GB, di cui 1,7 GB sono i pesi mappati; il resto sono le attivazioni di un layer per 8192 token e i buffer di impacchettamento.}
+\end{table}
+
+\section{La matmul}
+\label{sec:matmul}
+
+La matmul è la maggior parte del tempo in ogni regime:
+\begin{itemize}
+  \item \textbf{prefill}: \(N\) grande, limitata dal calcolo;
+  \item \textbf{decode}: \(N=1\), una GEMV (prodotto matrice-vettore), limitata dalla banda (\R{ric:roof});
+  \item \textbf{lm\_head}: una GEMV con \(M = 248\,320\), circa un terzo dei byte letti per token.
+\end{itemize}
+\code{ath_matmul_fast} sceglie il percorso in base a dtype, \(N\) e CPU.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX>{\raggedright\arraybackslash}p{5.3cm}@{}}
+\toprule
+Versione & Idea & Effetto \\
+\midrule
+Step 4 (\emph{rows}) & 8 uscite per thread in codice scalare (\code{CHAINS = 8}), 8 accumulatori nei registri & circa 8 GFLOP/s per core \\
+C2.3 (\emph{tiles} fp32) & tile di 16 righe × 16 uscite in 16 registri; \(x\) e pesi convertiti in fp32 nello scratch & pp8192: 40,6 \(\to\) 391 token/s (con attention e GDN) \\
+C2.5 & un registro = 16 uscite consecutive di una riga; impacchettamento con trasposte in registro; gruppi che stanno in L2 & 767 \(\to\) 850 token/s; kernel a 280 GFLOP/s per core \\
+C2.7 (\emph{pairs}) & \code{VDPBF16PS} sulle coppie bf16 & kernel a 613 GFLOP/s per core; pp8192 1086 \(\to\) 1480 \\
+C2.7 (decode) & GEMV sui blocchi di 16 righe del checkpoint, trasposti in registro, con prefetch sequenziale in L2 & circa 56 GB/s \\
+C3.3 & le matmul con lo stesso input in una run del pool & decode 34,3 \(\to\) 35,0 token/s \\
+C4.4 & pesi impacchettati una volta (\code{ath_model_prepare}); il decode legge i pannelli in ordine & \code{pp128} +30\%, \code{pp512} +7\%; decode 34,2 \(\to\) 38,0 token/s \\
+C4.5 & \(x\) impacchettata una volta per input in \code{ath_matmul_fast_n} & \code{pp512} circa +1\% \\
+C4.10 & prompt da 256 righe: blocchi 6 righe × 64 uscite, \(x\) letta sul posto; worker del pool in attesa attiva & kernel su un core 0,63 TFLOP/s; \code{pp512} +8\%, \code{pp4096} +8,5\% \\
+\bottomrule
+\end{tabularx}
+\caption{L'evoluzione della matmul.}
+\end{table}
+
+\subsection{La tile 16×16 (fp32)}
+
+\ricorda{ric:reuse}{In una tile di \(r\) righe per \(c\) uscite ogni peso caricato serve \(r\) volte e ogni \(x\) serve \(c\) volte; gli accumulatori devono stare nei 32 registri ed essere abbastanza catene.}
+
+Una tile calcola 16 righe di \(x\) (da \(r_0\)) per 16 uscite (da \(m_0\)). Il registro \code{acc[l]} contiene la riga \(r_0+l\), e la sua lane \(i\) è l'uscita \(m_0+i\). A ogni \(k\) si carica un vettore di 16 pesi e, per ogni riga, lo si moltiplica per \(x[r_0+l][k]\) ripetuto su tutte le lane, poi si somma (figura~\ref{fig:tile}).
+
+\begin{lstlisting}[style=c]
+for (k = 0; k < K; k++) {
+    __m512 wv = _mm512_load_ps(wp + k*16);          /* w[m0..m0+15][k]: one cache line   */
+    for (l = 0; l < 16; l++)                         /* unrolled: 16 independent chains   */
+        acc[l] = _mm512_add_ps(acc[l], _mm512_mul_ps(wv, _mm512_set1_ps(xp[k*16 + l])));
+}
+\end{lstlisting}
+
+\ricorda{ric:asm}{Sintassi AT\&T: la destinazione è l'ultimo operando; \code{{1to16}} ripete un float su 16 lane; \code{ps} = vettore di float.}
+
+Il compilatore ne fa questo (estratto dal binario):
+\begin{lstlisting}[style=asm]
+vmovaps  (%rsi),%zmm0                     # 16 weights of column k
+vmulps   -0x40(%rcx){1to16},%zmm0,%zmm21  # x[r0][k] broadcast from memory, times the weights
+vaddps   %zmm21,%zmm16,%zmm16             # acc of row 0
+vmulps   -0x3c(%rcx){1to16},%zmm0,%zmm21  # x[r0+1][k]
+vaddps   %zmm21,%zmm15,%zmm15             # acc of row 1   ... 16 pairs in all
+\end{lstlisting}
+Il temporaneo \code{zmm21} si riusa per tutte le 16 righe: grazie alla rinomina (\R{ric:reg}) ogni \code{vmulps} scrive un registro fisico diverso, quindi le 16 coppie restano indipendenti.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=0.36cm,y=0.36cm,font=\scriptsize]
+  \foreach \j in {0,...,15} \draw[fill=keyw!18] (\j,2) rectangle ++(1,-1);
+  \node[anchor=west] at (16.4,1.5) {\code{zmm0} = 16 pesi della colonna \(k\): \(w[m_0..m_0{+}15][k]\)};
+  \foreach \l in {0,...,15} {
+    \foreach \j in {0,...,15} \draw[fill=accent!10] (\j,-\l) rectangle ++(1,-1);
+    \draw[fill=yellow!35] (-2.2,-\l) rectangle ++(1.4,-1);
+  }
+  \node[anchor=east] at (-2.4,-0.5) {\(x[r_0][k]\)};
+  \node[anchor=east] at (-2.4,-15.5) {\(x[r_0{+}15][k]\)};
+  \node[anchor=south] at (-1.5,0.1) {\code{{1to16}}};
+  \draw[-{Latex[length=1.4mm]}] (-0.8,-7.5) -- (-0.05,-7.5);
+  \node[anchor=west] at (16.4,-0.5) {\code{zmm16} = acc riga 0};
+  \node[anchor=west] at (16.4,-15.5) {\code{zmm1} = acc riga 15};
+  \node[anchor=west,text width=5.6cm] at (16.4,-7.5) {lane \(i\) del registro della riga \(l\) = uscita \((r_0{+}l,\ m_0{+}i)\): una catena in ordine di \(k\)};
+  \node[anchor=north] at (0.5,-16.1) {\(m_0\)};
+  \node[anchor=north] at (15.5,-16.1) {\(m_0{+}15\)};
+  \draw[-{Latex[length=1.4mm]},keyw] (8,1) -- (8,0.05);
+\end{tikzpicture}
+\caption{La tile 16×16: 16 registri accumulatori, uno per riga di \(x\), più il registro dei pesi e uno temporaneo: 18 dei 32 registri \code{zmm}.}
+\label{fig:tile}
+\end{figure}
+
+\paragraph{Perché i pesi nel vettore e \(x\) ripetuto} In C2.3 era il contrario: una lane era una riga di \(x\) e un registro le 16 righe di una sola uscita. Per scrivere il risultato servivano 16 store scalari sparsi. Con un registro uguale a 16 uscite \emph{consecutive} della stessa riga (C2.5), una riga della tile si scrive con un solo store vettoriale, arrotondato a bf16 in vettore da \code{ops_store_bf16} (§\ref{sec:norm}). Il broadcast di \(x\) non costa un'istruzione in più: è il modificatore \code{{1to16}} dell'operando in memoria di \code{vmulps} (\R{ric:asm}).
+
+\ricorda{ric:pipe}{Per tenere piene 2 pipe con latenza 2 servono 4 catene di \code{vaddps} indipendenti; per \code{vdpbf16ps}, latenza 5, ne servono 10.}
+\paragraph{Perché 16×16}
+\begin{itemize}
+  \item \textbf{Registri}: 16 accumulatori, più il registro dei pesi e il temporaneo, fanno 18 dei 32 disponibili, quindi non si spilla mai in memoria.
+  \item \textbf{Latenza}: 16 registri accumulatori sono 16 catene indipendenti per lane, quattro volte quelle che servono a \code{vaddps}.
+  \item \textbf{Caricamenti}: un caricamento di 64 byte di pesi serve 16 righe, quindi per ogni \(k\) si fanno 256 moltiplicazioni-somme con una sola cache line letta, più 16 letture di 4 byte di \(x\) dalla L1 (\R{ric:reuse}).
+\end{itemize}
+Il kernel fa 280 GFLOP/s su un core, l'83\% dei 337 di picco in fp32 a 5,27 GHz (\R{ric:super}).
+
+\subsection{L'impacchettamento e la trasposta in registro}
+Per caricare 16 pesi di una colonna con una sola istruzione, le 16 righe del pannello vanno intrecciate per \(k\): formato \([K][16]\). Lo stesso vale per \(x\). L'impacchettamento legge 16 righe × 16 valori consecutivi (16 registri) e li traspone in registro, così che il registro \(c\) contenga la colonna \(c\).
+
+\ricorda{ric:shuffle}{Le lane non si parlano: per spostare valori tra lane servono gli shuffle. Una trasposta 4×4 sono 8 istruzioni in due stadi; la 16×16 ne aggiunge un terzo.}
+
+La trasposta 16×16 (\code{ops_transpose16}) ha quindi tre stadi:
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lllr@{}}
+\toprule
+Stadio & Istruzione & Cosa sposta & Istruzioni \\
+\midrule
+1 & \code{vunpcklps} / \code{vunpckhps} & valori da 32 bit di due righe, dentro ogni blocco da 128 bit & 16 \\
+2 & \code{vshufps} & coppie da 64 bit: 4 righe × 4 colonne per blocco & 16 \\
+3 & \code{vshuff32x4} (due passi) & blocchi da 128 bit tra registri & 32 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Sono 64 shuffle per 256 valori: almeno 32 cicli, a 2 per ciclo. La trasposta sposta valori da 32 bit, quindi traspone anche le \emph{coppie} di bf16 (§\ref{sec:bf16}) senza modifiche. L'impacchettamento gira sul pool in due run, \(x\) e pesi, prima dei prodotti. Costa poco a 8192 token, ma a 128 token pesa quanto i prodotti: era la ragione del 6\% che a fine C3 ci separava da llama.cpp a pp128. Dal C4 i pesi si impacchettano una volta sola (§\ref{sec:packed}).
+
+\subsection{Cache: gruppi di tile e pannelli}
+\ricorda{ric:cache}{L1 48 KiB a 4 cicli, L2 1 MiB a 14 cicli, L3 condivisa a 50--60 cicli: un dato riusato deve stare nel livello più vicino che lo contiene.}
+Un task del pool è un \emph{gruppo} di tile di \(x\) per un \emph{intervallo} di pannelli di pesi (\code{plan_groups} e \code{task_range}). Dentro il task l'ordine è: per ogni pannello, tutte le tile del gruppo. Il gruppo occupa al massimo 512 KiB impacchettato (\code{GROUP_BYTES}), quindi resta nella L2 da 1 MiB mentre tutti i pannelli del task gli scorrono sopra. Così \(x\) si legge dalla L2 e non dalla L3, e ogni pannello si legge da lontano una volta per gruppo e poi serve tutte le sue tile.
+
+Esempio con \(N=8192\) e \(K=1024\):
+\begin{itemize}
+  \item una tile impacchettata è di 512 coppie × 64 byte, 32 KiB, quindi un gruppo ha 16 tile, cioè 256 righe; anche un pannello è di 32 KiB;
+  \item ci sono 32 gruppi e 4 intervalli di pannelli, per un totale di 128 task (16 per thread);
+  \item una matrice impacchettata intera, 7 MiB per gate\_proj, sta comodamente nella L3 da 96 MiB.
+\end{itemize}
+Con le tile per riga e i gruppi in L2 (C2.5) il prefill di 8192 token è passato da 767 a 850 token/s.
+
+\subsection{Il prodotto scalare bf16: \code{VDPBF16PS}}
+\label{sec:bf16}
+\ricorda{ric:float}{bf16 = i 16 bit alti di un fp32, 8 bit di precisione; il prodotto di due bf16 sta esatto in un fp32.}
+\ricorda{ric:fma}{FMA = prodotto esatto e un solo arrotondamento; \code{vmulps} più \code{vaddps} arrotondano due volte, quindi danno altri bit.}
+\code{VDPBF16PS acc, a, b} tratta ogni lane da 32 bit di \code{a} e \code{b} come una \emph{coppia} di bf16 e fa due moltiplicazioni-somme:
+\[ \mathit{acc}_j \leftarrow \bigl(\mathit{acc}_j + a_{2j+1}\,b_{2j+1}\bigr) + a_{2j}\,b_{2j}. \]
+Sono 32 moltiplicazioni-somme per istruzione contro le 16 di \code{vmulps}+\code{vaddps}, e su Zen 5 il kernel passa da 280 a 613 GFLOP/s per core (×2,2). L'ordine delle somme però è il suo, e per tenere i bit uguali il \emph{riferimento} ora somma come l'istruzione. Prima ne abbiamo ricavato la semantica esatta sulla CPU, che coincide con il manuale Intel.
+
+\ricorda{ric:sub}{Sotto \(2^{-126}\) ci sono i subnormali. DAZ conta come zero un input subnormale, FTZ azzera un risultato subnormale.}
+
+La semantica di \code{VDPBF16PS}:
+\begin{itemize}
+  \item a coppie di \(k\) in ordine, \textbf{prima il termine dispari}, poi il pari;
+  \item il prodotto di due bf16 è \textbf{esatto} (\R{ric:float}, punto 5) e ogni passo \textbf{arrotonda una volta} al più vicino, come una FMA;
+  \item gli input subnormali contano come zero (DAZ), e anche l'accumulatore;
+  \item il risultato si arrotonda a 24 bit \emph{come se l'esponente non avesse limite inferiore}, e solo dopo si azzera se è sotto \(2^{-126}\) (FTZ). Per esempio \(2^{-126}-2^{-150}\) è esprimibile con 24 bit e un esponente più basso, quindi resta sotto \(2^{-126}\) e diventa 0. \code{fmaf}, con i subnormali, lo arrotonderebbe sulla griglia a passo \(2^{-149}\): è esattamente a metà tra \(2^{-126}-2^{-149}\) e \(2^{-126}\), e vince il pari, \(2^{-126}\).
+\end{itemize}
+
+Il riferimento emula un passo in C. Il caso comune è una sola FMA; il caso raro, un risultato di modulo al massimo \(2^{-126}\), ricalcola la somma in double, dove è esatta, e decide dove cade l'arrotondamento a 24 bit:
+
+\begin{lstlisting}[style=c]
+/* one step of VDPBF16PS on one lane */
+a = flush(a), b = flush(b), acc = flush(acc);        /* DAZ: below 2^-126 -> signed zero    */
+const float r = fmaf(a, b, acc);                     /* exact product, one rounding         */
+if (!(fabsf(r) <= 0x1p-126f)) return r;              /* the common case                     */
+const double e = (double)a * b + acc;                /* exact for such small results        */
+if (fabs(e) >= 0x1p-126 - 0x1p-151) return copysignf(0x1p-126f, (float)e);
+return e == 0.0 ? r : copysignf(0.0f, (float)e);     /* FTZ after rounding                  */
+\end{lstlisting}
+
+L'emulazione è stata confrontata con l'istruzione su 192 milioni di lane, casuali e di confine: zero differenze. Così riferimento e percorsi veloci coincidono su ogni CPU; una CPU senza AVX512\_BF16 esegue l'emulazione in codice scalare. Una macro (\code{PAIR_STEP}) usa direttamente la FMA quando entrambi gli input sono normali e il risultato supera \(2^{-126}\): stessi bit, e il golden sotto ASan torna a durare secondi invece di minuti.
+
+\paragraph{Il kernel} La tile ha la stessa forma di prima, ma lavora sulle coppie. Il pannello impacchettato è \([\text{coppia}][16]\) in parole da 32 bit (la trasposta di prima, applicata alle coppie). La riga di \(x\) è una coppia ripetuta su 16 lane:
+\begin{lstlisting}[style=asm]
+vmovdqa64     (%rdi),%zmm0          # pair (k,k+1) of 16 outputs: 32 bf16 weights
+vpbroadcastd  (%rcx),%zmm21         # pair (k,k+1) of row 0 of x, on 16 lanes
+vdpbf16ps     %zmm21,%zmm0,%zmm16   # 32 multiply-adds into the row-0 accumulator
+vpbroadcastd  -0x3c(%rcx),%zmm21    # row 1 ...
+vdpbf16ps     %zmm21,%zmm0,%zmm15   # ... 16 pairs of instructions per pair of k
+\end{lstlisting}
+\ricorda{ric:pipe}{\code{vdpbf16ps}: latenza 5, 2 per ciclo su FP0 e FP1. Servono \(5\times2 = 10\) catene indipendenti; la tile ne ha 16.}
+Il picco con \code{vdpbf16ps} è 2 istruzioni × 32 moltiplicazioni-somme × 2 flop = 128 flop per ciclo, 674 GFLOP/s su un core a 5,27 GHz: il kernel ne fa 613, il 91\%. Con 8 core il clock scende a circa 4,75 GHz, e il kernel lavora intorno all'82\% del picco (§\ref{sec:c4-kernel}). Le pipe di somma FP2 e FP3 restano libere, perché ogni passo è fuso nell'istruzione.
+
+\paragraph{L'effetto sui numeri} Ogni passo arrotonda una volta, quindi è più vicino al valore esatto del vecchio prodotto arrotondato seguito da una somma arrotondata. La KL media rispetto al riferimento fp32, sulle 119 posizioni di \code{test_forward}, è scesa da \(3{,}018\cdot10^{-4}\) a \(1{,}907\cdot10^{-4}\); il bf16 di transformers ha \(5{,}005\cdot10^{-4}\). I test golden sono rimasti verdi. Le altre combinazioni di dtype (il forward fp32, i test) tengono l'ordine di \(k\). Effetto sulla velocità: pp8192 da 1086 a 1480 token/s; a 8192 token il tempo della matmul si è circa dimezzato.
+
+\subsection{Il decode: la GEMV sui blocchi del checkpoint}
+\ricorda{ric:roof}{Nel decode ogni peso serve una sola moltiplicazione-somma: 1 flop per byte, quindi conta solo quanto in fretta arrivano i byte dalla RAM.}
+Con meno di 8 righe di \(x\), in C3, non conveniva impacchettare a ogni chiamata: i pesi si sarebbero letti due volte. Dal C4 il decode legge i pannelli impacchettati una volta sola (§\ref{sec:packed}); quello che segue è il percorso sul layout del checkpoint, che resta per i pesi non impacchettati. \code{pairs_rows} legge i pesi nel layout del checkpoint, a blocchi di 16 righe, cioè 16 uscite:
+\begin{enumerate}
+  \item per ogni gruppo di 16 coppie (32 valori di \(k\)) carica 16 righe da 64 byte: una cache line per riga, 16 registri;
+  \item li traspone (\R{ric:shuffle}), così che \code{v[q]} contenga la coppia \(q\) delle 16 uscite;
+  \item per ogni riga di \(x\) e ogni \(q\) fa un broadcast della coppia di \(x\) e una \code{vdpbf16ps}.
+\end{enumerate}
+Servono 16 registri per \code{v}, uno per accumulatore (al massimo 7) e uno per il broadcast. Con una riga sola di \(x\) c'è un accumulatore e quindi una catena: 16 \code{vdpbf16ps} di fila costano 80 cicli per gruppo, ma i 1024 byte del gruppo arrivano dalla RAM in circa 770 cicli (7 GB/s per core). La catena non è il limite: lo è la memoria. Le coppie oltre l'ultimo gruppo di 16 continuano con l'emulazione, lane per lane.
+
+\ricorda{ric:prefetch}{Il prefetcher hardware segue i flussi sequenziali; \code{prefetcht1} chiede una linea verso la L2 senza aspettarla. Per saturare la RAM servono circa 70 linee in volo.}
+
+\paragraph{Il prefetch della GEMV} La prima versione era il 10\% più lenta della GEMV fp32 dalla RAM. Il blocco di 16 righe è contiguo in memoria (16 × 2 KiB = 32 KiB), ma lo si legge \emph{per colonne}: al passo \(g\) una linea per riga, 16 linee a 2 KiB l'una dall'altra (figura~\ref{fig:pf}). Per il prefetcher sono 16 flussi, ognuno lungo solo 32 linee: fa appena in tempo a riconoscerli che sono già finiti. La correzione è il prefetch software del blocco \emph{successivo}: mentre si calcola il blocco corrente, \code{prefetcht1} porta in L2 i suoi 32 KiB \emph{in ordine di indirizzo}, 16 cache line per ogni gruppo di 16 coppie. La memoria vede un solo flusso sequenziale. Si va in L2 e non in L1 per non sfrattare il blocco in uso. Risultato: il 2\% più veloce della GEMV precedente.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cw{0.18} \def\ch{0.14}
+  \draw[fill=accent!6] (0,0) rectangle (32*\cw,-16*\ch);
+  \fill[accent!55] (5*\cw,0) rectangle (6*\cw,-16*\ch);
+  \draw[gray!45,xstep=\cw cm,ystep=\ch cm] (0,-16*\ch) grid (32*\cw,0);
+  \draw (0,0) rectangle (32*\cw,-16*\ch);
+  \node[anchor=south] at (16*\cw,0.05) {blocco corrente: 16 righe × 32 linee};
+  \draw[-{Latex[length=1.4mm]},keyw] (5.5*\cw,-16*\ch-0.45) -- (5.5*\cw,-16*\ch-0.05);
+  \node[anchor=north,text width=5.4cm,align=center] at (16*\cw,-16*\ch-0.45) {passo \(g\): una linea per riga, 16 linee a 2 KiB di distanza};
+  \begin{scope}[xshift=7.6cm]
+    \draw[fill=accent!6] (0,0) rectangle (32*\cw,-16*\ch);
+    \fill[cc!35] (0,0) rectangle (32*\cw,-2*\ch);
+    \fill[cc!35] (0,-2*\ch) rectangle (16*\cw,-3*\ch);
+    \fill[cc!80] (16*\cw,-2*\ch) rectangle (32*\cw,-3*\ch);
+    \draw[gray!45,xstep=\cw cm,ystep=\ch cm] (0,-16*\ch) grid (32*\cw,0);
+    \draw (0,0) rectangle (32*\cw,-16*\ch);
+    \node[anchor=south] at (16*\cw,0.05) {blocco successivo};
+    \node[anchor=north,text width=5.4cm,align=center] at (16*\cw,-16*\ch-0.45) {nello stesso passo, \code{prefetcht1} delle 16 linee successive, in ordine di indirizzo (verde scuro)};
+  \end{scope}
+\end{tikzpicture}
+\caption{La GEMV del decode con \(K=1024\). Ogni riga del checkpoint è di 2 KiB, 32 cache line; il blocco di 16 righe è contiguo. Il calcolo lo attraversa per colonne, il prefetch del blocco dopo lo attraversa per righe: un flusso solo.}
+\label{fig:pf}
+\end{figure}
+
+\ricorda{ric:atomic}{Svegliare i worker e aspettarli passa dal kernel: qualche microsecondo per run.}
+\paragraph{Più matmul in una run (C3.3)}
+Nel decode ogni op sveglia il pool, circa 20 volte per layer. \code{ath_matmul_fast_n} mette in \emph{una} run i blocchi di tutte le matmul che leggono lo stesso input, numerati in fila e divisi in intervalli:
+\begin{itemize}
+  \item q, k e v: 320 blocchi;
+  \item qkv, z, a e b: 514 blocchi;
+  \item gate e up: 448 blocchi.
+\end{itemize}
+Un risveglio e un'attesa invece di 2--4 portano il decode da 34,3 a 35,0 token/s.
+
+\ricorda{ric:cache}{La RAM dà 62,7 GB/s a tutto il chip, circa 12 byte per ciclo; il collegamento del chiplet ne porta al massimo 64.}
+\paragraph{Quanto manca al tetto}
+A contesto vuoto circa 27 dei 28 ms di un token sono matmul: 1,5 GB a circa 56 GB/s. La lm\_head da sola arriva a 62 GB/s, e la macchina regge 62,7. Le matrici piccole perdono all'inizio e alla fine di ogni run, e tra una run e l'altra le op seriali (circa 1,2 ms per token) lasciano la RAM ferma. Questo era il quadro a fine C3; con i pannelli del C4 le matmul dei layer salgono a 58,5 GB/s e la testa a 62 (§\ref{sec:packed}).
+
+
+\subsection{I pesi impacchettati una volta (C4.4)}
+\label{sec:packed}
+Fino al C3 la matmul dei prompt impacchettava i pesi a ogni chiamata, nello scratch, e li buttava via alla fine. Il profilo di fine C3 lo quantifica: 25,8 ms per chiamata su un prompt di 512 token e 49,7 ms su uno di 4096; a 128 token l'impacchettamento costava quanto i prodotti. Il decode invece leggeva i pesi nel layout del checkpoint, con la trasposta in registro.
+
+\paragraph{Che cosa fa} Un peso della matmul diventa una coppia: il tensore del checkpoint e, se c'è, la sua copia impacchettata.
+\begin{lstlisting}[style=c]
+typedef struct {
+    const ath_tensor *w;       /* [M, K], the checkpoint layout */
+    const uint32_t   *pairs;   /* NULL, or the packed copy       */
+} ath_mm_weight;
+\end{lstlisting}
+La copia ha esattamente il layout che il percorso a tile costruiva a ogni chiamata: per ogni pannello di 16 righe, le coppie \((k, k{+}1)\) delle 16 righe intrecciate, \([M/16][\lceil K/2\rceil][16]\) parole da 32 bit, con la metà alta a zero oltre \(K\). La scrivono \code{ath_matmul_pack_bytes} e \code{ath_matmul_pack} (\code{matmul.c}), sul pool. Si impacchettano solo i pesi bf16 con \(M\) multiplo di 16, su una CPU con AVX512\_BF16; gli altri restano al percorso di prima.
+
+\paragraph{Quando} In un passo nuovo e facoltativo del contratto del modello: \code{ath_model_prepare(m, a, pool)}, che chiama il \code{prepare} della famiglia. Per Qwen3.5 è \code{ath_qwen35_prepare} (\code{family.c}): impacchetta ogni matmul densa dei layer, elencate in \code{ath_qwen35_layer.mm} da \code{mm_weights}, e la testa di uscita. Lo chiamano \code{athanor chat} e \code{athanor bench} dopo aver avviato il pool. \code{athanor inspect} e i test che aprono solo il modello non lo chiamano, quindi aprire un modello resta una semplice mappatura del file.
+
+\paragraph{La memoria} La copia è di 1,5 GB, la dimensione dei pesi. Dopo ogni peso, \code{ath_safetensors_release} lascia andare le sue pagine del checkpoint con \code{madvise(MADV_DONTNEED)} (\code{ath_file_release}): la mappatura è privata e in sola lettura, quindi una pagina toccata di nuovo si rilegge dal file, come fanno l'embedding (condivisa con la testa) e i percorsi scalari. Picco di memoria residente di \code{athanor chat}, misurato con \code{/usr/bin/time}: 1,8 GB prima del C4, 3,15 GB con la copia senza il rilascio, 2,0 GB con il rilascio.
+
+\paragraph{Il decode sui pannelli} \code{pairs_rows_packed} legge il pannello in ordine: per ogni coppia \(p\) una sola linea da 64 byte, che contiene la coppia \(p\) delle 16 uscite, poi una \code{vdpbf16ps} per ogni riga di \(x\). Niente trasposte, e il pannello è un unico flusso; il pannello successivo si prefetcha in L2 a quote, come in C3 (figura~\ref{fig:packed}).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \def\cw{0.22}\def\ch{0.16}
+  \foreach \r in {0,...,15} \foreach \c in {0,...,15} \draw[fill=accent!8,draw=gray!50] (\c*\cw,-\r*\ch) rectangle ++(\cw,-\ch);
+  \fill[cb!60] (3*\cw,0) rectangle (4*\cw,-16*\ch);
+  \draw (0,0) rectangle (16*\cw,-16*\ch);
+  \node[anchor=south] at (8*\cw,0.05) {checkpoint: 16 righe, una per uscita};
+  \node[anchor=north,text width=4.6cm,align=center] at (8*\cw,-16*\ch-0.08) {C3: a ogni passo una linea per riga, 16 flussi a 2 KiB di distanza, poi la trasposta in registro};
+  \begin{scope}[xshift=7.2cm]
+    \foreach \p in {0,...,15} \draw[fill=cc!15,draw=gray!50] (0,-\p*\ch) rectangle (16*\cw,-\p*\ch-\ch);
+    \fill[cc!60] (0,-3*\ch) rectangle (16*\cw,-4*\ch);
+    \draw (0,0) rectangle (16*\cw,-16*\ch);
+    \node[anchor=south] at (8*\cw,0.05) {pannello impacchettato (C4)};
+    \node[anchor=west] at (16*\cw+0.1,-0.5*\ch) {coppia 0 delle 16 uscite: 64 B};
+    \node[anchor=west] at (16*\cw+0.1,-3.5*\ch) {coppia \(p\): una linea, un caricamento};
+    \node[anchor=west] at (16*\cw+0.1,-15.5*\ch) {coppia \(\lceil K/2\rceil{-}1\)};
+    \draw[-{Latex[length=1.5mm]},keyw,thick] (-0.2,0) -- (-0.2,-16*\ch);
+    \node[anchor=east,keyw,align=right] at (-0.25,-8*\ch) {un flusso\\in ordine};
+  \end{scope}
+\end{tikzpicture}
+\caption{Lo stesso blocco di 16 uscite, con \(K=1024\): 32 KiB in entrambi i casi. A sinistra il layout del checkpoint, che il decode di C3 leggeva per colonne; a destra il pannello impacchettato, che il decode del C4 legge dall'alto in basso.}
+\label{fig:packed}
+\end{figure}
+
+\paragraph{I bit} Il pannello contiene le stesse coppie nello stesso ordine; l'ultima coppia, con \(K\) dispari, ha la metà alta a zero e aggiunge un prodotto nullo, come fa \code{dot_pairs} nel riferimento. I test \code{matmul_packed_same_bits} (righe da decode e da prompt, \(K\) pari e dispari, con e senza pool e scratch) e \code{forward_prepared} (un modello preparato dà gli stessi logit e lo stesso stato) lo controllano.
+
+\paragraph{L'effetto} In A/B contro il commit precedente: \code{pp128} +30\%, \code{pp512} +7\%, \code{pp4096} +5\%. Il decode sale da 34,2 a 38,0 token/s a contesto vuoto e da 33,2 a 35,2 a 4096 token. Nel profilo, le matmul dei layer di un token di decode passano da 19,62 a 17,02 ms per 996 MB, cioè da 51 a 58,5 GB/s; la testa da 8,62 a 8,19 ms per 509 MB, da 59 a 62 GB/s, contro i 62,7 che la macchina regge.
+
+\subsection{\texorpdfstring{\(x\)}{x} impacchettata una volta per input (C4.5)}
+Nel prompt, \code{ath_matmul_fast_n} chiamava la matmul una volta per peso, e ognuna impacchettava di nuovo la stessa \(x\): quattro volte per qkv, z, a e b. Ora la impacchetta una volta e lancia le tile di ogni peso contro la stessa copia (\code{job.xp_ready}). In A/B: circa l'1\% su \code{pp512}.
+
+\subsection{Il kernel 16×16: quanto vale (C4.5)}
+\label{sec:c4-kernel}
+A 512 token la matmul vale il 70\% del prefill, quindi la prima domanda è stata se il kernel delle tile si potesse accelerare. Su un core, con \(x\) già impacchettata, le misure hanno detto di no; il confronto con oneDNN del C4.10 ha poi trovato due cose che contano: quanti caricamenti servono per istruzione e l'impacchettamento di \(x\) (§\ref{sec:c4-gemm}).
+\begin{itemize}
+  \item \textbf{Su un core} il kernel fa circa 610 GFLOP/s, cioè circa 1,8 \code{vdpbf16ps} per ciclo contro le 2 che il core può lanciare (\R{ric:super}). Lo stesso valore si misura dentro athanor, chiamando la matmul da un programma a parte su matrici sintetiche, e in un microbenchmark del solo kernel.
+  \item \textbf{Su 8 core} le tile di un prompt girano a circa 4 TFLOP/s: circa 1,65 \code{vdpbf16ps} per ciclo per core a 4,75 GHz, l'82\% del picco degli 8 core.
+  \item \textbf{Altre forme di tile}, nel microbenchmark su un core: 2 pannelli × 8 righe (meno caricamenti per istruzione) 570 GFLOP/s; il broadcast dentro l'istruzione (\code{vdpbf16ps} con operando \code{{1to16}}, meno istruzioni) 596; le due cose insieme 555. La 16×16 di oggi resta la migliore.
+  \item \textbf{La memoria non limita}: con lo stesso pannello e la stessa tile riusati sempre (dati caldi), con il prefetch del pannello successivo e con i due cicli invertiti, il tempo non è cambiato.
+\end{itemize}
+\ricorda{ric:measure}{Il compilatore toglie il lavoro il cui risultato non serve, anche attraverso chiamate \code{noinline}; un microbenchmark va controllato sul disassemblato, e una misura sopra il picco è sbagliata.}
+\paragraph{Un errore di misura, corretto} La prima versione del microbenchmark sembrava mostrare il kernel a 1,1--1,2 TFLOP/s per core, circa il doppio di athanor. Chiamava il kernel due volte per iterazione sulla stessa uscita, e GCC aveva tolto la prima chiamata: il disassemblato ne mostrava una sola. Con uscite distinte la misura è tornata a circa 610 GFLOP/s, 2,03 \code{vdpbf16ps} per ciclo del contatore \code{rdtsc} (che va a 4,70 GHz). Avremmo dovuto accorgercene prima: 1,2 TFLOP/s per core supera il picco di 674.
+
+Il passo successivo, C4.10, ha confrontato la matmul da sola con quella di vLLM e ha trovato dove stava la differenza (§\ref{sec:c4-gemm}).
+
+\subsection{Il GEMM contro quello di vLLM (C4.10)}
+\label{sec:c4-gemm}
+\paragraph{La misura} \code{tools/dev/gemm_bench.c} (\code{make gemm-bench}) misura la sola matmul bf16 di athanor sulle sei forme del modello (q, k, v del Gated DeltaNet e z; gate e up; down; out\_proj e o\_proj; q\_proj; k\_proj e v\_proj), a 512 e 4096 righe, con i pesi impacchettati. \code{tools/dev/gemm_bench_vllm.py} fa le stesse forme con la funzione di vLLM, \code{create_onednn_mm} e \code{onednn_mm}, cioè oneDNN. Con 8 thread, a macchina libera: \textbf{oneDNN 4,6--4,8 TFLOP/s, le tile 16×16 di athanor 3,5--3,95}. Con un thread: 0,64 contro 0,57.
+
+\paragraph{Che cosa fa oneDNN} Con \code{ONEDNN_VERBOSE=1} oneDNN stampa il kernel che sceglie: \code{brg_matmul:avx512_core_bf16}, i pesi nel formato \code{BA16a64b2a}, cioè pannelli di 64 uscite a coppie di \(k\), e \(x\) nel formato \code{ab}, cioè così com'è in memoria.
+
+\paragraph{Il blocco 6×64} athanor ora fa lo stesso nei prompt da 256 righe in su (\code{block_rv}, \code{plan_blocks}, \code{blocks_task} in \code{matmul.c}). Un blocco tiene 6 righe di \(x\) per 64 uscite in 24 registri accumulatori: 6 righe × 4 registri da 16 uscite (figura~\ref{fig:blocco}). Per ogni coppia di \(k\):
+\begin{enumerate}
+  \item carica 4 vettori di pesi: la coppia \(k\) delle 64 uscite, da 4 pannelli consecutivi del layout impacchettato (§\ref{sec:packed});
+  \item per ognuna delle 6 righe legge la coppia \((x_k, x_{k+1})\) direttamente da \(x\), dove sono 4 byte consecutivi, e la ripete su 16 lane;
+  \item fa 24 \code{vdpbf16ps}, una per accumulatore.
+\end{enumerate}
+Sono \textbf{10 caricamenti ogni 24 istruzioni di calcolo}; la tile 16×16 ne fa \textbf{17 ogni 16} (un pannello e 16 broadcast).
+
+\ricorda{ric:reuse}{In un blocco di registri ogni caricamento di pesi serve tutte le righe del blocco, e ogni caricamento di \(x\) tutte le sue uscite: più il blocco è largo e alto, meno caricamenti per istruzione di calcolo.}
+
+\paragraph{Perché aiuta, in parole semplici} Due ragioni.
+
+\emph{Meno caricamenti per istruzione.} Un core lancia al massimo 2 \code{vdpbf16ps} per ciclo, e ogni istruzione ha bisogno dei suoi operandi: un vettore di pesi e un valore di \(x\), che arrivano dalla cache con istruzioni di caricamento (\R{ric:super}). Con la tile 16×16 ogni istruzione di calcolo si porta dietro più di un caricamento, quindi per tenere 2 \code{vdpbf16ps} per ciclo ne servono più di 2 per ciclo: le unità di caricamento rischiano di diventare un secondo limite accanto alle pipe di calcolo. Con il blocco 6×64 basta meno di mezzo caricamento per istruzione. È il conto del riuso (\R{ric:reuse}), fatto per istruzione invece che per moltiplicazione.
+
+\emph{\(x\) non si impacchetta più.} Le tile volevano \(x\) intrecciata a 16 righe: prima delle tile, ogni matmul di un prompt leggeva tutta \(x\) e la riscriveva in quel formato nello scratch (a 4096 token, a fine C3, 53 ms per chiamata del forward), e poi le tile la rileggevano. Il blocco legge le righe una volta sola, dove sono.
+
+Quanto valga ciascuna delle due non l'abbiamo misurato separatamente. Un indizio: nel microbenchmark del C4.5, su un core e con \(x\) già impacchettata, una forma con meno caricamenti per istruzione (2 pannelli × 8 righe) non era più veloce della 16×16. Su un core, quindi, il guadagno viene probabilmente più dall'impacchettamento risparmiato.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=keyw!20] (0,0.45) rectangle (1.6,0.7);
+  \node[anchor=south] at (0.8,0.75) {1 pannello: 16 uscite};
+  \foreach \l in {0,...,15} {
+    \draw[fill=accent!12] (0,-\l*0.2) rectangle (1.6,-\l*0.2-0.17);
+    \draw[fill=yellow!45] (-0.5,-\l*0.2) rectangle (-0.2,-\l*0.2-0.17);
+  }
+  \node[anchor=east,align=right] at (-0.6,-1.55) {16 righe di \(x\)\\impacchettata};
+  \node[anchor=north,align=center] at (0.6,-3.3) {tile 16×16 (fino a C4.9)\\16 accumulatori\\17 caricamenti ogni 16 \code{vdpbf16ps}};
+  \begin{scope}[xshift=6.3cm]
+    \foreach \v in {0,...,3} \draw[fill=keyw!20] (\v*1.25,0.45) rectangle ++(1.15,0.25);
+    \node[anchor=south] at (2.45,0.75) {4 pannelli: 64 uscite};
+    \foreach \r in {0,...,5} {
+      \draw[fill=yellow!45] (-0.5,-\r*0.5) rectangle (-0.2,-\r*0.5-0.42);
+      \foreach \v in {0,...,3} \draw[fill=cc!20] (\v*1.25,-\r*0.5) rectangle ++(1.15,-0.42);
+    }
+    \node[anchor=east,align=right] at (-0.6,-1.3) {6 righe di \(x\)\\lette sul posto};
+    \node[anchor=north,align=center] at (2.45,-3.3) {blocco 6×64 (C4.10, come oneDNN)\\24 accumulatori\\10 caricamenti ogni 24 \code{vdpbf16ps}};
+  \end{scope}
+\end{tikzpicture}
+\caption{Le due forme del kernel della matmul nei prompt. Ogni rettangolo verde o azzurro è un registro accumulatore da 16 uscite; in alto i vettori di pesi caricati per ogni coppia di \(k\), a sinistra i valori di \(x\) ripetuti su 16 lane.}
+\label{fig:blocco}
+\end{figure}
+
+\paragraph{I bit e le soglie} Ogni uscita resta una catena sulle coppie di \(k\) in ordine; con \(K\) dispari l'ultima coppia è \((x_{K-1}, 0)\), come in \code{dot_pairs}: gli stessi bit. Sotto le 256 righe restano le tile 16×16: a 128 righe il blocco legge ogni peso dalla memoria una volta per chiamata e andava il 5\% più piano, anche con il prefetch del blocco successivo. La dimensione dei gruppi di righe (da 128 KB a 1 MB) e il numero di task per thread (da 4 a 32) hanno cambiato poco.
+
+\paragraph{Il kernel da solo} Su un core 0,63 TFLOP/s, contro 0,57 delle tile e 0,64 di oneDNN. Sulle sei forme, con 8 thread: a 512 righe da 4,38 a 4,05 ms, a 4096 righe da 34,1 a 30,3 ms; oneDNN 3,54 e 30,1.
+
+\paragraph{Il resto: il risveglio del pool} A 512 righe la differenza rimasta era il risveglio dei worker a ogni run del pool, che passa dal kernel (\R{ric:atomic}). Con \code{ath_pool_spin} i worker, finita una run, aspettano la successiva girando attivi fino a 200 µs invece di addormentarsi: le sei forme scendono a 3,62 ms. Due dettagli contano:
+\begin{itemize}
+  \item \textbf{senza mutex}: \code{gen} e \code{pending} sono atomici, e un worker legge gli argomenti della run dopo una lettura \emph{acquire} di \code{gen}. Una prima versione prendeva il mutex dopo l'attesa attiva: i 7 worker si mettevano in coda, e le norme di un prompt di 128 token impiegavano 25 ms invece di 2,4;
+  \item \textbf{solo nei prompt lunghi}: nel decode l'attesa attiva costa circa il 12\%, come aveva trovato lo step C3 (\R{ric:power}), e a 128 token un core preso da un altro processo bloccava le run (da 1190 a 2260 token/s tra una run e l'altra). Per questo \code{ath_model_forward} accende l'attesa attiva solo per chiamate di almeno 256 token, e la spegne alla fine.
+\end{itemize}
+
+\paragraph{L'effetto} In A/B: \code{pp512} +8\%, \code{pp4096} +8,5\%; \code{pp128} e decode invariati.
+
+\section{L'esponenziale con i bit di glibc}
+\label{sec:exp}
+Dopo i primi kernel AVX-512 il profilo del prefill a 8192 token (21,1 s) aveva:
+\begin{itemize}
+  \item 6,7 s nella convoluzione, su un thread, con una \code{expf} di libm per ogni SiLU;
+  \item 2,7 s nelle op per elementi.
+\end{itemize}
+La \code{expf} di libm è una chiamata scalare. Una versione vettoriale qualunque cambierebbe i bit; ne serviva una con \emph{gli stessi} bit. L'algoritmo lavora direttamente sui bit dei double.
+
+\ricorda{ric:bits}{Sommare \(n \ll 52\) ai bit di un double lo moltiplica per \(2^n\); sommare \(1{,}5\cdot2^{52}\) arrotonda a intero e lascia l'intero nei bit bassi.}
+
+\paragraph{L'algoritmo} \code{ops_expf} è la \code{expf} di glibc (\code{e_expf.c}, variante \code{__expf_fma}) con le stesse costanti, lette dal disassemblato della libm. L'idea: \(e^x = 2^{z/32}\) con \(z = x\cdot 32/\ln 2\); si scrive \(z = k + r\) con \(k\) intero e \(|r|\le 1/2\), e allora \(e^x = 2^{k/32}\cdot 2^{r/32}\). In double:
+\begin{align*}
+ k_{ds} &= \mathrm{fma}(x,\ 32/\!\ln 2,\ 1{,}5\cdot 2^{52}) && \text{l'intero } k \text{ finisce nei bit bassi (\R{ric:bits}, punto 2)}\\
+ r &= \mathrm{fma}(32/\!\ln 2,\ x,\ -(k_{ds} - 1{,}5\cdot 2^{52})) && r = z - k\\
+ s &= T[k \bmod 32] + (k \ll 47) && 2^{k/32}\text{: valore della tabella più l'esponente}\\
+ y &= \mathrm{fma}\bigl(\mathrm{fma}(r, C_0, C_1),\ r^2,\ \mathrm{fma}(r, C_2, 1)\bigr)\cdot s && \text{poi arrotondato a fp32}
+\end{align*}
+\begin{itemize}
+  \item \textbf{La tabella}: ha 32 valori \(2^{i/32}\), a cui è già stato sottratto \(i \ll 47\) nel campo esponente. Sommando \(k \ll 47 = (\lfloor k/32\rfloor \ll 52) + ((k \bmod 32) \ll 47)\), la parte \((k \bmod 32) \ll 47\) annulla quella sottrazione e \(\lfloor k/32\rfloor\) entra nell'esponente: moltiplica per \(2^{\lfloor k/32\rfloor}\) (\R{ric:bits}, punto 1).
+  \item \textbf{I casi speciali}: si riconoscono dai 12 bit alti di \(|x|\) (\(\ge\) \code{0x42b}, cioè \(|x|\ge 88\)) e sono quelli di glibc: \(-\infty \to 0\), NaN e \(+\infty \to x+x\), overflow a \(\infty\), underflow a 0 o al subnormale minimo \(2^{-149}\).
+\end{itemize}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Passo & Valore per \(x = 1\) & Commento \\
+\midrule
+\(z = x\cdot 32/\ln 2\) & 46,16624 & \\
+\(k\), con lo shift & 46 \(= 1\cdot 32 + 14\) & indice 14 della tabella, esponente +1 \\
+\(r = z - k\) & 0,16624 & \\
+\(s = T[14] + (46 \ll 47)\) & \(2^{14/32}\cdot 2^1 = 2{,}708511\) & nessuna moltiplicazione \\
+polinomio \(\approx 2^{r/32}\) & 1,003607 & \\
+\(y = s\cdot\text{polinomio}\) & 2,718282 & \(e = 2{,}7182818\ldots\) \\
+\bottomrule
+\end{tabular}
+\caption{\code{ops_expf(1)} passo per passo.}
+\label{tab:expf}
+\end{table}
+
+\ricorda{ric:fma}{Una FMA è un'operazione IEEE con un solo arrotondamento: il suo risultato è unico, come quello di una somma.}
+\paragraph{Perché i bit non dipendono dalla macchina}
+Ogni passo del percorso principale è un'operazione IEEE arrotondata correttamente: FMA, moltiplicazione, sottrazione in double e conversione finale. Il risultato quindi non dipende dalla larghezza del vettore. La versione scalare usa la FMA hardware se c'è e la \code{fma()} di C altrimenti, che è arrotondata correttamente: stessi bit. Verifica esaustiva: \code{ops_expf} coincide con la libm su tutti i \(2^{32}\) input con entrambe le FMA, e \code{ops_expf16} coincide con \code{ops_expf}.
+
+\ricorda{ric:perm}{\code{vpermt2q} cerca in una tabella di 16 double, tenuta in due registri, per 8 lane in un'istruzione.}
+
+\paragraph{La versione a 16 lane} \code{ops_expf16}:
+\begin{enumerate}
+  \item converte i 16 float in due vettori di 8 double (\code{vcvtps2pd});
+  \item esegue le stesse FMA su \code{zmm} in double;
+  \item cerca nella tabella con le due \code{vpermt2q} e il blend (\R{ric:perm});
+  \item riconverte con \code{vcvtpd2ps};
+  \item passa alla funzione scalare solo le lane speciali, che sono rare.
+\end{enumerate}
+La usano softmax, SiLU (SwiGLU, convoluzione, norma con gate), sigmoide e i gate del GDN.
+
+\section{L'attention}
+\label{sec:attn}
+
+\subsection{Il riferimento}
+Per ogni coppia (query, testa), \code{attend()} fa due passate sulle chiavi visibili, tutto in fp32:
+\begin{enumerate}
+  \item il punteggio più grande \(\max_j s_j\), con \(s_j = \mathit{scale}\cdot\sum_i q_i k_{j,i}\) sommato in ordine di \(i\);
+  \item il punteggio di nuovo, poi \(e_j = \exp(s_j - \max)\), \(\mathit{sum} \mathrel{+}= e_j\) e \(\mathit{acc} \mathrel{+}= e_j v_j\) in ordine di \(j\); alla fine \(\mathit{acc}/\mathit{sum}\).
+\end{enumerate}
+Sottrarre il massimo non cambia la softmax, perché si semplifica nel rapporto, ma tiene l'esponenziale lontano dall'overflow: in fp32 già \(\exp(89)\) è infinito. Prima di C2 l'attention a 8192 token costava circa 70 s nel prefill; prima di C3 costava 27 ms per token nel decode a 8192 token di contesto.
+
+\subsection{Prefill: 16 query per registro}
+\label{sec:attn-prefill}
+\ricorda{ric:reg}{Una lane per risultato: qui le 16 lane di un registro sono 16 query diverse della stessa testa.}
+I task sono quelli di C1 (una testa per 16 query), ma ora le 16 query stanno nelle lane di un registro.
+\begin{itemize}
+  \item \textbf{Le chiavi}, una volta per chiamata, diventano tile fp32 \([\text{testa KV}][\text{tile di 16 chiavi}][d][16]\): il valore della dimensione \(i\) delle 16 chiavi è una cache line.
+  \item \textbf{I valori} diventano righe fp32 per testa KV.
+\end{itemize}
+
+\paragraph{Punteggi (\code{score_tile})} 16 registri accumulatori, uno per chiave \(jj\) della tile; la lane \(l\) è la query \(l\). Per ogni \(i\) si carica il vettore delle 16 query alla dimensione \(i\) e si somma il prodotto per il broadcast di \(k_{jj,i}\). Sono 256 punteggi per tile, ognuno una catena in ordine di \(i\): la stessa forma della tile della matmul (\R{ric:reuse}). Poi si moltiplica per la scala e si conserva tutto in un buffer \([S][16]\) \emph{del thread} (\code{ath_pool_self}): 512 KiB a 8192 token, che stanno in L2.
+
+\ricorda{ric:mask}{Un confronto vettoriale scrive una maschera, un bit per lane; \code{vblendmps} sceglie lane per lane tra due registri.}
+
+\paragraph{Massimo e maschera causale} \code{if (s > max) max = s} diventa un confronto con maschera e un blend (\R{ric:mask}), esattamente la stessa scelta lane per lane. La maschera causale è una maschera da 16 bit: la chiave \(j\) la vedono solo le lane \(l\) con \(j \le \mathit{first}+l\), dove \(\mathit{first}\) è l'ultima chiave visibile alla query della lane 0, e le lane oltre l'ultima query non vedono nulla. Esempio: con \(\mathit{first} = 100\), la chiave 103 la vedono le lane 3--15, cioè \code{0xffff << 3}.
+
+\paragraph{Seconda passata, a blocchi di 256 chiavi}
+\ricorda{ric:order}{La somma non si riassocia: \(\mathit{sum}\) e \(\mathit{acc}\) restano catene nell'ordine delle chiavi, una per lane.}
+\begin{enumerate}
+  \item \(e = \)\code{ops_expf16}\((s - \max)\) con maschera; il risultato prende il posto del punteggio nel buffer;
+  \item \(\mathit{sum} \mathrel{+}= e\) per lane, una catena in ordine di chiave;
+  \item per ogni query, \code{pv_lane} tiene \(\mathit{acc}\) in 16 registri (\(d_v = 256\)) e per ogni chiave fa un broadcast di \(e\) e 16 caricamenti di \(v\), con moltiplicazione e somma. Dal C4 lo fa 4 query alla volta (§\ref{sec:c4-attn}).
+\end{enumerate}
+La divisione finale \code{vdivps} è arrotondata correttamente come quella scalare.
+
+\paragraph{Punteggi conservati (C2.6)} Il riferimento ricalcola i punteggi nella seconda passata per non usare memoria. Il percorso veloce li conserva: è lo stesso calcolo, quindi gli stessi bit, e si risparmia metà dei prodotti \(q\cdot k\). Insieme all'esponenziale vettoriale l'attention a 8192 token è scesa da 2,25 a 1,7 s.
+
+\subsection{Prefill: i valori 4 query alla volta (C4.8)}
+\label{sec:c4-attn}
+A fine C3 l'attention di un prompt di 4096 token costava 426 ms, circa 1 TFLOP/s, il 40\% del picco fp32 degli 8 core. Un conteggio dei cicli per passata (\code{rdtsc} attorno a ogni fase, codice temporaneo) ha detto dove: i valori pesati il 70\% dei cicli, i punteggi il 25\%, l'esponenziale il 4\%; la conversione di chiavi e valori in fp32 in tutto 7 ms.
+
+\ricorda{ric:cache}{La L2 dà alla L1 64 byte per ciclo: un dato riletto da ogni query costa banda della L2, non calcolo.}
+
+\paragraph{Il perché} \code{pv_lane} lavora una query alla volta: per ogni chiave carica i 256 valori (16 registri) e li somma nell'accumulatore di quella query. Un blocco di 256 chiavi è di 256 KiB di valori, che stanno in L2 ma non in L1, e ognuna delle 16 query del task li rilegge: 4 MiB dalla L2 per blocco. È circa il doppio di quello che la L2 riesce a dare nel tempo dei calcoli (stima con 64 byte per ciclo): il limite era la banda della L2, non le pipe.
+
+\paragraph{\texorpdfstring{\code{pv_block4}}{pv\_block4}} Quattro query insieme, 64 dimensioni alla volta: 16 accumulatori, 4 query × 4 registri. Per ogni chiave si caricano 4 registri di valori, si fa il broadcast dei 4 \(e\), e si fanno 16 moltiplicazioni e 16 somme: ogni valore letto serve 4 query, e il traffico dalla L2 scende di 4 volte. La maschera causale si gestisce senza toccare l'ordine: la query \(l_0\) del gruppo vede meno chiavi delle altre, quindi le chiavi fino alla sua ultima si fanno in blocco per tutte e 4, e le chiavi in più delle query \(l_0{+}1 \dots l_0{+}3\), la diagonale, si fanno una query alla volta (figura~\ref{fig:pv4}). Ogni accumulatore somma le sue chiavi in ordine, quindi i bit sono quelli di \code{attend()}.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.4cm,y=0.42cm]
+  \foreach \q in {0,...,3} {
+    \pgfmathtruncatemacro{\e}{12+\q}
+    \fill[accent!25] (0,-\q) rectangle (12,-\q-0.8);
+    \ifnum\q>0 \fill[cd!45] (12,-\q) rectangle (\e,-\q-0.8); \fi
+    \draw (0,-\q) rectangle (\e,-\q-0.8);
+    \node[anchor=east] at (-0.2,-\q-0.4) {query \(l_0{+}\q\)};
+  }
+  \node[anchor=south] at (6,0.1) {chiavi viste da tutte e 4: in blocco};
+  \node[anchor=west,cd!80!black,align=left] at (15.4,-1.8) {diagonale causale:\\una query alla volta};
+  \begin{scope}[yshift=-2.4cm]
+    \foreach \c in {0,...,3} \draw[fill=yellow!30] (\c*2.2,0) rectangle ++(2,-0.8);
+    \node[anchor=south] at (4.3,0.05) {\(v_j\): 64 dimensioni, 4 registri};
+    \foreach \q in {0,...,3} \foreach \c in {0,...,3} \draw[fill=cc!18] (\c*2.2,-1.6-\q*0.95) rectangle ++(2,-0.8);
+    \foreach \q in {0,...,3} \node[anchor=east] at (-0.2,-2.0-\q*0.95) {acc query \(l_0{+}\q\)};
+    \draw[-{Latex[length=1.5mm]},keyw] (9.0,-0.4) -- (9.6,-0.4) -- (9.6,-4.7) -- (8.9,-4.7);
+    \node[anchor=west,keyw,align=left] at (9.8,-2.6) {ogni \(v_j\) caricato\\serve 4 query:\\16 accumulatori};
+  \end{scope}
+\end{tikzpicture}
+\caption{I valori pesati in \code{pv_block4}. Sopra: le chiavi di 4 query consecutive con la maschera causale. Sotto: per ogni chiave \(j\), un caricamento di 64 dimensioni di \(v_j\) aggiorna 4 accumulatori, uno per query.}
+\label{fig:pv4}
+\end{figure}
+
+\paragraph{Un tranello del compilatore} La prima versione andava \emph{più piano} di prima: 481 ms. GCC con \code{-O2} non srotolava i cicli sulle 4 query e sui 4 registri, e teneva i 16 accumulatori in memoria. Con \code{_Pragma("GCC unroll 4")} restano nei registri.
+
+\paragraph{L'effetto} A 4096 token l'attention passa da 417 a 250 ms (A/B), circa +9\% su \code{pp4096}. I 4,1\(\cdot10^{11}\) flop dell'attention a 4096 token corrono ora a circa 1,65 TFLOP/s, due terzi del picco fp32 degli 8 core: andare oltre con gli stessi bit è difficile, perché punteggi e valori restano moltiplicazioni e somme fp32 separate (\R{ric:fma}). Per questo il passo successivo ha cambiato l'ordine (§\ref{sec:c4-attn-bf16}).
+
+\subsection{L'attention nell'ordine del prodotto scalare bf16 (C4.11)}
+\label{sec:c4-attn-bf16}
+\ricorda{ric:order}{Ogni ordine dei termini di una somma dà i suoi bit: cambiare ordine è una modifica dei numeri, da decidere e misurare.}
+\paragraph{La decisione} Fino al C4.8 l'attention sommava in fp32, nell'ordine del riferimento: moltiplicazioni e somme separate, al ritmo fp32. Il 18 dicembre il maintainer ha deciso, sotto l'invariante~6, di portarla nell'ordine che la matmul usa dal C2 (§\ref{sec:bf16}), per usare \code{VDPBF16PS} anche qui. Il motivo: l'attention di un prompt va al doppio del ritmo.
+
+\paragraph{Il nuovo riferimento} Quando \(q\), \(k\) e \(v\) sono bf16:
+\begin{itemize}
+  \item \textbf{il punteggio} somma le dimensioni a coppie, nell'ordine di \code{VDPBF16PS} (\code{ops_dot_pairs});
+  \item \textbf{i valori pesati} arrotondano ogni \(e\) a bf16 e sommano le chiavi a coppie \((2m, 2m{+}1)\), contate dalla chiave 0 (\code{ops_dp_pair});
+  \item \textbf{il massimo, l'esponenziale e la somma degli \(e\)} restano in fp32, nell'ordine delle chiavi.
+\end{itemize}
+L'emulazione del prodotto scalare bf16 è passata da \code{matmul.c} a \code{simd.{h,c}}, perché ora la usano due op.
+
+\paragraph{I percorsi veloci}
+\begin{itemize}
+  \item \textbf{Prompt, punteggi}: le lane sono 16 query, i registri 16 chiavi, una \code{vdpbf16ps} per chiave e coppia di dimensioni; le chiavi si impacchettano a coppie una volta per chiamata.
+  \item \textbf{Prompt, valori}: gli \(e\) si calcolano in fp32 come prima, ma una lane che non vede una chiave riceve \(e = 0\), non \(\exp(0)\). Per ogni blocco di 256 chiavi le coppie di \(e\) si arrotondano a bf16 e si impacchettano; i valori si impacchettano a coppie di chiavi. Un gruppo di 4 query scorre tutte le coppie che vede la sua ultima query: per le altre i prodotti in più valgono zero, e sommare un prodotto nullo lascia la somma com'è (non è mai \(-0\), e \code{VDPBF16PS} azzera sotto \(2^{-126}\), quindi non è mai subnormale). La diagonale a parte del C4.8 non serve più.
+  \item \textbf{Decode}: le tre run del C3, più una che azzera gli \(e\) oltre l'ultima chiave di ogni query, fino alla fine della sua ultima coppia, e impacchetta le coppie sul posto.
+\end{itemize}
+Le coppie sono fissate dalla posizione delle chiavi, non da dove inizia una chiamata: un prompt intero, a pezzi o token per token dà ancora gli stessi bit.
+
+\paragraph{I numeri} Le misure dell'invariante~6:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Misura & prima & dopo \\
+\midrule
+KL media contro il riferimento fp32 (119 posizioni) & \(1{,}907\cdot10^{-4}\) & \(2{,}129\cdot10^{-4}\) \\
+\quad per confronto, l'implementazione bf16 di transformers & \multicolumn{2}{c}{\(5{,}005\cdot10^{-4}\)} \\
+errore massimo dei record golden dell'attention, prompt & \(9{,}82\cdot10^{-2}\) & \(9{,}35\cdot10^{-2}\) \\
+errore massimo dei record golden dell'attention, decode & \(3{,}51\cdot10^{-2}\) & \(3{,}24\cdot10^{-2}\) \\
+md5 della chat greedy (prompt di 635 token) & \code{36b52865…} & \code{9a39e093…} \\
+\bottomrule
+\end{tabular}
+\end{center}
+La KL contro il riferimento fp32 esatto sale un poco, perché ogni \(e\) arrotondato a bf16 perde bit. L'errore contro transformers scende, perché anche transformers arrotonda punteggi e probabilità a bf16; la tolleranza dei golden è 0,2. Il nuovo md5 è lo stesso con e senza \code{ATH_NO_AVX512=1}: anche i percorsi scalari seguono il nuovo ordine.
+
+\paragraph{L'effetto} In A/B, a 4096 token l'attention passa da 249 a 130 ms (\code{pp4096} +6\%). Nel decode a 4096 token di contesto l'attention di un token passa da 1,58 a 1,40 ms.
+
+\subsection{Decode: 16 chiavi per registro, tre run (C3)}
+\label{sec:attn-decode}
+\ricorda{ric:shuffle}{La trasposta in registro trasforma 16 righe caricate in 16 colonne: qui le righe sono chiavi, le colonne dimensioni.}
+Con una query sola i registri non possono contenere 16 query: contengono \textbf{16 chiavi}.
+\begin{enumerate}
+  \item Si caricano 16 righe di chiavi per 16 dimensioni (16 registri) e si traspongono: \code{r[ii]} contiene la dimensione \(i_0+ii\) delle 16 chiavi.
+  \item Si accumula \(\mathit{acc} \mathrel{+}= \mathrm{bcast}(q_{i_0+ii})\cdot r[ii]\) in ordine di \(i\). Ogni lane è il punteggio di una chiave, nella catena del riferimento.
+\end{enumerate}
+Solo questo (C3.1) porta il decode a contesto 8192 da 17,1 a 28,4 token/s.
+
+\paragraph{GQA: leggere le chiavi una volta per gruppo (C3.2)} Le 4 teste di query di un gruppo leggono le stesse chiavi e gli stessi valori. Il lavoro è diviso in tre run del pool, così che ogni testa KV si legga una volta sola (figura~\ref{fig:keys}). Da 28,4 a 30,8 token/s a contesto 8192.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\small,box/.style={draw=accent,fill=accent!6,rounded corners=2pt,align=left,inner sep=5pt,text width=4.6cm}]
+  \node[box] (a) {\textbf{1. Punteggi}\\ task = (testa KV, 256 chiavi): 64 a \(S{=}8192\)\\ una trasposta delle chiavi serve tutte le \(T\cdot G\) coppie (4 nel decode)\\ \(\to\) \code{sc[coppia][chiave]}, già scalati};
+  \node[box,right=0.5cm of a] (b) {\textbf{2. Softmax}\\ task = coppia (query, testa): 8\\ massimo con maschera su 16 lane + \code{reduce_max}\\ \(e = \exp(s-\max)\) a 16 lane\\ \(\mathit{sum}\mathrel{+}=e\): catena scalare in ordine};
+  \node[box,right=0.5cm of b] (c) {\textbf{3. Valori}\\ task = (testa KV, 16 dimensioni): 32\\ per ogni chiave: una cache line di \(v\), poi \(\mathit{acc}_p \mathrel{+}= e_p\cdot v\) per le 4 coppie\\ alla fine \(\mathit{acc}/\mathit{sum}\)};
+  \draw[-{Latex[length=2mm]},thick,accent] (a) -- (b);
+  \draw[-{Latex[length=2mm]},thick,accent] (b) -- (c);
+\end{tikzpicture}
+\caption{L'attention del decode in tre run. Il massimo si può prendere in qualunque ordine (\R{ric:order}, punto 5): cambierebbe solo il segno di uno zero, che \(s-\max\) e \(\exp\) non vedono. La somma invece resta una catena nell'ordine delle chiavi, come in \code{attend()}.}
+\label{fig:keys}
+\end{figure}
+
+\section{Gated DeltaNet, convoluzione e op per elementi}
+
+\subsection{La ricorrenza del Gated DeltaNet}
+Per ogni testa e ogni token il riferimento fa:
+\begin{align*}
+S &\leftarrow \alpha S, & u &= S^{\top} k, & \delta &= \beta\,(v - u), & S &\leftarrow S + k\,\delta^{\top}, & o &= S^{\top} q\,/\sqrt{d_k}.
+\end{align*}
+Le colonne di \(S\), una per dimensione di valore, non interagiscono mai. \code{run_cols} mette \textbf{16 colonne nelle lane} e fa tutti i token della sequenza per quel blocco. Per ogni token fa due passate sulle 128 righe del blocco:
+\begin{enumerate}
+  \item \(s_i = S_i\cdot\alpha\), lo scrive, e \(u \mathrel{+}= s_i\cdot\mathrm{bcast}(k_i)\);
+  \item \(s_i \mathrel{+}= \mathrm{bcast}(k_i)\cdot\delta\), lo scrive, e \(o \mathrel{+}= s_i\cdot\mathrm{bcast}(q_i)\).
+\end{enumerate}
+\ricorda{ric:cache}{La L1 da 48 KiB risponde in 4 cicli, la L2 in 14: un dato che si rilegge a ogni token deve stare in L1.}
+Ogni operazione è quella scalare, nell'ordine del riferimento. Il blocco di stato è di 128 righe × 64 byte, 8 KiB, e resta nella L1 da 48 KiB per tutta la sequenza: 8192 token × 2 passate leggono e riscrivono sempre le stesse 128 cache line. Ci sono \(16 \text{ teste} \times 8 \text{ blocchi} = 128\) task invece di 16. A 8192 token il GDN costava circa 0,85 s; lo step C4 lo ha diviso per tre (§\ref{sec:c4-gdn}).
+
+Resta comunque sequenziale nei token. La forma \emph{chunked}, che dentro blocchi di token riscrive la ricorrenza come piccole matmul, la usano nel prefill il riferimento di transformers e la nostra GPU dallo step 10; cambia l'ordine delle somme, e su questa CPU non conviene (§\ref{sec:resta}).
+
+\subsection{La ricorrenza: quattro blocchi su una copia privata (C4.3)}
+\label{sec:c4-gdn}
+A fine C3 la ricorrenza era il 19\% di un prompt di 512 token (54 ms) e il 18\% di uno di 4096 (429 ms), a circa 0,36 TFLOP/s.
+
+\ricorda{ric:pipe}{Una catena di somme dipendenti fa un passo ogni 2 cicli; per tenere piene le pipe servono più catene indipendenti in volo.}
+
+\paragraph{Il perché} In ogni blocco di 16 colonne, \(u = \sum_i s_i\,k_i\) e \(o = \sum_i s_i\,q_i\) sono catene di 128 somme nell'ordine di \(i\), come nel riferimento, e un task aveva un blocco solo: ogni somma aspettava la precedente. In più \(q\) e \(k\) si leggevano un elemento alla volta con \code{ld()}, che converte dal dtype del tensore.
+
+\paragraph{Che cosa fa} \code{run_cols} (\code{gdn.c}) prende 1, 2 o 4 blocchi di 16 colonne per task. Con 4 blocchi le 4 catene \(u\) e le 4 catene \(o\) sono indipendenti e si intrecciano nelle pipe; \(q\) e \(k\) si convertono una volta per token, a 16 elementi per registro (\code{ops_load16}). Ogni colonna fa ancora le operazioni del riferimento nel suo ordine.
+
+\paragraph{La sorpresa} Sul posto, cioè lavorando direttamente nello stato, 4 blocchi per task andavano molto più piano di uno. Le misure, su un prompt di 512 token, con interruttori temporanei poi tolti:
+\begin{center}\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Variante & Ricorrenza \\
+\midrule
+C2: un blocco per task & 53 ms \\
+un blocco per task, \(q\) e \(k\) convertiti in vettore & 39 ms \\
+4 blocchi per task, sul posto & 100 ms \\
+4 blocchi sul posto, le due metà di una testa mai insieme & 26 ms \\
+\textbf{4 blocchi su una copia privata del task} & \textbf{17 ms} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\ricorda{ric:assoc}{La L1 ha 64 set da 12 vie: righe da 256 byte ogni 512 cadono in metà dei set, 16 linee per set, e si sfrattano a vicenda.}
+\ricorda{ric:coher}{Due core che scrivono linee vicine possono rallentarsi a vicenda attraverso la coerenza delle cache, anche se non condividono dati.}
+Due effetti, probabilmente: le righe del task (256 byte ogni 512) affollano metà dei set della L1, e due core che scrivono le due metà delle stesse righe si disturbano. I contatori hardware non li abbiamo letti; la copia privata li toglie entrambi, ed è la variante più veloce.
+
+\paragraph{La copia privata} All'inizio della chiamata il task copia le sue righe dello stato in un buffer contiguo sul proprio stack, 128 righe × 64 colonne in fp32, 32 KiB; lavora lì su tutti i token; alla fine le riscrive nello stato (figura~\ref{fig:gdn4}). La copia costa due passate sullo stato per chiamata, niente rispetto a centinaia di token. Si usa nei prompt, con almeno 8 token e \(d_k \le 128\). Il decode tiene i task di un blocco sul posto, come in C2: con un token solo, la copia raddoppierebbe il traffico sullo stato.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \fill[cb!30] (0,0) rectangle (2,-3.2);
+  \fill[cc!30] (2,0) rectangle (4,-3.2);
+  \foreach \c in {0.5,1,1.5,2.5,3,3.5} \draw[gray!60] (\c,0) -- (\c,-3.2);
+  \draw (0,0) rectangle (4,-3.2); \draw[thick] (2,0) -- (2,-3.2);
+  \node[anchor=south] at (1,0.05) {task A: colonne 0--63};
+  \node[anchor=south] at (3,0.05) {task B: 64--127};
+  \node[anchor=east,align=right] at (-0.15,-1.6) {stato di una testa\\128 × 128 fp32\\righe da 512 B};
+  \draw[decorate,decoration={brace,amplitude=3pt,mirror}] (0,-3.3) -- (2,-3.3) node[midway,below=4pt,align=center] {4 blocchi da 16 colonne:\\4 catene \(u\) e 4 catene \(o\)};
+  \fill[cb!30] (6.2,0) rectangle (8.2,-3.2);
+  \foreach \c in {6.7,7.2,7.7} \draw[gray!60] (\c,0) -- (\c,-3.2);
+  \draw (6.2,0) rectangle (8.2,-3.2);
+  \node[anchor=west,align=left] at (8.35,-1.6) {128 righe × 256 B\\contigue: 32 KiB,\\tutti i 64 set della L1};
+  \draw[-{Latex[length=1.6mm]},thick,keyw] (1.0,0.45) .. controls (2.6,1.35) and (5.6,1.35) .. (7.2,0.08);
+  \node[keyw] at (4.2,1.28) {all'inizio copia, alla fine riscrive};
+  \node[anchor=north] at (7.2,-3.3) {copia privata del task A};
+\end{tikzpicture}
+\caption{La ricorrenza di un prompt nel C4: ogni task lavora su 64 colonne dello stato, copiate in un buffer contiguo per tutta la chiamata.}
+\label{fig:gdn4}
+\end{figure}
+
+\paragraph{L'effetto} In A/B: la ricorrenza di un prompt di 512 token da 54 a 17 ms, di uno di 4096 da 429 a 142 ms; il prefill +14\% in entrambi. Il test \code{gdn_fast_same_bits} ha forme nuove per ogni variante: \(d_k\) non multiplo di 16, sul posto e sulla copia, 4 blocchi per task, \(d_k\) troppo grande per la copia, \(q\) e \(k\) in bf16 e fp32.
+
+\subsection{La convoluzione}
+\ricorda{ric:float}{Il segno di un float è il bit 31: invertirlo con uno XOR dà esattamente \(-x\), anche per zeri e NaN.}
+La convoluzione è causale, per canale, con 4 tap e SiLU. \code{conv_cols16} tiene 16 canali per registro, con i 4 tap dei pesi in 4 registri raccolti una volta. Per ogni token somma i tap in ordine (moltiplicazione e somma), poi applica SiLU, \(x/(1+e^{-x})\). Il segno si inverte con uno XOR sul bit di segno, come fa la negazione scalare, poi vengono \code{ops_expf16} e la divisione. Alla fine aggiorna lo stato degli ultimi 3 input. I blocchi di canali girano sul pool. Da 6,7 s su un thread a 0,25 s, a 8192 token.
+
+\paragraph{Per token invece che per canale (C4.6)} Un task di 16 canali percorreva tutto il prompt leggendo 32 byte da ogni riga di 6144 canali, cioè ogni 12 KiB: un accesso sparso, che il prefetcher segue male. Ma un'uscita della convoluzione dipende solo dagli ingressi, mai da altre uscite, quindi il prompt si può dividere per token. \code{conv_rows16} prende un intervallo di token e lo fa per righe intere, lette e scritte in sequenza. I pesi si convertono una volta per chiamata in fp32 \([K][C]\), sullo stack del chiamante (al massimo 32\,768 valori, 128 KiB); lo stato si scrive dopo la run, quando nessuna uscita ha più bisogno di quello vecchio. Il decode, con un token, tiene i task per canali. A 4096 token: da 90 a 54 ms.
+
+
+\subsection{Norme e attivazioni}
+\label{sec:norm}
+Le norme calcolano la statistica \(\sum x^2\) con una catena per riga, quella del riferimento (\R{ric:order}), e poi applicano la scala 16 elementi per registro con le stesse operazioni nello stesso ordine, per esempio \(x\cdot \mathit{inv}\cdot(\mathit{off}+w)\). Due dettagli contano per i bit:
+\begin{itemize}
+  \item \textbf{La norma con gate} arrotonda a bf16 un valore intermedio come il riferimento. Lo fa in vettore, con l'aritmetica intera sui bit: si aggiungono \code{0x7fff} più il bit meno significativo della metà alta e si tengono i 16 bit alti (round to nearest even), con i NaN mandati a \code{0x7fc0}.
+  \item \textbf{Gli store in bf16} (\code{ops_store_bf16}) arrotondano così e impacchettano da 32 a 16 bit con \code{vpmovdw}.
+\end{itemize}
+\ricorda{ric:float}{bf16 = i 16 bit alti di un fp32; RNE: a parità di distanza vince il valore con l'ultimo bit pari.}
+\textbf{Esempio.} \code{0x3F808000} (1,00390625) sta esattamente a metà tra i bf16 \code{0x3F80} (1,0) e \code{0x3F81} (1,0078125). L'ultimo bit della metà alta è 0, quindi si somma \code{0x7FFF}: \code{0x3F80FFFF}, e la metà alta resta \code{0x3F80}, il pari. Con \code{0x3F818000} l'ultimo bit è 1, si somma \code{0x8000}: \code{0x3F820000}, cioè \code{0x3F82}, di nuovo il pari. Un valore anche di poco sopra la metà supera la soglia e arrotonda in su, come deve.
+
+SwiGLU, sigmoid-mul e somma residua sono lo stesso schema, 16 elementi per registro.
+
+\paragraph{La statistica di 16 righe insieme (C4.7)} La somma dei quadrati è una catena per riga, nell'ordine del riferimento: una riga da sola aspetta ogni somma, circa 5 cicli per elemento a giudicare dal profilo. \code{inv_rms16} (\code{norm.c}) mette 16 righe nelle 16 lane: per ogni gruppo di 16 elementi carica 16 righe e le traspone in registro (\code{ops_transpose16}, \R{ric:shuffle}), così che la lane \(l\) sommi i quadrati della riga \(l\) nel suo ordine. Le 16 catene avanzano insieme. Radice e divisione sono arrotondate correttamente sia in scalare sia in vettore, quindi i bit sono quelli di \code{inv_rms}. Norme a 4096 token da 100 a 76 ms, a 512 da 9,8 a 5,9 ms.
+
+\subsection{q, k e v senza copie (C4.7)}
+\label{sec:c4-qkv}
+Il riferimento calcola \code{in_proj_qkv} come una matmul sola da 6144 uscite, fa la convoluzione su tutti i 6144 canali e poi divide il risultato in \(q\), \(k\) e \(v\). Le op di athanor prendono solo tensori contigui, quindi la divisione erano tre copie di colonne. A 4096 token, insieme a quelle di query e gate dell'attention, quelle copie spostavano circa 2,2 GB per prompt a circa 45 GB/s: 49 ms, misurati con un timer temporaneo. Metterle sul pool (C4.6) aveva tolto poco.
+
+Le copie si evitano spezzando prima, non dopo (figura~\ref{fig:qkv}):
+\begin{itemize}
+  \item le righe di \code{in_proj_qkv} per \(q\), \(k\) e \(v\) sono tre intervalli contigui del tensore, quindi tre viste senza copia (\code{qkv_part}, create da \code{mm_weights}); lo stesso per i canali della convoluzione (\code{conv_part});
+  \item tre matmul, nella stessa chiamata di \code{ath_matmul_fast_n} con z, a e b, scrivono \(q\), \(k\) e \(v\) già separati, e tre convoluzioni li completano;
+  \item lo stato della convoluzione si tiene per parti: \([K{-}1, 2048]\) per \(q\), lo stesso per \(k\), poi \([K{-}1, 2048]\) per \(v\). La dimensione è quella di prima, \([K{-}1, 6144]\); cambia solo l'ordine, interno alla famiglia.
+\end{itemize}
+Ogni uscita è la stessa somma di prima, sulle stesse righe dei pesi e sugli stessi canali. A 4096 token il resto del profilo passa da 56 a 14 ms. Resta la copia di query e gate dell'attention, intrecciati per testa in \code{q_proj}: circa 10 ms a 4096 token, stimati.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  b/.style={draw=accent,fill=accent!8,rounded corners=2pt,align=center,inner sep=3pt,minimum height=0.75cm},
+  c/.style={draw=cd,fill=cd!12,rounded corners=2pt,align=center,inner sep=3pt,minimum height=0.75cm}]
+  \node[font=\scriptsize\bfseries,anchor=west] at (-0.9,0.75) {prima (C3)};
+  \node[b] (x1) at (0,0) {\(x_n\)};
+  \node[b,right=0.35cm of x1] (m1) {matmul\\6144 uscite};
+  \node[b,right=0.35cm of m1] (cv1) {conv\\6144 canali};
+  \node[c,right=0.35cm of cv1] (cp1) {3 copie\\di colonne};
+  \node[b,right=0.35cm of cp1] (o1) {\(q\), \(k\), \(v\)};
+  \foreach \a/\bb in {x1/m1,m1/cv1,cv1/cp1,cp1/o1} \draw[-{Latex[length=1.4mm]}] (\a) -- (\bb);
+  \node[font=\scriptsize\bfseries,anchor=west] at (-0.9,-1.05) {ora (C4)};
+  \node[b] (x2) at (0,-1.8) {\(x_n\)};
+  \node[b,right=0.35cm of x2] (m2) {3 matmul su 3 viste\\delle righe di \code{in_proj_qkv}};
+  \node[b,right=0.35cm of m2] (cv2) {3 conv, ognuna\\con la sua parte di stato};
+  \node[b,right=0.35cm of cv2] (o2) {\(q\), \(k\), \(v\)};
+  \foreach \a/\bb in {x2/m2,m2/cv2,cv2/o2} \draw[-{Latex[length=1.4mm]}] (\a) -- (\bb);
+\end{tikzpicture}
+\caption{q, k e v del Gated DeltaNet prima e dopo il C4. I conti sono gli stessi; spariscono le copie, circa 2,2 GB a ogni prompt di 4096 token.}
+\label{fig:qkv}
+\end{figure}
+
+
+\section{Da dove viene la velocità}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lllr@{}}
+\toprule
+Commit & Cambiamento & pp8192 (token/s) & Tempo \\
+\midrule
+\code{e28baf9} & fine di C1: matmul scalare a 8 uscite per thread, attention scalare & 40,6 & 202 s \\
+\code{7105e92} & tile AVX-512 per matmul, attention e GDN & 391 & 21,1 s \\
+\code{9aef2be} & tutte le op sul pool (norme, attivazioni, RoPE, conv) & 767 & 10,7 s \\
+\code{2241401} & tile con registri per riga, store vettoriali, gruppi in L2 & 850 & 9,6 s \\
+\code{71d40da} & \code{ops_expf} vettoriale, op per elementi AVX-512, punteggi conservati & 912 / \textbf{1086}\(^{*}\) & 9,0 / 7,5 s \\
+\code{7400bd7} & \code{VDPBF16PS}: il prodotto scalare bf16 & 1480 & 5,5 s \\
+\code{b41db2d} & fine di C3 (16 task per thread) & \textbf{1533} & 5,3 s \\
+\bottomrule
+\end{tabular}
+\caption{Il prefill a 8192 token, commit per commit. Le misure intermedie sono singole e prese durante il lavoro, alcune con un altro processo attivo sulla macchina. \(^{*}\)Lo stesso binario a macchina libera, in 3 run.}
+\label{tab:prefill}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lllr@{}}
+\toprule
+Commit & Cambiamento & d0 & d8192 \\
+\midrule
+\code{cc54ac6} & fine di C2 (GEMV bf16 con prefetch; attention del decode scalare) & 33,9 & 17,3 \\
+\code{a968644} & attention del decode a 16 chiavi per registro & 33,9 & 28,4 \\
+\code{fb69870} & tre run che condividono le letture di una testa KV & 34,4 & 30,8 \\
+\code{f34848c} & le matmul con lo stesso input in una run & 35,0 & 31,4 \\
+\code{b41db2d} & 16 task di matmul per thread & 35,5 & --- \\
+\bottomrule
+\end{tabular}
+\caption{Il decode (token/s), ogni passo in A/B contro il commit precedente, alternando i due binari. Nella sessione finale: 35,7 e 32,0.}
+\end{table}
+
+\paragraph{Dove andava il tempo} Il profilo del prefill a 8192 token, misurato con un timer temporaneo per op (mai committato), spiega l'ordine dei lavori:
+\begin{itemize}
+  \item \textbf{dopo \code{7105e92}} (21,1 s): convoluzione 6,7, matmul 5,4, op per elementi 2,7, attention 2,3, norme 2,9 (con gate 1,1, RMS 1,0, L2 0,7), GDN 0,8 s. Il 60\% del tempo era in op ancora su un thread solo, quindi il passo successivo era il pool, non la matmul;
+  \item \textbf{dopo \code{9aef2be}} (10,7 s): la matmul era più di metà del tempo (5,6 s);
+  \item \textbf{dopo \code{71d40da}} (circa 8 s): matmul 4,7, attention 1,7, GDN 0,85, convoluzione 0,25, il resto 0,6 s. Con il kernel della matmul all'83\% del picco fp32, l'unica leva rimasta era un'istruzione più larga: \code{VDPBF16PS}, che ha circa dimezzato il tempo della matmul.
+\end{itemize}
+\ricorda{ric:amdahl}{Se una frazione \(s\) resta seriale, il tempo con \(n\) thread è \(T(s + (1-s)/n)\).}
+La legge di Amdahl prevede bene il passo \code{9aef2be}: dei 21,1 s, 12,7 (il 60\%) erano seriali e 8,4 già paralleli. Dividendo i 12,7 su 8 thread si ottiene \(8{,}4 + 12{,}7/8 \approx 10{,}0\) s; la misura è 10,7 s.
+
+\needspace{6\baselineskip}
+\paragraph{La classifica dei guadagni}
+\begin{enumerate}
+  \item \textbf{Catene indipendenti nei registri} (\code{7105e92}, ×9,6). Il riferimento era limitato dalla latenza di una somma dopo l'altra (\R{ric:pipe}). Riempire 16 lane × 16 registri con catene indipendenti è il salto più grande, e non cambia un bit.
+  \item \textbf{Il pool per tutte le op} (\code{9aef2be}, ×2). È la legge di Amdahl (\R{ric:amdahl}): con la matmul veloce, le op rimaste su un thread erano diventate la maggior parte del tempo.
+  \item \textbf{Il prodotto scalare bf16} (\code{7400bd7}, ×1,4 sul totale). L'istruzione fa il doppio del lavoro, e per usarla abbiamo cambiato l'ordine nel riferimento, con una decisione esplicita.
+  \item \textbf{L'attention del decode vettoriale e condivisa} (C3.1 e C3.2, ×1,8 a contesto 8192): da 17,1 a 30,8 token/s.
+  \item \textbf{Il parallelismo di C1} (×1,9 sul prompt di 1298 token): la base per tutto il resto.
+  \item \textbf{Guadagni minori}, ognuno tra l'1 e il 15\%:
+  \begin{itemize}
+    \item i registri per riga e i gruppi in L2 (+11\%);
+    \item exp e op per elementi vettoriali;
+    \item le matmul unite (+2\%);
+    \item 16 task per thread (+1,5\% nel decode, +3\% nel prefill);
+    \item il prefetch della GEMV (+2\%, dopo aver recuperato il 10\% perso dalla prima versione).
+  \end{itemize}
+\end{enumerate}
+
+
+\paragraph{Lo step C4} Ogni riga è un A/B contro il commit precedente, alternando i due binari (\R{ric:measure}); i tempi sono quelli di \code{athanor bench --profile}.
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{6.4cm}@{}}
+\toprule
+Commit & Cambiamento & Effetto \\
+\midrule
+\code{b4ed658} & Gated DeltaNet: 4 blocchi di colonne per task, su una copia privata (§\ref{sec:c4-gdn}) & ricorrenza 54 \(\to\) 17 ms a 512 token, 429 \(\to\) 142 ms a 4096; prefill +14\% \\
+\code{1b8119b} & pesi impacchettati una volta, \code{ath_model_prepare} (§\ref{sec:packed}) & \code{pp128} +30\%, \code{pp512} +7\%, \code{pp4096} +5\%; decode 34,2 \(\to\) 38,0 token/s a contesto vuoto, 33,2 \(\to\) 35,2 a 4096 \\
+\code{f0e677f} & convoluzione per token; copie di colonne sul pool & a 4096 token convoluzione 90 \(\to\) 54 ms, resto 62 \(\to\) 56 ms \\
+\code{8ef8908} & attention: i valori 4 query alla volta (§\ref{sec:c4-attn}) & attention 417 \(\to\) 250 ms a 4096 token, \code{pp4096} circa +9\% \\
+\code{d7a96c7} & la statistica delle norme 16 righe alla volta & norme 100 \(\to\) 76 ms a 4096 token, 9,8 \(\to\) 5,9 ms a 512 \\
+\code{5d0cc57} & \(x\) impacchettata una volta per input; q, k, v senza copie (§\ref{sec:c4-qkv}) & \code{pp512} circa +1\%; resto 56 \(\to\) 14 ms a 4096 token \\
+\code{184934e} & il pool: i worker aspettano attivi tra le run di un prompt lungo, senza mutex & con il commit successivo: \code{pp512} +8\%, \code{pp4096} +8,5\% \\
+\code{8064adc} & matmul dei prompt da 256 righe a blocchi 6×64, \(x\) letta sul posto (§\ref{sec:c4-gemm}) & le sei forme della matmul 4,38 \(\to\) 4,05 ms a 512 righe, 34,1 \(\to\) 30,3 ms a 4096 \\
+\code{a82b05f} & attention nell'ordine del prodotto scalare bf16, invariante 6 (§\ref{sec:c4-attn-bf16}) & attention 249 \(\to\) 130 ms a 4096 token, \code{pp4096} +6\%; decode a 4096 token 1,58 \(\to\) 1,40 ms di attention per token \\
+\bottomrule
+\end{tabularx}
+\caption{Il prefill nello step C4. Fino a \code{8064adc} ogni commit ha gli stessi bit del precedente (test delle op, golden, forward e md5 della chat greedy); \code{a82b05f} cambia l'ordine delle somme dell'attention, con la KL misurata prima e dopo.}
+\label{tab:c4}
+\end{table}
+
+\section{Lo step C5: l'ultimo quarto}
+\label{sec:c5}
+A fine C4 il prefill era a circa il 70\% del suo tetto teorico: circa 4200 token/s sia a 512 sia a 4096 token, contando le matmul al ritmo bf16 degli 8 core (circa 4,9 TFLOP/s, \R{ric:super}), la ricorrenza sulle unità di moltiplicazione e la testa letta dalla memoria. Il profilo che ha guidato lo step, a macchina libera (commit \code{e3c6596}, ms per chiamata):
+\begin{itemize}
+  \item \code{pp512}, 177 ms: matmul 125, ricorrenza 17, testa 9, norme 8, elementwise 8, convoluzione 6, attention 3;
+  \item \code{pp4096}, 1459 ms: matmul 957, ricorrenza 143, attention 129, norme 86, elementwise 71, convoluzione 49, resto 14.
+\end{itemize}
+Lo step C5 ha quattro parti: la ricorrenza in una passata, la matmul nel modello, il pool quando la macchina è occupata, le fusioni. Ogni commit ha gli stessi bit del precedente: KL media \(2{,}129\cdot10^{-4}\) e md5 della chat \code{9a39e093…}, con e senza \code{ATH_NO_AVX512=1}.
+
+\subsection{La ricorrenza in una passata per token (C5.2)}
+\label{sec:c5-rec}
+\paragraph{L'idea} Nel C4 ogni token faceva due passate sulle 128 righe dello stato del task: la prima decadeva lo stato e accumulava la predizione \(u\), la seconda lo aggiornava e accumulava l'uscita \(o\). La seconda passata del token \(t\) e la prima del token \(t{+}1\) toccano le stesse righe una dopo l'altra, quindi si possono fondere: per ogni riga si calcola \(S + k_t\delta_t\), si somma il suo prodotto con \(q_t\) a \(o_t\), lo si moltiplica per \(\alpha_{t+1}\), si somma il risultato per \(k_{t+1}\) a \(u_{t+1}\), e si scrive la riga una volta sola (figura~\ref{fig:c5rec}). Il token 0 fa da solo decadimento e predizione, l'ultimo scrive solo \(S + k_t\delta_t\). Ogni elemento vede le stesse operazioni nello stesso ordine, e \(o\) e \(u\) sommano ancora le righe in ordine: gli stessi bit, con metà delle letture e delle scritture.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  p1/.style={draw=cb,fill=cb!25,minimum height=0.55cm,align=center},
+  p2/.style={draw=cc,fill=cc!25,minimum height=0.55cm,align=center}]
+  \node[anchor=east,font=\scriptsize\bfseries] at (-0.2,0) {C4};
+  \node[p1,minimum width=2.3cm,anchor=west] (a0) at (0,0) {decadimento, \(u_t\)};
+  \node[p2,minimum width=2.3cm,anchor=west] (b0) at (2.4,0) {aggiornamento, \(o_t\)};
+  \node[p1,minimum width=2.3cm,anchor=west] (a1) at (4.8,0) {decadimento, \(u_{t+1}\)};
+  \node[p2,minimum width=2.3cm,anchor=west] (b1) at (7.2,0) {aggiornamento, \(o_{t+1}\)};
+  \node[anchor=west,align=left] at (9.7,0) {2 passate per token:\\2 letture e 2 scritture per riga};
+  \node[anchor=east,font=\scriptsize\bfseries] at (-0.2,-1.0) {C5};
+  \node[p1,minimum width=1.15cm,anchor=west] (c0) at (0,-1.0) {\(u_t\)};
+  \node[draw=accent,fill=accent!12,minimum height=0.55cm,minimum width=3.45cm,anchor=west,align=center] (f1) at (1.25,-1.0) {\(o_t\) e \(u_{t+1}\) insieme};
+  \node[draw=accent,fill=accent!12,minimum height=0.55cm,minimum width=3.45cm,anchor=west,align=center] (f2) at (4.8,-1.0) {\(o_{t+1}\) e \(u_{t+2}\) insieme};
+  \node[anchor=west,align=left] at (9.7,-1.0) {1 passata per token:\\1 lettura e 1 scrittura per riga};
+\end{tikzpicture}
+\caption{La ricorrenza di un task, token dopo token. Nel C4 la passata di aggiornamento del token \(t\) e quella di decadimento del token \(t{+}1\) rileggevano le stesse righe; nel C5 sono una passata sola.}
+\label{fig:c5rec}
+\end{figure}
+
+\paragraph{Il risultato, onesto} Da sola, la passata unica ha dato poco: a 4096 token da 142 a 135 ms. Il perché l'ha detto un programma a parte: la ricorrenza da sola, su un thread, va a circa 2,3 cicli del contatore per token, riga e blocco di 16 colonne, e le sue 4 moltiplicazioni per elemento (\(\alpha s\), \(s k\), \(k\delta\), \(s q\)) chiedono almeno 2 cicli sulle due unità di moltiplicazione (\R{ric:super}). Il ciclo era già vicino al suo limite: dimezzare letture e scritture non poteva rendere molto.
+
+\paragraph{Le gate} Nel modello, però, la ricorrenza costava circa il 50\% in più. Il resto era nelle gate: la voce \emph{ricorrenza} del profilo contiene anche \(g = -\exp(a_{\log})\cdot\mathrm{softplus}(a + b_{dt})\) e \(\beta = \sigma(b)\), tre esponenziali e un logaritmo per elemento, che giravano sul thread chiamante: circa 2,6 ms per layer a 4096 token (stima). \code{ath_gdn_gates_fast} esegue il ciclo del riferimento a intervalli di token sul pool. Le due cose insieme, in A/B: ricorrenza da 142 a 120 ms a 4096 token, da 18,7 a 14,5 ms a 512.
+
+\subsection{La matmul nel modello (C5.1)}
+\label{sec:c5-mm}
+Il blocco 6×64 del C4.10 andava, da solo, al ritmo di oneDNN; nel modello meno. Tre interventi:
+\begin{itemize}
+  \item \textbf{Una run per gruppo di matmul.} Le matmul di un prompt lungo che leggono lo stesso input (q, k, v, z, a, b; gate e up) vanno in \emph{una} run del pool, con i task divisi per quantità di lavoro: un task ha più blocchi di 64 uscite di fila, e il prefetch del blocco successivo ha tempo di lavorare. Matmul di un prompt di 512 token da 137,7 a 128,8 ms, di uno di 4096 da 992 a 979 ms; 16 task per thread restano il valore migliore tra 4 e 32.
+  \item \textbf{I prompt corti} (da 8 a 255 righe): \(x\) impacchettata una volta per tutte le matmul di un input, e le loro tile in una run. Matmul di un prompt di 128 token da 37,1 a 35,2 ms.
+  \item \textbf{I pesi freddi}: \code{gemm_bench --cold} fa ruotare i pesi tra copie che occupano 256 MB, così ogni chiamata li trova fuori dalla cache, come nel modello. A 512 righe costano circa il 3\%.
+\end{itemize}
+Nel modello le matmul girano ora a circa 4,0--4,1 TFLOP/s a 512 token e 4,2 a 4096 (misurato con un browser aperto).
+
+\subsection{Il pool quando la macchina è occupata (C5.1)}
+\label{sec:c5-pool}
+\ricorda{ric:power}{Un thread che aspetta girando a vuoto occupa il core anche se non produce nulla; uno che dorme lo lascia ad altri.}
+\paragraph{Il problema} L'attesa attiva del C4.10 ha un rovescio. Il pool ha 8 thread su 8 core. Se un altro programma vuole un core, per esempio \code{yes > /dev/null}, il sistema operativo deve dividere quel core tra lui e uno dei nostri thread. Un worker che dorme lo cede subito; uno che gira a vuoto lo contende fino alla fine del suo turno, anche quando non ha niente da fare. E quando il nostro thread perde il core nel mezzo di un task, tutta la run aspetta lui: la run finisce solo quando finisce l'ultimo task (\R{ric:amdahl}). Con un core occupato da \code{yes}, l'attesa attiva pura ha portato un prompt di 512 token a 1600 token/s, contro i 2406 con i worker che dormono: un terzo in meno.
+
+\paragraph{La correzione} Un thread che gira a vuoto chiama \code{sched_yield} ogni 64 \code{pause}: se un altro processo aspetta quel core, glielo cede; se non aspetta nessuno, la chiamata torna subito. In A/B, con un core occupato, \code{pp512} da 1600 a 2463 token/s (i worker che dormono, nella stessa sessione: 2416); a macchina libera \code{pp4096} +1,5--2\%. Con la cessione l'attesa attiva conviene anche ai prompt corti, quindi ora parte dalle chiamate di 16 token: \code{pp128} +4,5\% a macchina libera, +2,5\% con un core occupato.
+
+\paragraph{Un promemoria} Un programma di prova che usciva senza liberare il pool è andato in crash alla fine: i worker erano ancora vivi mentre il processo smontava la memoria. Un pool va sempre liberato con \code{ath_pool_free} prima di uscire.
+
+\subsection{Le fusioni (C5.3)}
+\label{sec:c5-fus}
+Una fusione fa due operazioni in una passata sui dati, invece di scrivere il risultato della prima in memoria e rileggerlo per la seconda. Paga dove il dato, tra le due, uscirebbe dalla cache.
+\begin{itemize}
+  \item \textbf{Gate, up e SwiGLU} (\code{ath_matmul_swiglu_fast}). Un task calcola un blocco di uscite di gate e lo tiene arrotondato come lo arrotonderebbe la scrittura, calcola lo stesso blocco di up, lo arrotonda, e scrive \(\mathrm{silu}(gate)\cdot up\) come \code{ath_swiglu_fast}: si scrive solo \(h\). A 4096 token l'elementwise scende da 64 a 25 ms e le matmul salgono di 25; \code{pp4096} circa +2\%.
+  \item \textbf{Convoluzione e norme L2 di q e k} (\code{ath_conv_l2norm_fast}). Una passata per token: la riga della convoluzione resta in un buffer, arrotondata al dtype delle attivazioni; le sue 16 teste da 128 sono 16 righe di una trasposta 16×16, così le somme dei quadrati vanno una testa per lane, in ordine, come in \code{ath_l2norm_ref}. A 4096 token le norme scendono da 78 a 33 ms e la convoluzione sale da 52 a 68; \code{pp4096} circa +2\%.
+\end{itemize}
+\ricorda{ric:cache}{La L3 è di 96 MiB: un tensore più grande, scritto e poi riletto, torna dalla RAM.}
+\paragraph{Perché la norma L2 pagava e la somma residua no} Da sola, su dati in cache, la norma L2 di un layer costa 0,23 ms; nel modello costava circa 1,2 ms, perché \(q\) e \(k\), appena scritti dalla convoluzione, tornavano dalla RAM: a 4096 token i tensori di un layer Gated DeltaNet non stanno nella L3. La somma residua con la RMSNorm successiva, invece, lavora su un tensore 8 volte più piccolo, che resta in cache: fusa, non ha cambiato nulla (norme ed elementwise insieme 103 ms a 4096 token, prima e dopo), e l'abbiamo tolta.
+
+\paragraph{Non fatto} La gate d'uscita dell'attention (6 layer, pochi ms) e la RMSNorm con gate (circa 18 ms a 4096 token): i task della ricorrenza tengono mezza testa, la norma ne vuole una intera.
+
+La tabella~\ref{tab:c5} riassume lo step, commit per commit.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{6.6cm}@{}}
+\toprule
+Commit & Cambiamento & Effetto (ms per chiamata, salvo dove indicato) \\
+\midrule
+\code{17742f8} & la ricorrenza in una passata per token; le gate sul pool & ricorrenza 142 \(\to\) 120 a 4096 token, 18,7 \(\to\) 14,5 a 512 \\
+\code{843f39d} & i thread in attesa attiva cedono il core ogni 64 \code{pause} & con un core occupato: \code{pp512} 1600 \(\to\) 2463 token/s (worker che dormono: 2416); a macchina libera \code{pp4096} +1,5--2\% \\
+\code{40a0c76} & le matmul di un input di un prompt lungo in una run & matmul 137,7 \(\to\) 128,8 a 512 token, 992 \(\to\) 979 a 4096 \\
+\code{318e6ac} & attesa attiva dalle chiamate di 16 token & \code{pp128} +4,5\% a macchina libera, +2,5\% con un core occupato \\
+\code{c30ab45} & prompt corti: una sola impacchettatura di \(x\), una run & matmul 37,1 \(\to\) 35,2 a 128 token \\
+\code{526eece} & gate, up e SwiGLU in una passata & elementwise 64 \(\to\) 25 a 4096, matmul +25; \code{pp4096} circa +2\% \\
+\code{f706954} & la convoluzione con le norme L2 di q e k & a 4096: convoluzione 52 \(\to\) 68, norme 78 \(\to\) 33; \code{pp4096} circa +2\% \\
+\bottomrule
+\end{tabularx}
+\caption{Lo step C5, ogni commit in A/B contro il precedente, alternando i due binari. Tutti hanno gli stessi bit del precedente.}
+\label{tab:c5}
+\end{table}
+
+\section{Il confronto con llama.cpp e vLLM}
+\label{sec:confronto}
+La suite (§\ref{sec:misurare}) è stata lanciata cinque volte: a fine C3 (\emph{run1}); dopo il C4.8 (\emph{run2}), con la macchina carica (un browser attivo, carico medio intorno a 4); alla fine del C4.11 (\emph{run3}, 18 dicembre alle 18:39, athanor \code{a82b05f}), con la macchina più tranquilla; alla fine del C5 (\emph{run4} e \emph{run5}, alle 19:46 e 19:50, athanor \code{f706954}), di nuovo con la macchina in uso. I numeri vanno letti all'interno di ogni sessione: anche vLLM, che non è cambiato, a \code{pp512} ha fatto 2861, 2947 e 3078 token/s nelle tre sessioni, circa \(\pm5\%\).
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{athanor} & \multicolumn{3}{c}{llama.cpp} & \multicolumn{3}{c}{vLLM} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(l){8-10}
+Test (token/s) & run1 & run2 & run3 & run1 & run2 & run3 & run1 & run2 & run3 \\
+\midrule
+\code{pp128} & 1396 & 2210 & \textbf{2159} & 1245 & 1499 & 1574 & 2084 & 2085 & 2113 \\
+\code{pp512} & 1934 & 2632 & 3003 & 1691 & 1818 & 1772 & 2861 & 2947 & \textbf{3078} \\
+\code{pp4096} & 1791 & 2272 & \textbf{2904} & 1366 & 1505 & 1568 & 2496 & 2388 & 2617 \\
+\code{tg64@d0} & 34,3 & 34,8 & \textbf{38,3} & 36,5 & 37,5 & 37,9 & 28,2 & 32,0 & 31,8 \\
+\code{tg64@d4096} & 31,3 & 34,8 & 35,8 & 35,3 & 35,7 & \textbf{35,9} & 27,1 & 31,3 & 31,6 \\
+\bottomrule
+\end{tabular}
+\caption{La suite nelle tre sessioni; in grassetto il migliore di run3. athanor e vLLM: mediana di 3 run; llama.cpp: media (decode con 7 thread). I valori esatti di run3 per il prefill: athanor 2158,7, 3003,0 e 2904,3; llama.cpp 1574,2, 1771,5 e 1568,3; vLLM 2112,9, 3078,2 e 2617,0. In run2 il decode di athanor ha oscillato tra 30,8 e 37,6 token/s.}
+\label{tab:suite}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+\node[anchor=south west,font=\scriptsize\bfseries] at (-0.2,3.95) {prefill (token/s)};
+\fill[accent!70] (0.000,0) rectangle (0.420,2.159);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (0.210,2.189) {2159};
+\fill[cb!75] (0.420,0) rectangle (0.840,1.574);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (0.630,1.604) {1574};
+\fill[cc!70] (0.840,0) rectangle (1.260,2.113);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (1.050,2.143) {2113};
+\node[anchor=north] at (0.630,-0.05) {\texttt{pp128}};
+\fill[accent!70] (1.810,0) rectangle (2.230,3.003);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (2.020,3.033) {3003};
+\fill[cb!75] (2.230,0) rectangle (2.650,1.772);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (2.440,1.802) {1772};
+\fill[cc!70] (2.650,0) rectangle (3.070,3.078);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (2.860,3.108) {3078};
+\node[anchor=north] at (2.440,-0.05) {\texttt{pp512}};
+\fill[accent!70] (3.620,0) rectangle (4.040,2.904);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (3.830,2.934) {2904};
+\fill[cb!75] (4.040,0) rectangle (4.460,1.568);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (4.250,1.598) {1568};
+\fill[cc!70] (4.460,0) rectangle (4.880,2.617);
+\node[anchor=south,font=\tiny,rotate=90,anchor=west] at (4.670,2.647) {2617};
+\node[anchor=north] at (4.250,-0.05) {\texttt{pp4096}};
+\draw (-0.1,0) -- (4.980,0);
+\draw[gray!50] (-0.1,0.00) -- (4.980,0.00); \node[anchor=east,font=\tiny] at (-0.12,0.00) {0};
+\draw[gray!50] (-0.1,1.00) -- (4.980,1.00); \node[anchor=east,font=\tiny] at (-0.12,1.00) {1000};
+\draw[gray!50] (-0.1,2.00) -- (4.980,2.00); \node[anchor=east,font=\tiny] at (-0.12,2.00) {2000};
+\draw[gray!50] (-0.1,3.00) -- (4.980,3.00); \node[anchor=east,font=\tiny] at (-0.12,3.00) {3000};
+\node[anchor=south west,font=\scriptsize\bfseries] at (6.630,3.95) {decode (token/s)};
+\fill[accent!70] (6.830,0) rectangle (7.250,3.064);
+\node[font=\tiny,rotate=90,anchor=west] at (7.040,3.094) {38,3};
+\fill[cb!75] (7.250,0) rectangle (7.670,3.032);
+\node[font=\tiny,rotate=90,anchor=west] at (7.460,3.062) {37,9};
+\fill[cc!70] (7.670,0) rectangle (8.090,2.544);
+\node[font=\tiny,rotate=90,anchor=west] at (7.880,2.574) {31,8};
+\node[anchor=north] at (7.460,-0.05) {\texttt{tg64@d0}};
+\fill[accent!70] (8.640,0) rectangle (9.060,2.864);
+\node[font=\tiny,rotate=90,anchor=west] at (8.850,2.894) {35,8};
+\fill[cb!75] (9.060,0) rectangle (9.480,2.872);
+\node[font=\tiny,rotate=90,anchor=west] at (9.270,2.902) {35,9};
+\fill[cc!70] (9.480,0) rectangle (9.900,2.528);
+\node[font=\tiny,rotate=90,anchor=west] at (9.690,2.558) {31,6};
+\node[anchor=north] at (9.270,-0.05) {\texttt{tg64@d4096}};
+\draw (6.730,0) -- (10.000,0);
+\draw[gray!50] (6.730,0.00) -- (10.000,0.00); \node[anchor=east,font=\tiny] at (6.710,0.00) {0};
+\draw[gray!50] (6.730,0.80) -- (10.000,0.80); \node[anchor=east,font=\tiny] at (6.710,0.80) {10};
+\draw[gray!50] (6.730,1.60) -- (10.000,1.60); \node[anchor=east,font=\tiny] at (6.710,1.60) {20};
+\draw[gray!50] (6.730,2.40) -- (10.000,2.40); \node[anchor=east,font=\tiny] at (6.710,2.40) {30};
+\draw[gray!50] (6.730,3.20) -- (10.000,3.20); \node[anchor=east,font=\tiny] at (6.710,3.20) {40};
+\fill[accent!70] (0.00,-0.75) rectangle ++(0.3,-0.22); \node[anchor=west] at (0.35,-0.86) {athanor};
+\fill[cb!75] (2.20,-0.75) rectangle ++(0.3,-0.22); \node[anchor=west] at (2.55,-0.86) {llama.cpp};
+\fill[cc!70] (4.40,-0.75) rectangle ++(0.3,-0.22); \node[anchor=west] at (4.75,-0.86) {vLLM};
+\end{tikzpicture}
+\caption{run3 della suite (18 dicembre, 18:39), token/s. A sinistra il prefill, a destra il decode, su scale diverse.}
+\label{fig:run3}
+\end{figure}
+
+In una riga: \textbf{in run3 athanor è sopra vLLM a 128 token (+2,2\%) e a 4096 (+11\%), a 512 è sotto del 2,4\%, dentro la variabilità di vLLM; nel decode è alla pari con llama.cpp (38,3 contro 37,9 e 35,8 contro 35,9) e davanti a vLLM}. Rispetto a llama.cpp il prefill è avanti del 37--85\%.
+
+\paragraph{Dopo lo step C5: run4 e run5} La macchina era in uso (carico medio tra 3 e 4,8), e il prefill di 128 token di llama.cpp è stato disturbato in entrambe le sessioni (849 \(\pm\) 37 e 441 \(\pm\) 364 token/s): la sua colonna c'è solo per 512 e 4096 token.
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Test (token/s) & athanor run4 & athanor run5 & llama.cpp run5 & vLLM run4 & vLLM run5 \\
+\midrule
+\code{pp128} & 2167 & 2196 & (disturbato) & 2225 & 2115 \\
+\code{pp512} & 2859 & 2865 & 1778 & 2920 & 3062 \\
+\code{pp4096} & 3075 & 3030 & 1542 & 2606 & 2610 \\
+\code{tg64@d0} & 38,1 & 37,8 & 36,9 & 32,9 & 32,2 \\
+\code{tg64@d4096} & 35,3 & 35,3 & 35,8 & 31,5 & 31,5 \\
+\bottomrule
+\end{tabular}
+\caption{La suite alla fine dello step C5, con la macchina in uso.}
+\label{tab:suite45}
+\end{table}
+Il \code{pp512} di athanor nella suite, circa 2860, non si è riprodotto: lo stesso comando, dopo una pausa di 10 s, ha dato \code{pp128} 2206, \code{pp512} 3221 e \code{pp4096} 3037, e gli A/B dello step davano tra 3200 e 3270 a 512 token. Dentro queste sessioni: \textbf{a 4096 token athanor è avanti a vLLM del 16--18\% e fa circa il doppio di llama.cpp; a 512 i due sono dentro la variabilità di vLLM; nel decode athanor è sopra llama.cpp a contesto vuoto e alla pari a 4096 token}.
+
+\paragraph{Dove va il tempo, prima e dopo} Il profilo per operazione su un prompt di 4096 token (figura~\ref{fig:barre}) e su uno di 512 (tabella~\ref{tab:prof512}), in tre momenti: a fine C3; con il codice fino al C4.8, prima dei passi C4.10 e C4.11; alla fine del C4 (commit \code{e3c6596}, macchina libera), il profilo da cui è partito lo step C5. Lo step C5 non ha un profilo intero: i suoi effetti per operazione sono negli A/B, sotto la tabella.
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+\node[anchor=east,align=right] at (-0.1,-0.350) {fine C3\\2362 ms};
+\fill[accent!55] (0.0000,0.000) rectangle (6.8092,-0.700);
+\draw[white,line width=0.3pt] (6.8092,0.000) -- (6.8092,-0.700);
+\node at (3.4046,-0.350) {matmul 1174};
+\fill[cb!70] (6.8092,0.000) rectangle (9.2817,-0.700);
+\draw[white,line width=0.3pt] (9.2817,0.000) -- (9.2817,-0.700);
+\node at (8.0455,-0.350) {attention 426};
+\fill[cc!65] (9.2817,0.000) rectangle (11.7682,-0.700);
+\draw[white,line width=0.3pt] (11.7682,0.000) -- (11.7682,-0.700);
+\node at (10.5250,-0.350) {ricorrenza 429};
+\fill[cd!55] (11.7682,0.000) rectangle (12.3644,-0.700);
+\draw[white,line width=0.3pt] (12.3644,0.000) -- (12.3644,-0.700);
+\fill[yellow!60] (12.3644,0.000) rectangle (12.7414,-0.700);
+\draw[white,line width=0.3pt] (12.7414,0.000) -- (12.7414,-0.700);
+\fill[keyw!45] (12.7414,0.000) rectangle (13.2710,-0.700);
+\draw[white,line width=0.3pt] (13.2710,0.000) -- (13.2710,-0.700);
+\fill[gray!45] (13.2710,0.000) rectangle (13.6439,-0.700);
+\draw[white,line width=0.3pt] (13.6439,0.000) -- (13.6439,-0.700);
+\fill[ca!35] (13.6439,0.000) rectangle (13.7002,-0.700);
+\draw[white,line width=0.3pt] (13.7002,0.000) -- (13.7002,-0.700);
+\node[anchor=east,align=right] at (-0.1,-1.500) {C4\\1720 ms};
+\fill[accent!55] (0.0000,-1.150) rectangle (6.4194,-1.850);
+\draw[white,line width=0.3pt] (6.4194,-1.150) -- (6.4194,-1.850);
+\node at (3.2097,-1.500) {matmul 1107};
+\fill[cb!70] (6.4194,-1.150) rectangle (7.8764,-1.850);
+\draw[white,line width=0.3pt] (7.8764,-1.150) -- (7.8764,-1.850);
+\node at (7.1479,-1.500) {attention 251};
+\fill[cc!65] (7.8764,-1.150) rectangle (8.6896,-1.850);
+\draw[white,line width=0.3pt] (8.6896,-1.150) -- (8.6896,-1.850);
+\fill[cd!55] (8.6896,-1.150) rectangle (9.1710,-1.850);
+\draw[white,line width=0.3pt] (9.1710,-1.150) -- (9.1710,-1.850);
+\fill[yellow!60] (9.1710,-1.150) rectangle (9.5404,-1.850);
+\draw[white,line width=0.3pt] (9.5404,-1.150) -- (9.5404,-1.850);
+\fill[keyw!45] (9.5404,-1.150) rectangle (9.8438,-1.850);
+\draw[white,line width=0.3pt] (9.8438,-1.150) -- (9.8438,-1.850);
+\fill[gray!45] (9.8438,-1.150) rectangle (9.9244,-1.850);
+\draw[white,line width=0.3pt] (9.9244,-1.150) -- (9.9244,-1.850);
+\fill[ca!35] (9.9244,-1.150) rectangle (9.9772,-1.850);
+\draw[white,line width=0.3pt] (9.9772,-1.150) -- (9.9772,-1.850);
+\node[anchor=east,align=right] at (-0.1,-2.650) {fine C4\\1459 ms};
+\fill[accent!55] (0.0000,-2.300) rectangle (5.5506,-3.000);
+\draw[white,line width=0.3pt] (5.5506,-2.300) -- (5.5506,-3.000);
+\node at (2.7753,-2.650) {matmul 957};
+\fill[cb!70] (5.5506,-2.300) rectangle (6.2988,-3.000);
+\draw[white,line width=0.3pt] (6.2988,-2.300) -- (6.2988,-3.000);
+\fill[cc!65] (6.2988,-2.300) rectangle (7.1282,-3.000);
+\draw[white,line width=0.3pt] (7.1282,-2.300) -- (7.1282,-3.000);
+\fill[cd!55] (7.1282,-2.300) rectangle (7.6270,-3.000);
+\draw[white,line width=0.3pt] (7.6270,-2.300) -- (7.6270,-3.000);
+\fill[yellow!60] (7.6270,-2.300) rectangle (8.0388,-3.000);
+\draw[white,line width=0.3pt] (8.0388,-2.300) -- (8.0388,-3.000);
+\fill[keyw!45] (8.0388,-2.300) rectangle (8.3230,-3.000);
+\draw[white,line width=0.3pt] (8.3230,-2.300) -- (8.3230,-3.000);
+\fill[gray!45] (8.3230,-2.300) rectangle (8.4042,-3.000);
+\draw[white,line width=0.3pt] (8.4042,-2.300) -- (8.4042,-3.000);
+\fill[ca!35] (8.4042,-2.300) rectangle (8.4622,-3.000);
+\draw[white,line width=0.3pt] (8.4622,-2.300) -- (8.4622,-3.000);
+\node[anchor=west,font=\tiny,align=left] at (8.6122,-2.650) {attention 129, ricorrenza 143,\\norme 86, elementwise 71, conv 49};
+\fill[accent!55] (0.00,-3.90) rectangle ++(0.3,-0.25); \node[anchor=west] at (0.35,-4.025) {matmul};
+\fill[cb!70] (3.30,-3.90) rectangle ++(0.3,-0.25); \node[anchor=west] at (3.65,-4.025) {attention};
+\fill[cc!65] (6.60,-3.90) rectangle ++(0.3,-0.25); \node[anchor=west] at (6.95,-4.025) {ricorrenza};
+\fill[cd!55] (9.90,-3.90) rectangle ++(0.3,-0.25); \node[anchor=west] at (10.25,-4.025) {norme};
+\fill[yellow!60] (0.00,-4.32) rectangle ++(0.3,-0.25); \node[anchor=west] at (0.35,-4.445) {elementwise};
+\fill[keyw!45] (3.30,-4.32) rectangle ++(0.3,-0.25); \node[anchor=west] at (3.65,-4.445) {conv};
+\fill[gray!45] (6.60,-4.32) rectangle ++(0.3,-0.25); \node[anchor=west] at (6.95,-4.445) {resto};
+\fill[ca!35] (9.90,-4.32) rectangle ++(0.3,-0.25); \node[anchor=west] at (10.25,-4.445) {testa};
+\draw[gray] (0,0.15) -- (0,-3.10);
+\draw[gray] (0.000,-3.10) -- ++(0,-0.08) node[below,font=\tiny] {0};
+\draw[gray] (2.900,-3.10) -- ++(0,-0.08) node[below,font=\tiny] {500};
+\draw[gray] (5.800,-3.10) -- ++(0,-0.08) node[below,font=\tiny] {1000};
+\draw[gray] (8.700,-3.10) -- ++(0,-0.08) node[below,font=\tiny] {1500};
+\draw[gray] (11.600,-3.10) -- ++(0,-0.08) node[below,font=\tiny] {2000};
+\end{tikzpicture}
+\caption{Un prompt di 4096 token, millisecondi per chiamata: a fine C3, con il codice fino al C4.8 (con la macchina carica di run2) e alla fine del C4 (\code{e3c6596}, macchina libera; la testa, circa 10 ms, per differenza dal totale). Fino al C4.8 la ricorrenza scende di tre volte, l'attention quasi della metà, il resto (le copie) di quattro volte; con i blocchi della matmul (C4.10) e l'attention nell'ordine bf16 (C4.11) la matmul scende a 957 ms e l'attention a 129.}
+\label{fig:barre}
+\end{figure}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+ms per chiamata & matmul & testa & attention & ricorrenza & conv & norme & elementwise & resto & totale \\
+\midrule
+fine C3 & 173,6 & 8,9 & 10,1 & 54,1 & 6,9 & 12,0 & 10,1 & 4,5 & 280,2 \\
+C4.8 & 148,3 & 8,8 & 7,0 & 17,9 & 6,3 & 8,6 & 11,4 & 2,2 & 210,4 \\
+fine C4 & 125 & 9 & 3 & 17 & 6 & 8 & 8 & 1 & 177 \\
+\bottomrule
+\end{tabular}
+\caption{Un prompt di 512 token. A fine C3 la matmul comprendeva 25,8 ms di impacchettamento dei pesi e 5,0 di \(x\). La riga \emph{fine C4} è il profilo di \code{e3c6596} a macchina libera, in ms interi; il resto per differenza.}
+\label{tab:prof512}
+\end{table}
+
+\paragraph{Lo step C5, operazione per operazione} Dagli A/B della tabella~\ref{tab:c5}, a 4096 token: ricorrenza da 142 a 120 ms; elementwise da 64 a 25 e matmul +25 (gate, up e SwiGLU fusi), le altre matmul da 992 a 979; norme da 78 a 33 e convoluzione da 52 a 68 (convoluzione e norme L2 fuse). Sommate a partire dai 1459 ms di fine C4 danno circa 1380 ms, una stima, perché gli A/B hanno basi diverse. Lo stesso prompt misurato dopo lo step: 1349 ms (\code{pp4096} 3037 token/s).
+
+\paragraph{Che cosa ha chiuso il distacco da vLLM}
+\begin{itemize}
+  \item \textbf{A 512 token} la matmul era il 70\% del prefill: il blocco 6×64 di oneDNN e l'attesa attiva del pool (C4.10) hanno portato \code{pp512} a +8\%.
+  \item \textbf{A 4096 token} l'attention nell'ordine bf16 (C4.11) è scesa da 249 a 130 ms, e i blocchi della matmul hanno dato un altro +8,5\%. Resta la ricorrenza del Gated DeltaNet, circa 140 ms, che segue ancora l'ordine fp32 del riferimento (§\ref{sec:resta}).
+\end{itemize}
+
+\section{Lo step C6: il decode speculativo con la testa MTP}
+\label{sec:c6}
+\ricorda{ric:spec}{A batch 1 una passata di due token legge i pesi una volta sola, come una di un token: se il secondo token è giusto, è gratis.}
+\paragraph{L'obiettivo} Dopo lo step C3 il decode è al limite della banda. Un token legge 1505 MB di pesi; a 62,7 GB/s il passo non scende sotto 24 ms, e athanor ne impiega 26,3, il 91\%. Con un token per passata resta al massimo un 9\%. Per andare oltre bisogna produrre più token per ogni lettura dei pesi. Qwen3.5-0.8B ha già nel checkpoint lo strumento: una testa MTP (\code{mtp.*}, 15 tensori, 41 MB) addestrata a indovinare il token dopo il prossimo. Sul ramo \code{main} lo step 13 ne ha fatto la testa di bozza della decodifica speculativa e ha misurato il 58\% di proposte giuste su una storia. Lo step C6 la porta sulla CPU, con un vincolo: \emph{gli stessi token} della decodifica normale, bit per bit, con qualunque campionatore.
+
+\subsection{Il contratto (C6.1)}
+\label{sec:c6-contratto}
+Le aggiunte a \code{src/model/model.h} sono quelle dello step 13 di \code{main}, senza le parti per la GPU:
+\begin{itemize}
+  \item \code{ath_batch.hidden}: se non è \code{NULL}, il forward vi scrive l'uscita di ogni token dopo la norma finale, cioè l'ingresso della testa d'uscita, che la testa di bozza legge;
+  \item \code{ath_draft} e il membro \code{draft} della famiglia, chiamato da \code{ath_model_draft}: le righe della testa di bozza (sotto);
+  \item \code{ATH_P_DRAFT}: il flag dei parametri della testa; i suoi layer vengono dopo quelli principali (\code{n_draft_layers}; per Qwen3.5-0.8B il layer 24);
+  \item \code{ATH_STATE_HIDDEN}: lo stato che tiene l'ingresso della testa in attesa del token successivo (1024 valori);
+  \item \code{ath_state.n_draft}: le posizioni che la testa ha già eseguito.
+\end{itemize}
+\begin{lstlisting}[style=c]
+typedef struct {            /* righe per la testa di bozza */
+    const int32_t    *tokens;    /* [n]: il token dopo ogni posizione            */
+    const ath_tensor *hidden;    /* [n, hidden]: l'uscita del modello lì          */
+    int32_t           n_tokens, pos0;   /* posizioni pos0, pos0 + 1, ...          */
+    ath_tensor       *logits;    /* NULL, o i logit della proposta dell'ultima riga */
+    int32_t           head_rows; /* 0: tutto il vocabolario; n: gli id [0, n) ... */
+    const int32_t    *extra;     /* ... e questi id da n in su (C6.5)             */
+    int32_t           n_extra;
+} ath_draft;
+\end{lstlisting}
+\code{ath_model_draft} controlla gli argomenti come \code{ath_model_forward}. Accetta righe fino alla posizione \emph{dopo} \code{n_past}, perché dopo una proposta sbagliata la testa riparte dalla prima riga della passata annullata, che era giusta.
+
+\subsection{La testa (C6.2)}
+\label{sec:c6-testa}
+\ricorda{ric:mtp}{Una testa MTP è addestrata con il modello: dall'uscita in posizione \(p\) e dal token dopo \(p\) propone il token successivo, con uno strato suo e la testa d'uscita del modello.}
+\paragraph{Il calcolo} Per la posizione \(p\), con \(h\) l'uscita del modello dopo la norma finale e \(t\) il token dopo \(p\), il riferimento è vLLM 0.34.0 (\code{qwen3_5_mtp.py}):
+\[ e = \mathrm{norm}_e(\mathrm{embed}(t)),\quad g = \mathrm{norm}_h(h),\quad x = \mathrm{fc}([e;\,g]),\quad x = \mathrm{layer}(x),\quad \ell = \mathrm{norm}(x)\cdot W_{\mathrm{out}}^{\top}. \]
+\code{fc} è una matrice 1024 × 2048 (prima \(e\), poi \(g\)); lo strato è un'attention completa con la sua MLP, la sua cache KV e RoPE alla posizione \(p\); embedding e testa d'uscita sono quelli del modello (figura~\ref{fig:mtp}). \code{ath_qwen35_draft} in \code{forward.c} usa le stesse op del modello: lo strato passa per \code{layer_with}, la stessa funzione dei layer di attention principali.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  b/.style={draw=accent,fill=accent!10,rounded corners=1pt,minimum height=0.55cm,align=center,inner sep=3pt},
+  s/.style={draw=cc,fill=cc!20,rounded corners=1pt,minimum height=0.55cm,align=center,inner sep=3pt},
+  a/.style={-{Latex[length=1.6mm]}}]
+  \node[s] (t) at (0,0.55) {token \(t\) dopo \(p\)};
+  \node[s] (h) at (0,-0.55) {\(h_p\): uscita dopo la norma finale};
+  \node[b] (emb) at (3.3,0.55) {embed (del modello)};
+  \node[b] (ne) at (5.6,0.55) {\(\mathrm{norm}_e\)};
+  \node[b] (nh) at (5.6,-0.55) {\(\mathrm{norm}_h\)};
+  \node[b] (fc) at (7.4,0) {\code{fc}\\1024 × 2048};
+  \node[b] (ly) at (9.6,0) {attention + MLP\\cache KV sua};
+  \node[b] (nn) at (11.5,0) {norm};
+  \node[b] (hd) at (13.5,0) {testa d'uscita\\(del modello)};
+  \node[s] (g) at (13.5,-1.25) {proposta per \(p{+}2\)};
+  \draw[a] (t) -- (emb); \draw[a] (emb) -- (ne); \draw[a] (h) -- (nh);
+  \draw[a] (ne) -- (fc); \draw[a] (nh) -- (fc); \draw[a] (fc) -- (ly); \draw[a] (ly) -- (nn); \draw[a] (nn) -- (hd); \draw[a] (hd) -- (g);
+  \draw[decorate,decoration={brace,amplitude=3pt,mirror}] (6.9,-0.95) -- (12.0,-0.95) node[midway,below=3pt] {41 MB della testa MTP};
+\end{tikzpicture}
+\caption{La testa MTP di Qwen3.5-0.8B. Verdi i dati, blu i pesi: solo \code{fc}, le norme e lo strato sono della testa; embedding e testa d'uscita (509 MB) sono del modello.}
+\label{fig:mtp}
+\end{figure}
+
+\paragraph{I pesi e lo stato} \code{bind_draft} in \code{weights.c} lega \code{mtp.fc}, le tre norme e i tensori di \code{mtp.layers.0} con il flag \code{ATH_P_DRAFT} e il layer 24, quando \code{config.json} ha \code{mtp_num_hidden_layers}; senza, il gruppo \code{mtp.} resta ignorato come prima. \code{prepare} impacchetta anche le matmul della testa. Lo stato aggiunge la cache KV del layer 24 e \code{ATH_STATE_HIDDEN}.
+
+\paragraph{Le righe nascoste senza cambiare un bit} Con \code{ath_batch.hidden} il forward normalizza \emph{tutte} le righe del flusso residuo direttamente nel tensore del chiamante, e calcola i logit da quelle righe. Prima normalizzava solo le righe che servivano ai logit. I bit non cambiano, perché la statistica di una riga si calcola nella sua lane, in ordine (\code{inv_rms16}, \S\ref{sec:norm}), qualunque siano le righe accanto. L'md5 della chat resta \code{9a39e093…} e la KL media \(2{,}129\cdot10^{-4}\).
+
+\subsection{Il passo speculativo (C6.3)}
+\label{sec:c6-step}
+\ricorda{ric:specexact}{I token restano quelli della decodifica normale se ogni token si sceglie dalla stessa riga, con lo stesso numero uniforme, e se una riga ha gli stessi bit in una passata di uno, due o tre token.}
+\code{src/infer/spec.c} tiene, oltre allo stato del modello:
+\begin{itemize}
+  \item \code{n_past}: i token che il modello ha eseguito;
+  \item \code{pend}: i token già scelti e non ancora eseguiti, uno o due;
+  \item \code{guess}: la proposta della testa per il token dopo \code{pend}.
+\end{itemize}
+Un passo (\code{ath_spec_step}) copia lo stato a dimensione fissa, esegue \code{pend} e la proposta in una passata (\(k\) = 2 o 3 token), sceglie il token \(x\) dalla riga \(k{-}2\) e procede secondo la tabella~\ref{tab:c6step}.
+
+\ricorda{ric:rollback}{La cache KV non va ripristinata (le righe oltre \code{n_past} non si leggono); lo stato ricorrente e quello della convoluzione sì, da una copia presa prima della passata.}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.6cm}@{}}
+\toprule
+Caso & Che cosa succede & Token prodotti, in attesa dopo \\
+\midrule
+\(x\) = proposta & la seconda riga è valida: \(y\) dalla riga \(k{-}1\); la testa esegue le \(k\) posizioni della passata e propone il token dopo \(y\) & \(x, y\); in attesa \(y\) \\
+\(x \ne\) proposta, un token in attesa & stato ripristinato, \code{n_past} indietro; la prima riga della passata era giusta: la testa propone il token dopo \(x\) da quella & \(x\); in attesa il vecchio token e \(x\): la passata dopo ne ha 3 \\
+\(x \ne\) proposta, due token in attesa & stato ripristinato; i due token in attesa si eseguono subito in una passata loro, senza logit, così una passata non supera mai 3 token & \(x\); in attesa \(x\). La passata in più non produce token nuovi \\
+\bottomrule
+\end{tabularx}
+\caption{I tre casi di un passo speculativo. \(k\) è il numero di token della passata: quelli in attesa più la proposta.}
+\label{tab:c6step}
+\end{table}
+
+\paragraph{Gli strumenti (C6.4)} \code{athanor bench --mtp} riporta per ogni test di decode i token/s, la quota di proposte tenute, i token per passata, le passate ripetute e i millisecondi per passata del modello e della testa. \code{athanor chat --mtp} decodifica le risposte con la spec; con \code{--stats} aggiunge passate e proposte tenute. Il prompt passa per \code{ath_spec_feed}, che esegue la testa anche su ogni posizione del prompt, come fa vLLM: la sua cache KV deve coprire tutta la sequenza.
+
+\subsection{Un numero casuale di troppo}
+\label{sec:c6-bug}
+\paragraph{Il sintomo} Una risposta sola era identica con e senza \code{--mtp}, anche campionando a temperatura 0,7. Una conversazione di tre turni con lo stesso seme invece no: primo e secondo turno uguali, il terzo diverso.
+
+\paragraph{La causa} La decodifica normale estrae un numero uniforme per ogni token che sceglie, e si ferma dopo un token di fine testo senza estrarne altri. La spec, quando la proposta era giusta, sceglieva sempre anche il secondo token, ed estraeva il suo numero. Se il primo token era la fine del testo, che la testa propone spesso e bene, la spec aveva estratto un numero in più. Il secondo turno era già finito, ma il terzo partiva con il generatore spostato di un numero. Lo stesso succede al limite di token (\code{--max-tokens}).
+
+\paragraph{La correzione} \code{ath_spec_step} chiede il numero del secondo token a una funzione del chiamante, che riceve il primo token e può rifiutare: dopo una fine del testo, o se la risposta non ha più posto, restituisce un numero negativo. Allora la passata produce solo \(x\). La testa esegue le \(k{-}1\) posizioni di cui conosce il token successivo; l'ultima riga resta in attesa in \code{ATH_STATE_HIDDEN} fino al prompt seguente. Il test \code{spec_stops_like_plain_tiny} prova ogni token del vocabolario del modello minuscolo come fine del testo, con greedy e campionamento: un primo turno, poi un secondo turno da dove è arrivato lo stato. Controlla gli stessi token in entrambi i turni e lo stesso numero di estrazioni.
+
+\subsection{Un'ipotesi più economica (C6.5)}
+\label{sec:c6-vocab}
+\ricorda{ric:vocab}{La testa d'uscita pesa 509 MB; gli id bassi di un BPE sono, grosso modo, i token più frequenti.}
+\paragraph{Il costo} Il bench con la testa su tutto il vocabolario dava, per passata, 27,2 ms al modello e 8,9 alla proposta: un quarto del tempo per scegliere tra 248\,320 token un'ipotesi che conta solo se è spesso giusta. Su un prompt di prosa la speculazione guadagnava il 3\%: da 37,7 a 38,9 token/s.
+
+\paragraph{La soluzione} Con \code{--mtp-vocab n} (predefinito 32\,768) la proposta guarda:
+\begin{itemize}
+  \item \textbf{gli id \([0, n)\)}: le prime \(n\) righe della testa sono i suoi primi \(n/16\) pannelli impacchettati (\S\ref{sec:packed}). Basta una vista della matrice con lo stesso puntatore ai pannelli: nessuna copia, e la stessa GEMV del decode.
+  \item \textbf{gli id della sequenza da \(n\) in su}: la spec li annota mentre passano, nel prompt e tra i token scelti, una volta ciascuno. \code{ath_matmul_rows_fast} fa il prodotto scalare di \(x\) con le loro righe, nell'ordine a coppie del prodotto scalare bf16 (\code{ops_dot_pairs}), sul pool.
+\end{itemize}
+Ogni logit ha gli stessi bit che gli darebbe la testa intera. Quindi la proposta è la stessa ogni volta che quella della testa intera cade nell'insieme (\code{matmul_rows_same_bits} lo verifica). Una proposta legge circa 108 MB invece di 550 (67 di testa, 41 dello strato e di \code{fc}): da 8,9 a 1,7 ms.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\(n\) & codice & storia & fotosintesi & JSON & lettera & TCP/UDP & media \\
+\midrule
+tutto il vocabolario & 51,2 & 38,9 & 40,0 & 49,3 & 45,0 & 45,6 & 45,0 \\
+65\,536 & 60,8 & 46,1 & 45,7 & 59,1 & 54,8 & 53,5 & 53,3 \\
+\textbf{32\,768} & 62,7 & 47,8 & 46,0 & 60,7 & 54,6 & 55,3 & \textbf{54,5} \\
+16\,384 & 64,2 & 47,3 & 47,2 & 62,0 & 52,3 & 54,3 & 54,6 \\
+8192 & 62,0 & 47,2 & 46,3 & 59,9 & 53,0 & 53,2 & 53,6 \\
+\bottomrule
+\end{tabular}
+\caption{Il decode con la testa MTP al variare di \(n\), token/s, i sei prompt della chat in greedy (sessione precedente a quella della tabella~\ref{tab:c6chat}). 32\,768 è veloce come 16\,384 in media e perde meno proposte sulla lettera e su TCP/UDP: è il valore predefinito.}
+\label{tab:c6sweep}
+\end{table}
+
+\subsection{I risultati}
+\label{sec:c6-ris}
+\ricorda{ric:accept}{Token per passata \(= 1 + a\); il tempo per token è (passata + proposta) / \((1 + a)\).}
+\paragraph{Come} Una sessione del 18 dicembre, dalle 21:21 alle 21:28, con la macchina libera (\code{docs/results/2026-12-18-cpu-mtp/}).
+\begin{itemize}
+  \item \textbf{I prompt}: sei, in greedy, al massimo 256 token, thinking spento, 8 thread: codice, una storia, la fotosintesi in italiano, un JSON, una lettera in italiano, la differenza tra TCP e UDP.
+  \item \textbf{athanor}: senza MTP, con \code{--mtp} (32\,768 id), con \code{--mtp --mtp-vocab 0}.
+  \item \textbf{llama.cpp} (\code{5220a2d}, \code{llama-cli}): senza speculazione e con \code{--spec-type draft-mtp} a 1 e a 3 proposte, che è il suo valore predefinito. Con 3, la testa viene rieseguita sulla propria uscita.
+\end{itemize}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+& \multicolumn{4}{c}{athanor} & \multicolumn{3}{c}{llama.cpp} \\
+\cmidrule(lr){2-5}\cmidrule(l){6-8}
+Prompt (token/s) & normale & MTP 32k & MTP intero & tenute & normale & MTP, 1 & MTP, 3 \\
+\midrule
+codice & 37,6 & \textbf{61,6} & 50,4 & 86\% & 34,3 & 46,4 & 49,3 \\
+storia & 37,4 & \textbf{46,9} & 38,3 & 53\% & 34,6 & 40,3 & 32,7 \\
+fotosintesi & 37,4 & \textbf{45,5} & 38,7 & 51\% & 34,5 & 38,2 & 28,9 \\
+JSON & 37,2 & \textbf{59,7} & 48,7 & 84\% & 33,9 & 46,1 & 51,0 \\
+lettera & 37,4 & \textbf{54,0} & 45,7 & 72\% & 34,8 & 40,4 & 37,6 \\
+TCP e UDP & 36,8 & \textbf{54,1} & 45,1 & 70\% & 34,8 & 39,4 & 42,2 \\
+\midrule
+media & 37,3 & \textbf{53,6} & 44,5 & & 34,5 & 41,8 & 40,3 \\
+\bottomrule
+\end{tabular}
+\caption{Il decode sui prompt della chat. \emph{Tenute}: le passate in cui il modello ha scelto la proposta, con 32\,768 id (con tutto il vocabolario: 90, 54, 57, 85, 75 e 73\%). La risposta di athanor è identica byte per byte nelle tre configurazioni; con il thinking spento quella di llama.cpp comincia come la sua.}
+\label{tab:c6chat}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Il guadagno}: in media 1,44 volte. Su codice e JSON 1,6 volte, dove la testa indovina l'84--86\% delle volte; sulla prosa 1,2--1,25 volte, intorno al 50\%.
+  \item \textbf{Contro llama.cpp}: in media il 28\% più veloce di llama.cpp con MTP a una proposta, e dal 16 al 34\% più veloce della sua impostazione migliore su ogni prompt (1 proposta sulla prosa, 3 su codice e JSON).
+  \item \textbf{La catena di llama.cpp}: 3 proposte invece di una guadagnano su codice e JSON (+6 e +11\%) e perdono sulla prosa (\(-19\) e \(-24\%\)): la seconda e la terza proposta lì sono di rado giuste.
+  \item \textbf{La proposta economica}: perde da 1 a 6 punti di proposte tenute e guadagna il 20\% (da 44,5 a 53,6 token/s in media).
+\end{itemize}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Test & normale & MTP & tenute & token per passata & ms modello & ms proposta \\
+\midrule
+\code{tg128@d0} & 38,0 & \textbf{62,5} & 87\% & 1,88 & 26,99 & 1,77 \\
+\code{tg128@d4096} & 35,2 & \textbf{59,6} & 95\% & 1,97 & 28,85 & 2,80 \\
+\bottomrule
+\end{tabular}
+\caption{\code{athanor bench}, token pseudo-casuali, token/s e millisecondi per passata. Su un contesto casuale il modello presto si ripete e la testa lo segue: la quota tenuta è più alta che su un testo vero. A 4096 token la proposta guarda anche i circa 3500 id del contesto sopra 32\,768: 1 ms in più.}
+\label{tab:c6bench}
+\end{table}
+
+\paragraph{Una passata di 2 o 3 token} costa circa 27 ms contro 26,3 di un passo normale. Il conto della striscia sopra dà, con 27 + 1,7 ms per passata, circa 65 token/s sul codice e 53 sulla storia. Le misure (61,6 e 46,9) stanno sotto per due motivi: dopo due proposte sbagliate di fila la passata che esegue i due token in attesa non produce token nuovi, circa una passata su dieci sulla prosa; e ogni passata copia 19 MB di stato.
+
+\ricorda{ric:nobf16}{Senza \code{vdpbf16ps} il percorso scalare è limitato dal calcolo: due righe costano quasi due volte una.}
+\paragraph{Senza AVX-512} Con \code{ATH_NO_AVX512=1} i token sono gli stessi (md5 della chat \code{9a39e093…} anche con \code{--mtp}), ma la speculazione è più lenta: sui 96 token del test, 11,6 s in decodifica normale contro 17,3 in speculativa.
+
+\paragraph{I controlli}
+\begin{itemize}
+  \item \code{test_spec}, sul modello minuscolo con una testa MTP completa: greedy e campionato, con e senza thread, ogni caso della tabella~\ref{tab:c6step}; le risposte che finiscono su un token di fine testo, seguite da un secondo turno.
+  \item \code{test_spec}, su Qwen3.5-0.8B: 96 token di una storia, greedy e campionati, con tutto il vocabolario e con 32\,768 id; il 58\% di proposte tenute, come lo step 13 di \code{main}.
+  \item \code{athanor chat}, con e senza \code{--mtp}: conversazioni di tre turni campionate a temperatura 0,7 e 1,0, anche con risposte tagliate dal limite di token, identiche.
+  \item \code{make test}, anche con \code{DEBUG=1}; ThreadSanitizer sui test del pool, delle op e della spec: nessuna segnalazione.
+\end{itemize}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Commit & Cambiamento \\
+\midrule
+\code{596d722} & il contratto e la testa MTP come testa di bozza (C6.1, C6.2); le righe nascoste dalla norma finale, gli stessi bit \\
+\code{55fa7ab} & \code{src/infer/spec.c} e \code{test_spec} (C6.3) \\
+\code{4e2a392} & \code{athanor bench --mtp} (C6.4) \\
+\code{146d0a3} & \code{athanor chat --mtp}; il numero del secondo token solo quando la decodifica normale lo estrarrebbe \\
+\code{1c0a88e} & la proposta su 32\,768 id e quelli della sequenza; \code{ath_matmul_rows_fast} (C6.5) \\
+\code{5c99b97} & la documentazione e il report \\
+\bottomrule
+\end{tabularx}
+\caption{Lo step C6, commit per commit. Il forward e la decodifica normale hanno gli stessi bit dello step C5.}
+\label{tab:c6}
+\end{table}
+
+\section{Cosa non ha funzionato}
+\label{sec:scartato}
+
+\ricorda{ric:power}{La frequenza sale finché resta margine di potenza; un core che aspetta girando a vuoto consuma quel margine, uno che dorme nel kernel no.}
+
+\paragraph{Provato e scartato nel C3} Ogni tentativo è stato misurato in A/B.
+\begin{itemize}
+  \item \textbf{Worker del pool che girano a vuoto} prima di dormire, invece di dormire subito (circa 50 µs, 2000 istruzioni \code{pause}): il decode rallenta di 1,5 ms per token. Probabilmente i core che girano a vuoto tolgono margine di potenza e frequenza a quello che lavora (\R{ric:power}). Con 100 o 400 \code{pause}: nessuna differenza.
+  \item \textbf{Fissare i thread ai core}: nessuna differenza.
+  \item \textbf{Prefetch del primo blocco di pesi di ogni task}: nessuna differenza.
+\end{itemize}
+
+\paragraph{Provato e scartato nel C4}
+\begin{itemize}
+  \item \textbf{Altre forme della tile della matmul} con \(x\) impacchettata (2 pannelli × 8 righe; il broadcast dentro \code{vdpbf16ps}; le due insieme): non più veloci su un core (§\ref{sec:c4-kernel}). La forma di oneDNN con \(x\) letta sul posto invece sì (§\ref{sec:c4-gemm}).
+  \item \textbf{Prefetch del pannello di pesi successivo} nelle tile del prompt, verso la L2 o la L3: nessun guadagno, a volte un po' peggio.
+  \item \textbf{I cicli di pannelli e tile invertiti}, per tenere \(x\) in L1: nessuna differenza.
+  \item \textbf{Un prompt a pezzi} da 512, 1024 o 2048 token, perché i tensori di un layer stessero nella L3: lo stesso tempo totale del prompt intero.
+  \item \textbf{Gated DeltaNet a 4 blocchi sul posto}: più lento di un blocco (§\ref{sec:c4-gdn}); è diventato veloce solo con la copia privata.
+  \item \textbf{I valori dell'attention a 4 query senza \code{_Pragma("GCC unroll")}}: 481 ms invece di 417, perché gli accumulatori finivano in memoria.
+  \item \textbf{L'attesa attiva del pool con il mutex}: i 7 worker si mettevano in coda sul mutex, e le norme di un prompt di 128 token impiegavano 25 ms invece di 2,4.
+  \item \textbf{L'attesa attiva nel decode e nei prompt corti}: nel decode costa circa il 12\%; a 128 token un core preso da un altro processo bloccava le run (da 1190 a 2260 token/s). Resta solo per le chiamate da 256 token in su.
+  \item \textbf{I blocchi 6×64 nei prompt corti}: a 128 righe il 5\% più lenti delle tile 16×16, anche con il prefetch del blocco successivo.
+  \item \textbf{Gruppi di righe più grandi o più piccoli} (da 128 KB a 1 MB) e da 4 a 32 task per thread per i blocchi: poca differenza.
+\end{itemize}
+
+\paragraph{Provato e scartato nel C5}
+\begin{itemize}
+  \item \textbf{L'attesa attiva pura con la macchina occupata}: con un core preso da \code{yes}, \code{pp512} a 1600 token/s contro 2406 con i worker che dormono; corretta cedendo il core ogni 64 \code{pause} (§\ref{sec:c5-pool}).
+  \item \textbf{La somma residua fusa con la RMSNorm successiva}: nessuna differenza (norme ed elementwise 103 ms a 4096 token prima e dopo), tolta (§\ref{sec:c5-fus}).
+  \item \textbf{La passata unica della ricorrenza da sola}: da 142 a 135 ms, poco, perché il ciclo era già vicino al limite delle moltiplicazioni; il guadagno vero è venuto dalle gate (§\ref{sec:c5-rec}).
+\end{itemize}
+
+\paragraph{Trovato e corretto, o lasciato, nel C6}
+\begin{itemize}
+  \item \textbf{Il numero casuale di troppo} dopo un token di fine testo o al limite di token: una conversazione di tre turni cambiava al terzo. Corretto chiedendo al chiamante il numero del secondo token (§\ref{sec:c6-bug}).
+  \item \textbf{La proposta su tutto il vocabolario}: corretta, ma sulla prosa guadagnava il 2--3\%, perché leggeva 550 MB per proposta. Sostituita dalla proposta su 32\,768 id e quelli della sequenza (§\ref{sec:c6-vocab}).
+  \item \textbf{Senza AVX-512} la speculazione dà gli stessi token ma va più piano della decodifica normale (§\ref{sec:c6-ris}). Lasciata così: è il percorso di riserva.
+  \item \textbf{Una catena fissa di 3 proposte}, misurata su llama.cpp: guadagna su codice e JSON, perde fino al 24\% sulla prosa. Non adottata; la proposta C7.2 la vuole di lunghezza variabile (§\ref{sec:resta}).
+\end{itemize}
+
+\paragraph{Escluso per scelta}
+\begin{itemize}
+  \item la FMA nella matmul fp32 e le somme riassociate su più accumulatori per uscita, come fa llama.cpp: cambierebbero i bit (\R{ric:fma}, \R{ric:order});
+  \item fino al C3, i pesi impacchettati una volta al caricamento, perché sarebbero costati 1,5 GB di RAM in più. Il C4 li ha introdotti senza quel costo, rilasciando le pagine del checkpoint copiate (§\ref{sec:packed}).
+\end{itemize}
+
+\section{Dove siamo e cosa resta}
+\label{sec:resta}
+\paragraph{Lo stato} Dopo lo step C5, nelle sessioni run4 e run5 (macchina in uso): \textbf{a 4096 token athanor è avanti a vLLM del 16--18\% e fa circa il doppio di llama.cpp; a 512 token è alla pari con vLLM, dentro la sua variabilità tra una sessione e l'altra; nel decode è alla pari con llama.cpp}. A 4096 token il prefill è a circa il 72\% del tetto teorico di circa 4200 token/s (§\ref{sec:c5}). Ogni commit fino al C4.10 ha gli stessi bit del precedente; il C4.11 ha cambiato l'ordine delle somme dell'attention, con la decisione e le misure che l'invariante~6 chiede (§\ref{sec:c4-attn-bf16}); lo step C5 non ha cambiato un bit.
+
+\paragraph{Il decode dopo lo step C6} Senza speculazione athanor decodifica a circa 38 token/s, il 91\% della banda: 26,3 ms per token contro i 24 di 1505 MB a 62,7 GB/s. Con la testa MTP decodifica a 53,6 token/s in media sui prompt della chat (61,6 sul codice), con gli stessi token, contro i 41,8 di llama.cpp con la sua MTP (§\ref{sec:c6-ris}). Il forward ha gli stessi bit dello step C5.
+
+\paragraph{Il Gated DeltaNet a blocchi: non fatto, per un conto} La forma a blocchi (\emph{chunked}) riscrive la ricorrenza come prodotti tra matrici su blocchi di token. È l'altra proposta del maintainer, ma il conto dice che su questa CPU non conviene:
+\begin{itemize}
+  \item fa circa 1,6 volte i flop della ricorrenza: circa 206 GFLOP contro circa 154 a 4096 token;
+  \item i suoi prodotti toccano lo stato in fp32, quindi girano al ritmo fp32, circa 2,4 TFLOP/s con 8 core a 4,75 GHz (\R{ric:super}): almeno 86 ms anche al 100\%, realisticamente 120--140 ms, contro i 140 della ricorrenza del C4 (e i 120 del C5);
+  \item romperebbe la proprietà che un prompt intero, a pezzi o token per token dia gli stessi bit, perché i confini dei blocchi cambierebbero con i pezzi.
+\end{itemize}
+La ricorrenza da sola è già vicina al limite delle sue moltiplicazioni (§\ref{sec:c5-rec}). La scelta resta al maintainer.
+
+\paragraph{Che cosa resta}
+\begin{itemize}
+  \item \textbf{Le ultime fusioni}: la RMSNorm con gate (circa 18 ms a 4096 token) e la gate d'uscita dell'attention (pochi ms). Piccole.
+  \item \textbf{C7.1, nessuna passata ripetuta.} Oggi una proposta sbagliata riporta lo stato a prima della passata. Dopo due sbagliate di fila, i due token in attesa si eseguono in una passata che non produce token nuovi: circa una su dieci sulla prosa. La ricorrenza e la convoluzione potrebbero tenere lo stato dopo ogni token di una passata breve (circa 18 MB per token per i 18 stati ricorrenti, scritti una volta). Allora un rifiuto ripristinerebbe lo stato dopo il token tenuto, e la passata successiva avrebbe due token. Stima: prosa +5--10\%.
+  \item \textbf{C7.2, proposte in catena, di lunghezza variabile.} La testa rieseguita sulla propria uscita per 2 o 3 proposte, verificate in una passata di 3 o 4 token; i pesi si leggono ancora una volta sola. La catena si fermerebbe quando la probabilità della proposta migliore è bassa (\code{--spec-draft-p-min} di llama.cpp), così la prosa non perde. Richiede la C7.1. Stima: codice e JSON da 60 a 70--80 token/s.
+  \item \textbf{C7.3, gli id della proposta per frequenza.} Ordinare gli id per frequenza nelle risposte del modello stesso su un insieme di prompt, invece che per numero. Oggi gli id sotto 32\,768 coprono l'85,5\% dei token delle risposte, il 91,8\% con quelli della conversazione.
+  \item \textbf{I formati quantizzati} (Q8\_0, Q4\_K): meno byte per token, quindi un decode molto più veloce. Ma cambiano il modello, e servono il lettore GGUF e kernel nuovi.
+  \item \textbf{Il Gated DeltaNet a blocchi}: stimato non conveniente su questa CPU (sopra).
+\end{itemize}
+
+\vspace{4pt}
+{\small\textbf{Fonti nel repository}: \code{src/ops/matmul.c}, \code{attn.c}, \code{gdn.c}, \code{simd.h}, \code{simd.c}, \code{par.c}, \code{conv.c}, \code{norm.c}, \code{act.c}; \code{src/core/threads.c}, \code{arena.c}, \code{file.c}, \code{safetensors.c}; \code{src/model/model.h}, \code{state.c}; \code{src/models/qwen35/family.c}, \code{weights.c}, \code{forward.c}; \code{src/infer/spec.c}, \code{spec.h}; \code{tools/bench.c}, \code{tools/chat.c}, \code{tools/dev/cpu_suite.sh}, \code{tools/dev/gemm_bench.c}, \code{tools/dev/gemm_bench_vllm.py}; \code{docs/STATUS.md} e \code{docs/status_extended.md} (step C1--C6); \code{docs/contract/qwen35-0.8b.md} (la testa MTP); \code{docs/results/2026-12-17-c2-cpu-compare/}, \code{docs/results/2026-12-17-c3-cpu-decode/}, \code{docs/results/2026-12-18-cpu-suite/} e \code{docs/results/2026-12-18-cpu-mtp/}.
+
+\textbf{Fonti esterne per i numeri di Zen 5}: latenze e throughput delle istruzioni da uops.info (pagine di \code{VADDPS}, \code{VMULPS}, \code{VFMADD231PS}, \code{VDPBF16PS}, \code{VSHUFF32X4} con registri \code{zmm}); cache, pipe, registri fisici e banda da Chips and Cheese, ``AMD's Ryzen 9950X: Zen 5 on Desktop'', ``AMD's Strix Point: Zen 5 Hits Mobile'' e ``AMD's 9800X3D: 2nd Generation V-Cache''. Il reorder buffer da 448 posti è il dato di AMD.}
+
+\clearpage
+\appendice{Approfondimento}{Le cinque fonti di differenza tra due macchine (appendice~\ref{R-sec:app-det} del ripasso) e come athanor le chiude, una per una; dove dipende ancora dalla libm di sistema.}
+\addtocontents{toc}{\protect\setcounter{tocdepth}{0}}
+\setcounter{section}{0}
+\renewcommand{\thesection}{A.\arabic{section}}
+\renewcommand{\theHsection}{A.\arabic{section}}
+
+\appsection{Quanto è deterministico athanor}{sec:app-athanor}
+
+athanor non usa BLAS, ma questo da solo non basta: anche un kernel scritto a mano può sommare in un ordine che dipende dalla CPU o dai thread. athanor è deterministico perché \emph{ogni} ordine lo fissa il suo codice, e i test lo controllano (§\ref{sec:regola}). La tabella~\ref{tab:app-fonti} riprende le cinque fonti una per una.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l >{\raggedright\arraybackslash}X@{}}
+\toprule
+Fonte & In athanor \\
+\midrule
+1. Ordine & I thread si dividono le uscite, mai i termini di una somma: ogni uscita è una catena intera nell'ordine del riferimento, con qualunque numero di thread (§\ref{sec:thread}). Le lane di un registro contengono uscite diverse (§\ref{sec:lane}). I pesi impacchettati dal C4 spostano solo le stesse coppie, nello stesso ordine. Senza AVX-512 i percorsi scalari fanno le stesse catene; senza \code{VDPBF16PS} le funzioni \code{ops_dot_pairs} e \code{ops_dp_pair} rifanno in C il suo ordine, nella matmul (§\ref{sec:bf16}) e dal C4.11 nell'attention (§\ref{sec:c4-attn-bf16}). \\
+2. FMA & Solo dove il riferimento la chiede, in modo esplicito; con \code{-std=c11} GCC non ne aggiunge altre (\R{ric:fma}, punto~4). \\
+3. Precisione & Su x86-64 i float passano per SSE e AVX, che arrotondano ogni operazione nel suo formato; il binario non contiene istruzioni x87. \\
+4. Funzioni & \(e^x\) è \code{ops_expf}, fatta solo di operazioni di base (§\ref{sec:exp}); \(\sqrt{x}\) è un'operazione di base. Restano tre funzioni di libm (tabella~\ref{tab:app-libm}). \\
+5. Flag & Niente \code{-ffast-math}; \code{mxcsr} non viene mai cambiato: arrotondamento al più vicino, FTZ e DAZ spenti (\R{ric:reg}). Il FTZ e il DAZ di \code{VDPBF16PS} li riproduce anche il percorso scalare (§\ref{sec:bf16}). \\
+\bottomrule
+\end{tabularx}
+\caption{Le cinque fonti di differenza (appendice~\ref{R-sec:app-det} del ripasso) e come athanor le chiude.}
+\label{tab:app-fonti}
+\end{table}
+
+I test lo verificano su questa macchina: \code{*_fast_same_bits} senza e con il pool, con e senza \code{ATH_NO_AVX512=1}, e l'md5 della generazione greedy dopo ogni commit. Nessun test confronta invece due macchine diverse.
+
+\paragraph{Dove dipende ancora dalla libm} Tre funzioni vengono ancora dalla libreria matematica del sistema. Su questa macchina (glibc 2.43) sono state confrontate con il valore esatto, calcolato in Python con 70 cifre (tabella~\ref{tab:app-libm}).
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l >{\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+Funzione & Dove & Su glibc 2.43 & Con un'altra libm \\
+\midrule
+\code{powf} & RoPE: le 32 frequenze \(\theta^{-2i/64}\), con \(\theta = 10^7\) & tutti e 32 i valori arrotondati correttamente; il più vicino a un punto medio ne dista 0,019 ulp & gli stessi valori con ogni libm che sbaglia meno di 0,518 ulp \\
+\code{cosf}, \code{sinf} & RoPE: coseno e seno degli angoli, fino a qualche migliaio di radianti & l'1,3\% degli input ha l'ultimo bit sbagliato (al peggio di 0,56 ulp) & un'altra libm sbaglia altri input; il valore si arrotonda poi a bf16, e lì un ulp di fp32 cambia il risultato circa una volta su 65.000: raro, non impossibile \\
+\code{log1pf} & softplus dei gate GDN & arrotondata correttamente: 0 errori su 400.000 input (viene da CORE-MATH, in glibc dalla 2.41) & stessi bit con ogni versione arrotondata correttamente; possibili differenze con glibc più vecchie, musl o macOS \\
+\code{exp} (double) & campionamento con temperatura \(> 0\) & --- & il greedy non la usa; un token cambierebbe solo se \(u\) cadesse su un confine \\
+\bottomrule
+\end{tabularx}
+\caption{Le funzioni di libm che athanor usa ancora, misurate su questa macchina.}
+\label{tab:app-libm}
+\end{table}
+
+\paragraph{Le varianti della stessa glibc} In glibc 2.43 \code{sinf}, \code{cosf}, \code{powf} ed \code{expf} sono \emph{ifunc}: il loader sceglie all'avvio una versione secondo la CPU, con o senza FMA (\code{nm -D libm.so.6} le segna con \code{i}). Forzando la versione senza FMA con \code{GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA}, su 300.000 input per funzione i bit sono rimasti gli stessi. Tra due CPU x86 con la stessa glibc i bit in pratica non cambiano; il rischio è un'altra libm: un'altra versione di glibc, musl, macOS o Windows.
+
+\paragraph{Come chiuderlo del tutto} Come per l'esponenziale: riscrivere \code{sinf} e \code{cosf} di glibc (e, per sicurezza, \code{powf}) con le stesse operazioni di base. I bit resterebbero quelli di oggi, ma non dipenderebbero più dalla libm installata. Anche questa sarebbe una decisione esplicita sotto l'invariante~6.
+
+\end{document}

@@ -1,0 +1,390 @@
+% Report breve: perché un motore fatto da zero per un modello non stacca ollama/llama.cpp;
+% formati dei pesi, quantizzazione, Python, quando usare quale motore e quando scriverne uno.
+% Parte I: ripasso dei concetti usati; parte II: il report.
+% Compilare con: xelatex motori-inferenza.tex (tre volte, per indici e riferimenti).
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,left=2.1cm,right=2.1cm,top=2cm,bottom=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{LibertinusSerif}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,
+  ItalicFont=*-Italic,BoldItalicFont=*-BoldItalic]
+\setsansfont{LibertinusSans}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Italic]
+\setmonofont{Inconsolatazi4}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,Scale=0.92]
+\setmathfont{LibertinusMath-Regular.otf}
+\usepackage[italian]{babel}
+\usepackage{microtype}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage[font=small,labelfont=bf,skip=4pt,hypcap=false]{caption}
+\usepackage{enumitem}
+\setlist{itemsep=1pt,topsep=3pt,parsep=0pt}
+\usepackage{titlesec}
+\usepackage{multicol}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{richbg}{HTML}{FDF6EC}
+\definecolor{richframe}{HTML}{A0522D}
+\definecolor{ca}{HTML}{4C78A8}
+\definecolor{cb}{HTML}{F58518}
+\definecolor{cc}{HTML}{54A24B}
+\definecolor{cd}{HTML}{E45756}
+
+\titleformat{\section}{\large\bfseries\sffamily\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily\color{accent}}{\thesubsection}{0.5em}{}
+\titleformat{\paragraph}[runin]{\bfseries}{}{}{}[.]
+\titlespacing*{\section}{0pt}{12pt}{4pt}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+\titlespacing*{\paragraph}{0pt}{4pt}{0.6em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily Motori di inferenza: generici, specifici, Python}
+\fancyhead[R]{\small\sffamily\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\emergencystretch=3em
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\tcbset{sommario/.style={colback=accent!4,colframe=accent,boxrule=0.6pt,arc=2pt,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries\sffamily}}
+
+% Richiami: all the boxes in part I, a strip in part II wherever a concept is used.
+\newcounter{richiamo}
+\renewcommand{\therichiamo}{\arabic{richiamo}}
+\newtcolorbox{richiamobox}[1]{enhanced,breakable,colback=richbg,colframe=richframe,
+  boxrule=0.5pt,arc=2pt,left=6pt,right=6pt,top=3pt,bottom=4pt,
+  fonttitle=\bfseries\sffamily\small,coltitle=white,title={#1},before skip=6pt,after skip=6pt}
+\newenvironment{richiamo}[2]{%
+  \refstepcounter{richiamo}\label{#2}%
+  \addcontentsline{ric}{richiamoentry}{\protect\numberline{R\therichiamo}#1}%
+  \begin{richiamobox}{Richiamo R\therichiamo\ \textendash\ #1}\small}{\end{richiamobox}}
+\newcommand{\ricorda}[2]{%
+  \begin{tcolorbox}[enhanced,breakable,colback=richbg!70,colframe=richframe,boxrule=0pt,
+    leftrule=2pt,arc=0pt,left=5pt,right=4pt,top=1pt,bottom=1pt,fontupper=\small,
+    before skip=4pt,after skip=4pt]%
+  \textsf{\textbf{\color{richframe}R\ref{#1}}}\ {\color{richframe}\scriptsize(p.~\pageref{#1})}\enspace #2%
+  \end{tcolorbox}}
+\newcommand{\R}[1]{R\ref{#1}}
+\makeatletter
+\newcommand{\listofrichiami}{\@starttoc{ric}}
+\newcommand*{\l@richiamoentry}{\@dottedtocline{1}{0.8em}{2.4em}}
+\newcommand*{\l@richiamogroup}[2]{\par\addvspace{3pt}\noindent{\bfseries\sffamily #1}\par\nobreak}
+\renewcommand*{\l@section}{\@dottedtocline{1}{0em}{1.6em}}
+\newcommand{\indicesezioni}{\@starttoc{toc}}
+\makeatother
+\setcounter{tocdepth}{1}
+\newcommand{\parte}[3]{%
+  \phantomsection\pdfbookmark[0]{Parte #1: #2}{parte#1}\label{parte:#1}%
+  \begin{tcolorbox}[enhanced,colback=accent,colframe=accent,coltext=white,arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=2pt,after skip=8pt]
+  {\sffamily\bfseries\Large Parte #1\quad #2}\par\smallskip
+  {\small #3}
+  \end{tcolorbox}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\sffamily\color{accent} Motori di inferenza a confronto}\\[3pt]
+{\large\sffamily Perché un motore scritto da zero per un modello non stacca ollama}\\[4pt]
+{\small Formati dei pesi, quantizzazione, Python, e quando ha senso scrivere un motore --- 18 dicembre 2026}
+\end{center}
+
+\begin{tcolorbox}[sommario,title=In breve]
+\textbf{ollama è llama.cpp.} Su questo PC ollama 0.34.2 scarica file GGUF e, per Qwen3.5, avvia come processo il \code{llama-server} di llama.cpp. Confrontare athanor con ollama vuol dire confrontarlo con llama.cpp, più uno strato di gestione dei modelli e di API.
+
+\textbf{Il formato è GGUF, non ONNX.} Un file GGUF contiene i pesi e i metadati, non il grafo di calcolo. Il grafo è \emph{codice}: llama.cpp ha un file C++ per ogni architettura (188 file, 669 righe per Qwen3.5). Lo stesso vale per vLLM e transformers in Python. Ogni motore implementa ogni modello, ma come cablaggio di poche op comuni.
+
+\textbf{I quantizzati.} Il tipo è una proprietà del singolo tensore. Per ogni tipo la libreria ha i suoi kernel (dequantizzazione, prodotto scalare intero) per ogni backend, e il codice del modello non sa quale tipo sta usando.
+
+\textbf{Perché i numeri si somigliano.} Nel decode il limite è la banda della RAM: si leggono 1,5\,GB di pesi per token a 62,7\,GB/s, quindi al massimo 41,8 token/s. athanor fa 35,7, llama.cpp 37,5 e ollama circa 35: tutti tra l'84 e il 90\,\% del tetto, e lo spazio rimasto è poco.
+
+\textbf{Python} costa un tanto fisso per op. Pesa quando ogni passo fa poco lavoro, come nel decode di un solo utente, e sparisce quando ne fa tanto, come nel prefill o con un batch grande. vLLM sulla CPU ha il prefill più veloce di tutti e il decode più lento.
+
+\textbf{Un motore proprio} ha senso per capire, per vincoli che gli altri non offrono (bit identici, nessuna dipendenza), per politiche di sistema su un caso preciso (MoE: 1,72× llama.cpp allo step 12) e per hardware o architetture che nessuno supporta ancora. Non ha senso per guadagnare 2× dove c'è già il tetto.
+\end{tcolorbox}
+
+\begin{tcolorbox}[sommario,title=Indice]
+\small
+{\sffamily\bfseries Parte I \textendash\ Ripasso} \hfill p.~\pageref{parte:I}
+\begin{multicols}{2}
+\listofrichiami
+\end{multicols}
+\vspace{-2pt}{\sffamily\bfseries Parte II \textendash\ Il report} \hfill p.~\pageref{parte:II}
+\begin{multicols}{2}
+\indicesezioni
+\end{multicols}
+\end{tcolorbox}
+
+\textbf{Come leggere}: la parte I ripassa in cinque riquadri i concetti che servono, ognuno con un esempio. La parte II risponde alle domande: dove usa un concetto, una striscia dello stesso colore lo riassume in una riga e rimanda al riquadro. Tutte le misure sono di questa macchina: Ryzen 7 9800X3D (8 core Zen 5, AVX-512 con BF16), 64\,GB DDR5, Qwen3.5-0.8B in bf16.
+
+\clearpage
+\parte{I}{Ripasso}{I concetti usati nella parte II, uno per riquadro, con i numeri di questa macchina.}
+\addtocontents{toc}{\protect\setcounter{tocdepth}{0}}
+\renewcommand{\thesection}{\Alph{section}}
+\renewcommand{\theHsection}{I.\arabic{section}}
+
+\section{Come gira un LLM sull'hardware}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Come gira un LLM sull'hardware}
+
+\begin{richiamo}{Prefill e decode}{ric:pd}
+\begin{enumerate}
+  \item \textbf{Prefill}: i \(T\) token del prompt attraversano il modello insieme. Ogni matmul moltiplica una matrice di attivazioni \(T\times d\) per la matrice dei pesi, quindi ogni peso letto dalla memoria serve \(T\) token.
+  \item \textbf{Decode}: si genera un token alla volta, perché il token successivo dipende da quello appena scelto. Ogni matmul diventa matrice per vettore (\emph{GEMV}), e ogni peso letto serve a un solo token: 2 operazioni (un prodotto e una somma) ogni 2 byte letti in bf16.
+\end{enumerate}
+\textbf{Esempio.} Qwen3.5-0.8B ha 24 layer (18 Gated DeltaNet e 6 di attention), dimensione 1024 e un vocabolario di 248\,320 token. La sola matrice di uscita, condivisa con l'embedding, ha \(248\,320\times1024\) pesi bf16, cioè 509\,MB. A ogni token del decode si leggono circa 1,5\,GB di pesi.
+\end{richiamo}
+
+\begin{richiamo}{Il tetto dell'hardware (roofline)}{ric:roof}
+Un passo non può durare meno del più lungo di due tempi: i byte da leggere divisi per la banda della memoria, e le operazioni divise per il picco di calcolo. Il rapporto \(I = \text{operazioni}/\text{byte}\) si chiama \textbf{intensità aritmetica}. Sotto il \emph{ridge point} (picco diviso banda) comanda la memoria, sopra comanda il calcolo (figura~\ref{fig:roof}).
+\begin{enumerate}
+  \item \textbf{Decode}: \(I\approx1\), quindi conta la memoria. Con 1,5\,GB per token e i 62,7\,GB/s misurati su questa macchina il passo dura almeno 23,9\,ms, cioè al massimo \textbf{41,8 token/s}. Nessun software va oltre senza leggere meno byte (quantizzare, \R{ric:quant}) o senza leggere i pesi una volta per più token (batch, \R{ric:batch}).
+  \item \textbf{Prefill}: \(I\approx T\), quindi conta il calcolo. Un core Zen 5 esegue 2 \code{VDPBF16PS} da 512 bit per ciclo, e ognuna fa 64 operazioni. Su 8 core a circa 5\,GHz il picco è di circa 5\,TFLOP/s. Il ridge point sta a circa \(5000/62{,}7\approx80\) operazioni per byte.
+\end{enumerate}
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=1.15cm,y=0.9cm,font=\scriptsize]
+  \draw[-{Latex[length=1.5mm]}] (0,0) -- (7.2,0);
+  \node[anchor=north east] at (7.2,-0.3) {intensità \(I\) (operazioni/byte, scala log)};
+  \draw[-{Latex[length=1.5mm]}] (0,0) -- (0,3.4) node[above right] {operazioni/s (scala log)};
+  \draw[very thick,ca] (0,0.2) -- (4,2.8) node[midway,above,sloped] {limite di banda: \(62{,}7\,\text{GB/s}\times I\)};
+  \draw[very thick,cd] (4,2.8) -- (7,2.8) node[midway,above] {picco di calcolo \(\approx5\) TFLOP/s};
+  \draw[dashed,gray] (4,0) -- (4,2.8); \node[above right] at (4,0) {ridge \(\approx80\)};
+  \fill[cb] (0.6,0.59) circle (2.2pt) node[right=3pt,black] {decode, 1 utente (\(I\approx1\))};
+  \fill[cc] (5.8,2.55) circle (2.2pt) node[below=3pt,black] {prefill (\(I\approx T\))};
+\end{tikzpicture}
+\captionof{figure}{Il modello roofline: il decode di un solo utente sta sulla rampa della banda, il prefill sotto il tetto del calcolo.}
+\label{fig:roof}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Quantizzazione a blocchi}{ric:quant}
+Un tensore si divide in blocchi di 32 pesi (o 256 nei tipi \emph{K}). Ogni blocco tiene una scala \(d\) in fp16 e 32 interi \(q_i\), e il peso vale circa \(d\cdot q_i\).
+
+\textbf{Esempio, Q8\_0.} In un blocco il peso più grande in valore assoluto è \(0{,}50\), quindi \(d = 0{,}50/127 = 0{,}003937\). Il peso \(0{,}12\) diventa \(q=\operatorname{round}(0{,}12/d)=\operatorname{round}(30{,}48)=30\), che si ricostruisce come \(30\,d = 0{,}1181\) (errore 0,0019). Il blocco occupa \(2+32=34\) byte per 32 pesi, cioè 8,5 bit per peso invece di 16: il decode legge 1,9 volte meno byte.
+
+\textbf{Il prodotto scalare resta intero.} Se anche le attivazioni sono quantizzate a blocchi (\(x_i\approx d_x p_i\)), allora
+\[\textstyle\sum_i (d\,q_i)(d_x p_i) = d\,d_x \sum_i q_i\,p_i .\]
+La somma interna si calcola con interi a 8 bit (\code{VPDPBUSD} di AVX-512 VNNI sulla CPU, \code{dp4a} o i tensor core sulla GPU), e il prodotto in virgola mobile resta uno per blocco.
+\begin{center}
+\begin{tikzpicture}[x=0.36cm,y=0.5cm,font=\scriptsize]
+  \draw[fill=cd!25] (0,0) rectangle (4,1); \node at (2,0.5) {\(d\) fp16};
+  \foreach \i in {0,...,31} \draw[fill=ca!18] (4+\i,0) rectangle ++(1,1);
+  \node at (4.5,0.5) {\(q_0\)}; \node at (5.5,0.5) {\(q_1\)}; \node at (35.5,0.5) {\(q_{31}\)};
+  \draw[decorate,decoration={brace,amplitude=3pt,mirror}] (0,-0.1) -- (4,-0.1) node[midway,below=2pt] {2 byte};
+  \draw[decorate,decoration={brace,amplitude=3pt,mirror}] (4,-0.1) -- (36,-0.1) node[midway,below=2pt] {32 byte: un int8 per peso};
+\end{tikzpicture}
+\end{center}
+\end{richiamo}
+
+\section{Come gira il software}
+\addcontentsline{ric}{richiamogroup}{\thesection\quad Come gira il software}
+
+\begin{richiamo}{Op, kernel, grafo e costo di dispatch}{ric:op}
+\begin{enumerate}
+  \item Una \textbf{op} è un'operazione su tensori: matmul, RMSNorm, RoPE, softmax. Un \textbf{kernel} è il codice che la esegue su un dato hardware e per un dato tipo di dato. Il \textbf{grafo} è la sequenza di op di un passo del modello.
+  \item Il grafo può stare in tre posti: in un file (ONNX), nel codice compilato del motore (llama.cpp costruisce un grafo \code{ggml} a ogni passo e lo esegue), oppure in Python eseguito riga per riga (PyTorch \emph{eager}).
+  \item In modalità eager ogni op passa per l'interprete Python, il dispatcher di PyTorch e il lancio del kernel. È un costo fisso per op che non dipende da quanto lavoro fa l'op. Con un migliaio di op per token il costo si somma.
+\end{enumerate}
+\textbf{Esempio, dal blog di PyTorch su gpt-fast} (Llama-7B, A100, un utente). In eager il decode fa 25,5 token/s, cioè 39\,ms per token. Con \code{torch.compile}, che cattura il grafo e fonde le op, arriva a 107 token/s, cioè 9,3\,ms. Circa 30\,ms per token erano quindi CPU che \emph{prepara} il lavoro mentre la GPU aspetta: più di tre volte il lavoro vero (figura~\ref{fig:dispatch}).
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.5cm,y=0.5cm,font=\scriptsize]
+  \node[anchor=east] at (-0.2,1.5) {CPU (Python)};
+  \node[anchor=east] at (-0.2,0) {GPU};
+  \foreach \i in {0,...,7} {
+    \draw[fill=cb!45] (\i*3,1) rectangle ++(2.6,1); \node at (\i*3+1.3,1.5) {op \the\numexpr\i+1\relax};
+    \draw[fill=ca!45] (\i*3+2.6,-0.5) rectangle ++(0.6,1);
+  }
+  \draw[-{Latex[length=1.2mm]}] (0,-1.1) -- (24.5,-1.1) node[below left] {tempo};
+  \node[anchor=west,align=left] at (24.6,0.6) {la GPU lavora\\solo nei tratti blu};
+\end{tikzpicture}
+\captionof{figure}{In eager la CPU prepara ogni op mentre la GPU, che finisce il suo kernel in fretta, resta ferma. Catturare il grafo (CUDA graphs, \code{torch.compile}) elimina gli spazi.}
+\label{fig:dispatch}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{Batching: uno o molti utenti}{ric:batch}
+Se \(B\) utenti fanno il decode insieme, ogni peso letto serve \(B\) token. La GEMV torna matrice per matrice e l'intensità diventa circa \(B\) operazioni per byte. Finché si resta sotto il ridge point (\R{ric:roof}) un passo costa quasi come con un solo utente, quindi i token al secondo \emph{totali} crescono di circa \(B\) volte.
+
+\textbf{Esempio.} Su questa CPU il ridge point è circa 80 operazioni per byte: in teoria fino a circa 80 utenti il passo resta limitato dalla memoria. Otto utenti leggono gli stessi 1,5\,GB di pesi, più otto cache KV, e producono 8 token per passo invece di uno. È il caso per cui sono costruiti vLLM e SGLang (\emph{continuous batching}, \emph{PagedAttention}). llama.cpp e ollama sono pensati soprattutto per un utente solo.
+\end{richiamo}
+
+\parte{II}{Il report}{Le risposte alle domande, nell'ordine.}
+\addtocontents{toc}{\protect\setcounter{tocdepth}{1}}
+\setcounter{section}{0}
+\renewcommand{\thesection}{\arabic{section}}
+\renewcommand{\theHsection}{II.\arabic{section}}
+
+\section{Perché athanor non stacca ollama}\label{sec:perche}
+
+La tabella~\ref{tab:misure} raccoglie le misure dei report C2 e C3: stesso modello, stessa macchina.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Token/s, Qwen3.5-0.8B bf16 & decode, contesto 0 & decode, contesto 8192 & prefill 512 token \\
+\midrule
+Tetto della banda (\R{ric:roof}) & 41,8 & --- & --- \\
+athanor, fine dello step C3, 8 thread & 35,7 & 32,0 & 2031 \\
+llama.cpp, 8 thread & 35,4 & 31,4 & \\
+llama.cpp, configurazione migliore & 37,5 (7 thread) & 33,8 (7 thread) & 1910 \\
+ollama 0.34.2 (controllo, via API)\(^*\) & \(\approx35\) & & 1040 (128 token) \\
+vLLM 0.35 CPU (controllo, 3 run)\(^*\) & 28--31 & & 3155 \\
+\bottomrule
+\end{tabular}
+\caption{Misure su questa macchina (report \code{docs/results/2026-12-17-c2-cpu-compare/} e \code{.../2026-12-17-c3-cpu-decode/}). \(^*\)Controlli fatti in una sessione precedente, prima che la misura completa venisse fermata: sono indicativi.}
+\label{tab:misure}
+\end{table}
+
+Le ragioni sono tre, in ordine di importanza.
+
+\paragraph{1. ollama, qui, è llama.cpp} I file del modello in \code{~/.ollama/models/blobs/} iniziano con i byte \code{47 47 55 46 03}: sono GGUF versione 3. Per Qwen3.5 ollama avvia \code{/usr/local/lib/ollama/llama-server} (\code{-b 512 -ub 512 --flash-attn auto -t 8}), cioè il server di llama.cpp. Accanto ci sono 14 versioni del backend CPU di ggml (da \code{sandybridge} a \code{zen4} e \code{sapphirerapids}), e all'avvio si carica quella che corrisponde alla CPU. I kernel sono quelli di llama.cpp. Il valore di ollama non è la velocità ma la comodità: registro e download dei modelli, caricamento e scaricamento automatici, divisione tra CPU e GPU, template di chat, API compatibili con OpenAI e Anthropic.
+
+\paragraph{2. Il tempo sta in poche op, non nel modello} La parte specifica di un modello è il cablaggio: quale op segue quale, con quali forme. Costa quasi nulla. In un passo di decode di athanor, 27 dei 28\,ms sono matmul che leggono pesi (report C3). Matmul bf16, attention e Gated DeltaNet sono le stesse op che usano tutti i modelli della famiglia, ottimizzate per anni da molte persone. Un motore specifico può fondere le op sapendo le forme: athanor legge chiavi e valori una volta sola per le 4 teste di query di un gruppo GQA, e fa in un solo giro del pool le matmul che leggono lo stesso input. Queste fusioni valgono l'1--2\,\% su llama.cpp a parità di thread.
+
+\ricorda{ric:roof}{Il decode di un solo utente è limitato dalla banda: al massimo 62,7\,GB/s diviso 1,5\,GB, cioè 41,8 token/s.}
+
+\paragraph{3. Il tetto è vicino per tutti} Nel decode tutti stanno tra l'84 e il 90\,\% del tetto di 41,8 token/s. Anche un motore perfetto guadagnerebbe al massimo il 17\,\% su athanor. Il resto del divario sono barriere tra i thread, le op seriali tra un giro e l'altro (circa 1,2\,ms per token) e le matrici piccole che non saturano la banda. Sulla GPU succede lo stesso: allo step 12 athanor faceva il decode dello 0.8B a 448 token/s e llama.cpp a 439, un 2\,\% di differenza.
+
+\paragraph{Quando invece la differenza è grande} Ci sono tre casi, e nessuno dipende dall'essere specifici per un modello:
+\begin{itemize}
+  \item \textbf{La qualità dei kernel.} Alla fine dello step C1 athanor faceva il prefill di 8192 token a 40,6 token/s e llama.cpp a 1176, 29 volte di più. Il divario si è chiuso con kernel AVX-512 migliori, non con codice più specifico.
+  \item \textbf{Il regime lontano dal tetto.} Nel prefill il limite è il calcolo, e il picco di circa 5\,TFLOP/s è lontano per tutti. Per questo le differenze sono più ampie: vLLM, che delega le matmul a oneDNN, fa 1,65 volte llama.cpp.
+  \item \textbf{Le politiche di sistema.} Con Qwen3.6-35B-A3B, che non entra nei 16\,GB della GPU, athanor sceglie quali esperti tenere in VRAM e li adatta durante la generazione. Allo step 12 andava 1,72 volte llama.cpp e 3,1 volte Strata. Qui conta come si organizza il sistema, non come si scrive l'op.
+\end{itemize}
+
+\section{Il formato dei pesi: GGUF, non ONNX}\label{sec:formato}
+
+\paragraph{Che cosa c'è nei file} La figura~\ref{fig:formati} confronta i tre formati più diffusi. Solo ONNX contiene il grafo. safetensors e GGUF contengono i pesi e i metadati, e il grafo lo scrive il motore nel suo codice. GGUF mette tutto in un file: architettura, iperparametri, tokenizer, template di chat, e per ogni tensore nome, forma, \emph{tipo} e offset. I dati sono allineati, quindi il motore può mapparli in memoria (\code{mmap}) e partire senza copiarli. ollama salva ogni modello come un manifest più una serie di blob indicati dal loro SHA-256: per Qwen3.5 ci sono il GGUF del modello (1,56\,GB), un secondo GGUF con il proiettore delle immagini, e tre piccoli blob con template, parametri e licenza.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,box/.style={draw,text width=3.85cm,minimum height=0.5cm,align=center}]
+  \node[font=\small\bfseries] at (0,0.6) {safetensors (Hugging Face)};
+  \node[box,fill=cb!25] (s1) at (0,0) {header JSON: nome, forma, dtype};
+  \node[box,fill=ca!18,minimum height=1.2cm,below=0pt of s1] (s2) {dati dei tensori};
+  \node[box,dashed,below=4pt of s2] {\code{config.json}, \code{tokenizer.json}};
+  \node[box,fill=gray!10,below=12pt of s2,yshift=-0.35cm] {grafo: codice Python\\(\code{modeling_*.py})};
+  \node[font=\small\bfseries] at (4.6,0.6) {GGUF (llama.cpp, ollama)};
+  \node[box,fill=cd!25] (g0) at (4.6,0) {\code{GGUF}, versione 3};
+  \node[box,fill=cb!25,minimum height=0.8cm,below=0pt of g0] (g1) {metadati: architettura, iperparametri,\\tokenizer, template di chat};
+  \node[box,fill=cb!12,below=0pt of g1] (g2) {per tensore: nome, forma, \textbf{tipo}, offset};
+  \node[box,fill=ca!18,minimum height=0.9cm,below=0pt of g2] (g3) {dati allineati (\code{mmap})};
+  \node[box,fill=gray!10,below=4pt of g3] {grafo: codice C++ (\code{src/models/*.cpp})};
+  \node[font=\small\bfseries] at (9.2,0.6) {ONNX};
+  \node[box,fill=cc!30,minimum height=1.3cm] (o1) at (9.2,-0.4) {\textbf{grafo}: nodi con op standard\\(\emph{opset}) e archi tra tensori};
+  \node[box,fill=ca!18,minimum height=1.0cm,below=0pt of o1] (o2) {\emph{initializers}: i pesi};
+  \node[box,dashed,below=4pt of o2] {il runtime esegue qualunque grafo};
+\end{tikzpicture}
+\captionof{figure}{Tre formati. Solo ONNX porta con sé il grafo; negli altri due il grafo è codice del motore.}
+\label{fig:formati}
+\end{minipage}\end{center}
+
+\paragraph{Chi implementa i modelli} Tutti, nel codice. Per Qwen3.5: llama.cpp ha \code{src/models/qwen35.cpp} (669 righe) su 188 file in \code{src/models/}; vLLM ha \code{qwen3_5.py} (764 righe); transformers ha \code{modeling_qwen3_5.py} (2038 righe); athanor ha \code{src/models/qwen35/} (1842 righe tra configurazione, caricamento e forward). Il lavoro grosso non è lì ma nelle op sottostanti.
+
+\textbf{ollama} ha cambiato strada più volte. Fino al 2024 era un involucro di llama.cpp. Nel maggio 2025 (versione 0.7) ha introdotto un motore proprio in Go sopra la libreria ggml, con i modelli riscritti in Go (Gemma 3, Llama 4, Qwen 2.5 VL). Nella 0.34.2 installata qui quei pacchetti non ci sono più nel binario. Ci sono invece due motori: \code{llm/llama_server}, che lancia llama.cpp per i GGUF, e \code{mlxrunner}, con modelli scritti in Go (\code{qwen3_5}, \code{gemma4}, \code{llama}, \dots) sopra MLX, la libreria di Apple. Le librerie MLX non sono installate su questo Linux: qui gira sempre llama.cpp.
+
+\paragraph{Perché non ONNX}
+\begin{itemize}
+  \item \textbf{Un LLM non è un grafo statico.} È un ciclo con uno stato (la cache KV, lo stato ricorrente di Gated DeltaNet), lunghezze che cambiano e il campionamento. In ONNX servono op personalizzate o uno strato di runtime a parte, che è proprio ciò che fa \code{onnxruntime-genai} di Microsoft.
+  \item \textbf{Un'architettura nuova porta op nuove.} Gated DeltaNet non è un'op standard: o si scrive un'op personalizzata con il suo kernel, cioè lo stesso lavoro di llama.cpp, o la si scompone in op standard e diventa lenta.
+  \item \textbf{La quantizzazione.} ONNX Runtime conosce int8 e int4 con scale a blocchi (\code{MatMulNBits}), non la trentina di tipi di ggml (§\ref{sec:quant}).
+  \item \textbf{La conversione.} L'export da PyTorch a ONNX è fragile per i modelli nuovi. Il convertitore GGUF (\code{convert_hf_to_gguf.py}) invece rinomina, riordina e al più fonde tensori.
+\end{itemize}
+ONNX vince dove serve un file che giri su molti runtime e hardware diversi: Windows con DirectML, NPU, telefoni. Lo stesso vale per OpenVINO sull'hardware Intel.
+
+\section{Come supportano tutti i tipi quantizzati}\label{sec:quant}
+
+\ricorda{ric:quant}{Un blocco di 32 o 256 pesi con una scala; il prodotto scalare si fa in interi a 8 bit, con un prodotto in virgola mobile per blocco.}
+
+\paragraph{Il tipo è del tensore, non del modello} Nel GGUF ogni tensore ha il suo tipo. Il codice del modello chiama \code{ggml_mul_mat(W, x)} e non sa se \(W\) è bf16, Q8\_0 o Q4\_K. ggml tiene una tabella di \emph{type traits} con una riga per tipo: dimensione del blocco e in byte, \code{to_float} (dequantizza), \code{from_float} (quantizza), \code{vec_dot} (prodotto scalare) e \code{vec_dot_type}, il tipo in cui convertire le attivazioni. Sulla CPU la matmul converte prima \(x\) nel \code{vec_dot_type} del peso: Q8\_0 per i tipi semplici, Q8\_K per i tipi K, bf16 per bf16 (\code{ggml-cpu.c}, righe 1313--1370 del commit \code{5220a2d}). Poi chiama \code{vec_dot} riga per riga.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llrl@{}}
+\toprule
+Tipo & Blocco & Bit/peso & Idea \\
+\midrule
+BF16, F16 & --- & 16 & nessuna quantizzazione \\
+Q8\_0 & 32 pesi, 34 byte & 8,5 & int8 e una scala fp16 (\R{ric:quant}) \\
+Q6\_K & 256 pesi, 210 byte & 6,56 & 16 sottoblocchi con la scala a 8 bit \\
+Q4\_K & 256 pesi, 144 byte & 4,5 & 8 sottoblocchi con scala e minimo a 6 bit \\
+IQ4\_XS, MXFP4 & 256 / 32 pesi & 4,25 & valori non uniformi; MXFP4: FP4 con scala potenza di 2 \\
+Q2\_K & 256 pesi, 84 byte & 2,63 & 2 bit, sottoblocchi da 16 \\
+IQ2\_XXS & 256 pesi, 66 byte & 2,06 & gruppi di 8 pesi presi da un \emph{codebook} su reticolo \\
+\bottomrule
+\end{tabular}
+\caption{Alcuni dei tipi di ggml (\code{ggml-common.h}). L'enum \code{ggml_type} ha 44 identificatori, alcuni ritirati.}
+\label{tab:tipi}
+\end{table}
+
+\paragraph{Quanto costa} I kernel sono uno per ogni coppia tipo--backend: CPU x86 (AVX2, AVX-512, AMX), ARM (NEON, SVE, KleidiAI), CUDA (matmul quantizzate con interi a 8 bit, oppure dequantizzazione e cuBLAS), Metal, Vulkan, SYCL, HIP. A questo si aggiungono i \emph{repack} al caricamento, che riordinano i blocchi per un'ISA. Sono migliaia di righe, scritte da centinaia di contributori. Un tipo non è veloce ovunque: dove manca il kernel si dequantizza e si usa la matmul in virgola mobile. Un modello \emph{Q4\_K\_M} è un misto: quasi tutto Q4\_K, alcuni tensori sensibili in Q6\_K, scelti da \code{llama-quantize} (ollama lo distribuisce) eventualmente con una \emph{imatrix} di calibrazione.
+
+\paragraph{Qui sta il guadagno grande} Il tetto del decode dipende dai byte per token (\R{ric:roof}). Lo 0.8B in Q8\_0 ne legge circa 0,80\,GB e in Q4\_K circa 0,42\,GB, quindi il tetto sale da 41,8 a circa 79 e 149 token/s (in teoria, senza contare il costo della dequantizzazione). Raddoppiare la velocità lo può fare il formato, non il motore.
+
+\section{PyTorch e le librerie Python}\label{sec:python}
+
+\ricorda{ric:op}{In eager ogni op paga un costo fisso di interprete, dispatcher e lancio; catturare il grafo lo elimina.}
+
+\paragraph{PyTorch eager e transformers} \code{model.generate()} di transformers esegue il modello op per op. Sulla GPU, con un solo utente, il costo fisso domina: è l'esempio di gpt-fast in \R{ric:op}, 25,5 token/s in eager. Lo stesso PyTorch, compilato e con la cache KV statica, arriva a 107 token/s, al 72\,\% della banda della A100. Con i pesi in int8 fa 157 token/s e in int4 202, il tutto in meno di mille righe di PyTorch. Il problema quindi non è Python in sé ma l'esecuzione op per op. Sulla CPU c'è un secondo problema per Qwen3.5: in transformers 5.25 i kernel veloci di Gated DeltaNet (\code{fla}) sono in Triton per GPU. Sulla CPU si usa \code{torch_chunk_gated_delta_rule}, scritta in PyTorch puro. Su questa macchina non l'ho misurato.
+
+\paragraph{vLLM sulla CPU} È Python sopra PyTorch, con le matmul delegate a oneDNN (la libreria di Intel) e il Gated DeltaNet del prefill in un kernel C++ a blocchi, che trasforma la ricorrenza in matmul. Per questo ha il prefill più veloce di tutti (3155 token/s a 512 token). Nel decode fa 28--31 token/s, il valore più basso: dal confronto con llama.cpp risultano circa 6\,ms per token in più, il costo fisso per passo di un sistema pensato per servire molti utenti (\R{ric:batch}).
+
+\paragraph{La regola} Python costa un tanto fisso per op o per passo. Pesa quando il lavoro per passo è piccolo: decode, un solo utente, modelli piccoli, GPU veloci. Sparisce quando il lavoro è grande: prefill, batch grandi, modelli grandi.
+
+\section{Pro e contro, e quando usare quale motore}\label{sec:quando}
+
+\begin{table}[h]\centering\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.1cm}@{}}
+\toprule
+Approccio & Pro & Contro & Quando \\
+\midrule
+Python eager: transformers & ogni modello dal primo giorno; facile da modificare; riferimento numerico & costo per op; dipendenze pesanti; lento su CPU & ricerca, verifica, dati di riferimento (i \emph{golden} di athanor) \\
+\addlinespace
+Serving: vLLM, SGLang & batching continuo, PagedAttention, più GPU, cache dei prefissi, FP8/FP4 & pesanti, avvio lento; un utente solo non è il loro caso & server con molti utenti su GPU \\
+\addlinespace
+Compilatore del produttore: TensorRT-LLM & il massimo su NVIDIA & build per modello e per GPU; legato a NVIDIA & produzione NVIDIA su larga scala \\
+\addlinespace
+Grafo portabile: ONNX Runtime, OpenVINO, ExecuTorch, MLC-LLM & un file per molti hardware (NPU, telefoni, Windows) & architetture nuove in ritardo; pochi tipi quantizzati & app su edge, mobile, desktop \\
+\addlinespace
+Generico in C/C++: llama.cpp, ollama, LM Studio & gira ovunque (CPU, Mac, GPU consumer); una trentina di quantizzazioni; offload ibrido; un solo binario & architetture nuove con ritardo; batching meno curato; bit diversi tra backend & in locale, un utente, modelli quantizzati \\
+\addlinespace
+Specifico: athanor & controllo totale; fusioni sulla forma; determinismo; nessuna dipendenza & un solo modello; ogni architettura o tipo nuovo è lavoro tuo; pochi punti percentuali dove c'è il tetto & §\ref{sec:senso} \\
+\bottomrule
+\end{tabularx}
+\caption{Gli approcci a confronto.}
+\label{tab:approcci}
+\end{table}
+
+In pratica: su un Mac MLX (con \code{mlx-lm}); su una GPU NVIDIA consumer con un solo utente e quantizzazioni a 4 bit di qualità ExLlamaV3 o llama.cpp; per un modello appena uscito transformers il primo giorno, poi vLLM e SGLang, che spesso lo supportano già all'uscita, e llama.cpp dopo giorni o settimane.
+
+\section{Che senso ha scrivere un motore}\label{sec:senso}
+
+\paragraph{Non ha senso} per andare il doppio di un motore maturo su un modello standard in un regime già al tetto. Nel decode di questa macchina il massimo teorico è il 17\,\% sopra athanor, e llama.cpp con 7 thread è già il 5\,\% sopra.
+
+\paragraph{Ha senso}
+\begin{enumerate}
+  \item \textbf{Per capire.} È lo scopo di athanor. Il perché dei numeri di questo report (il tetto, i kernel, il costo di dispatch) si vede solo dall'interno.
+  \item \textbf{Per vincoli che nessuno offre.} athanor dà gli stessi bit con qualunque numero di thread e con o senza AVX-512, e dove sta un tensore (VRAM, RAM, disco) non cambia i risultati; llama.cpp riassocia le somme e non lo garantisce. La versione CPU dipende solo da libc, libm e pthread, e il codice è abbastanza piccolo da essere verificato riga per riga: serve per sistemi embedded, certificazioni e audit.
+  \item \textbf{Per politiche di sistema su un caso preciso.} Gli esperti del MoE tra VRAM e RAM (1,72 volte llama.cpp), gli snapshot dei prefissi, uno scheduling fatto per un carico noto.
+  \item \textbf{Per hardware o architetture che nessuno supporta ancora}: un acceleratore senza backend, un'op nuova prima che arrivi in llama.cpp o vLLM.
+  \item \textbf{Alla scala dei fornitori}, dove il 5\,\% di miliardi di token vale molto denaro. Lì si scrivono kernel e fusioni per il singolo modello, le stesse di athanor, ma dentro un motore di serving.
+\end{enumerate}
+In sintesi, il valore di un motore proprio non è la velocità di punta nel caso standard: è il controllo.
+
+\paragraph{Fonti}
+{\small
+Misure: \code{docs/results/2026-12-17-c2-cpu-compare/}, \code{docs/results/2026-12-17-c3-cpu-decode/}, \code{docs/results/2026-11-25-step12-moe/} (su \code{main}).
+ollama: \code{ollama --version}, \code{/usr/local/lib/ollama/}, i primi byte dei blob, i nomi dei pacchetti Go con \code{strings} sul binario.
+llama.cpp \code{5220a2d}: \code{ggml/include/ggml.h}, \code{ggml/src/ggml-common.h}, \code{ggml/src/ggml-cpu/ggml-cpu.c}, \code{src/models/}.
+Python: \code{~/opt/vllm-cpu-venv} (vLLM 0.35.0, transformers 5.25.1).
+PyTorch, \emph{Accelerating Generative AI with PyTorch II: GPT, Fast}, \url{https://pytorch.org/blog/accelerating-generative-ai-2/}.
+ollama, \emph{Ollama's new engine for multimodal models} (maggio 2025), \url{https://ollama.com/blog/multimodal-models}.
+}
+
+\end{document}

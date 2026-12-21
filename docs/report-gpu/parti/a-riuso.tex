@@ -1,0 +1,161 @@
+% Section A: what carries over from the CPU report unchanged.
+\blocco{Blocco 1 \quad Quello che si riusa}{1}{riuso}
+
+\section{Ciò che resta uguale}
+\gruppo{Ciò che resta uguale}
+Questi concetti non dipendono da come è fatto il processore. Li ripassiamo in breve e cambiamo solo i numeri: dove serve il dettaglio, il rimando \cpuR{n} porta al riquadro del report CPU.
+
+\begin{richiamo}{riuso}{Prefill, decode e intensità aritmetica}{ric:pd}
+\begin{enumerate}
+  \item Un \textbf{flop} è un'operazione in virgola mobile. Una moltiplicazione-somma \(\mathit{acc}+x\cdot w\) ne vale 2.
+  \item L'\textbf{intensità aritmetica} \(I\) è il rapporto tra i flop fatti e i byte letti dalla memoria principale. Sulla CPU la memoria principale è la RAM, sulla GPU la VRAM.
+  \item \textbf{Decode}: un token alla volta. Ogni peso bf16 (2 byte) serve a una sola moltiplicazione-somma (2 flop): \(I = 1\) flop per byte.
+  \item \textbf{Prefill}: \(T\) token insieme. Ogni peso letto serve a \(T\) moltiplicazioni-somme: \(I \approx T\).
+\end{enumerate}
+\textbf{Esempio.} Qwen3.5-0.8B legge 1,5\,GB di pesi per ogni token di decode e fa circa 1,5\,GFLOP. Con un prompt di 512 token la stessa lettura serve 512 token: \(I \approx 512\).
+\end{richiamo}
+
+\begin{richiamo}{riuso}{Il roofline, con i numeri della GPU}{ric:roof}
+\textbf{1. Due tetti} (\cpuR{20}). Un calcolo non va più veloce del picco di calcolo e non legge la memoria più in fretta della sua banda:
+\[ t\ \ge\ \max\Bigl(\frac{\text{flop}}{\text{picco}},\ \frac{\text{byte letti}}{\text{banda}}\Bigr). \]
+La soglia (\emph{ridge point}) è picco diviso banda: sotto comanda la memoria, sopra il calcolo.
+
+\textbf{2. I numeri cambiano di un ordine di grandezza.}
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ & Banda & Picco & Soglia \\
+\midrule
+CPU, \code{vdpbf16ps} su 8 core & 62,7\,GB/s & 5,4\,TFLOP/s & 86 flop/byte \\
+GPU, FMA fp32 sui core CUDA & 960\,GB/s & circa 60\,TFLOP/s & 62 flop/byte \\
+GPU, tensor core bf16 \(\to\) fp32 & 960\,GB/s & circa 124\,TFLOP/s & 129 flop/byte \\
+\bottomrule
+\end{tabular}
+\end{center}
+La banda della GPU è 15 volte quella della CPU, il picco bf16 23 volte. La soglia invece resta dello stesso ordine: le due macchine sono bilanciate in modo simile.
+
+\textbf{Esempio, il decode dello 0.8B.} Sulla CPU leggere 1,5\,GB costa almeno 23,9\,ms, cioè al massimo 41,8 token/s. Sulla GPU costa almeno 1,57\,ms, cioè al massimo 637 token/s. athanor ne fa 35,7 sulla CPU (85\,\% del tetto) e 441 sulla GPU (69\,\%). Sulla GPU il distacco dal tetto è maggiore, e la sezione E spiega perché: a 1,57\,ms per token pesano i costi fissi, come il lancio di circa 300 kernel.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[x=0.72cm,y=0.95cm,font=\scriptsize]
+  % x = log2(flop/byte), y = log10(GFLOP/s) - 1
+  \draw[-{Latex[length=1.5mm]}] (-2,0) -- (12.6,0) node[anchor=north east,yshift=-9pt] {flop per byte letto dalla memoria principale (scala log)};
+  \draw[-{Latex[length=1.5mm]}] (-2,0) -- (-2,4.6) node[anchor=south west] {GFLOP/s (scala log)};
+  \foreach \x/\l in {-2/0{,}25,0/1,2/4,4/16,6/64,8/256,10/1024,12/4096} {\draw (\x,0) -- (\x,-0.06); \node[below] at (\x,-0.06) {\l};}
+  \foreach \y/\l in {0/10,1/100,2/1000,3/10\,000,4/100\,000} {\draw (-2,\y) -- (-2.08,\y); \node[left] at (-2.08,\y) {\l};}
+  % CPU: 62.7 GB/s, 5.4 TFLOP/s
+  \draw[thick,cambiafr] (-2,0.195) -- (6.43,2.732) -- (12.3,2.732);
+  \node[anchor=west,cambiafr] at (12.35,2.73) {CPU: 5,4 TFLOP/s};
+  \node[anchor=north,cambiafr,rotate=22] at (2.4,1.40) {CPU: 62,7 GB/s};
+  % GPU: 960 GB/s, FFMA 60 TFLOP/s, mma bf16 124 TFLOP/s
+  \draw[thick,nuovofr] (-2,1.380) -- (7.01,4.093) -- (12.3,4.093);
+  \draw[thick,nuovofr,dashed] (5.97,3.778) -- (12.3,3.778);
+  \node[anchor=west,nuovofr] at (12.35,4.10) {GPU, tensor core bf16: 124};
+  \node[anchor=west,nuovofr] at (12.35,3.76) {GPU, FMA fp32: 60};
+  \node[anchor=south,nuovofr,rotate=22] at (2.4,2.75) {GPU: 960 GB/s};
+  % decode points (I = 1)
+  \fill[cambiafr] (0,0.729) circle (2pt) node[below right=1pt,text=black] {athanor CPU, decode: 54 GFLOP/s};
+  \fill[nuovofr] (0,1.821) circle (2pt) node[below right=1pt,text=black] {athanor GPU, decode: 662 GFLOP/s};
+  \draw[dotted] (6.43,0) -- (6.43,2.732); \draw[dotted] (7.01,0) -- (7.01,4.093);
+  \node[anchor=west,font=\tiny] at (6.45,0.25) {86}; \node[anchor=west,font=\tiny] at (7.03,0.55) {129};
+\end{tikzpicture}
+\captionof{figure}{Il roofline delle due macchine sugli stessi assi (scale logaritmiche, unità in GFLOP/s). Le rette sono parallele: stessa fisica, numeri diversi. I punti sono il decode dello 0.8B in athanor, 1,5\,GFLOP per token per i token al secondo.}
+\label{fig:roof}
+\end{minipage}\end{center}
+\inathanor{lo step 9 (decode) è tutto sulla rampa della banda, lo step 10 (prefill) sotto il tetto del calcolo.}
+\end{richiamo}
+
+\begin{richiamo}{riuso}{Virgola mobile e ordine delle somme}{ric:float}
+\textbf{1. I formati} (\cpuR{8}). Un float è segno, esponente e mantissa. Sulla GPU se ne incontrano più che sulla CPU, perché i tensor core lavorano in formati stretti:
+\begin{center}
+\begin{tikzpicture}[x=0.255cm,y=0.42cm,font=\tiny]
+  \newcommand{\fmt}[5]{% y, name, exp bits, mantissa bits, note
+    \node[anchor=east,font=\scriptsize] at (-0.4,#1+0.5) {#2};
+    \draw[fill=cd!35] (0,#1) rectangle (1,#1+1);
+    \draw[fill=cb!30] (1,#1) rectangle (1+#3,#1+1);
+    \draw[fill=ca!25] (1+#3,#1) rectangle (1+#3+#4,#1+1);
+    \node at (0.5,#1+0.5) {s};
+    \ifnum#3>4 \node at (1+#3/2,#1+0.5) {esp. #3};\else \node at (1+#3/2,#1+0.5) {e#3};\fi
+    \ifnum#4>6 \node at (1+#3+#4/2,#1+0.5) {mantissa #4};\else \node at (1+#3+#4/2,#1+0.5) {m#4};\fi
+    \node[anchor=west,font=\scriptsize] at (33.5,#1+0.5) {#5};}
+  \fmt{0}{fp32}{8}{23}{7 cifre decimali; il formato dei conti}
+  \fmt{-1.3}{bf16}{8}{7}{stesso esponente di fp32, 2--3 cifre: i pesi}
+  \fmt{-2.6}{fp16}{5}{10}{3 cifre, ma solo fino a 65\,504}
+  \fmt{-3.9}{fp8 E4M3}{4}{3}{tensor core Blackwell (FP8)}
+  \fmt{-5.2}{fp4 E2M1}{2}{1}{tensor core Blackwell (NVFP4, MXFP4)}
+\end{tikzpicture}
+\end{center}
+\textbf{2. La somma non è associativa} (\cpuR{9}). Ogni somma arrotonda, quindi ordini diversi danno bit diversi. In fp32, dove vicino a \(10^8\) la distanza tra due float vicini vale 8:
+\[ (10^8 + 1) - 10^8 = 0, \qquad\qquad (10^8 - 10^8) + 1 = 1. \]
+\textbf{3. Ogni ordine è un albero.} In fila, a coppie, con più accumulatori: tutti corretti, ognuno con i suoi bit.
+
+\textbf{Che cosa cambia sulla GPU.} Niente nella regola, molto nella pratica. Su una GPU una somma la fanno migliaia di thread, quindi l'albero è per forza largo. E la sua forma può dipendere da quanti blocchi si lanciano, o da quale thread arriva prima (\R{ric:det}). Sulla CPU la regola degli stessi bit chiedeva di sommare in fila. Sulla GPU chiede di fissare un albero e di non cambiarlo mai.
+\end{richiamo}
+
+\begin{richiamo}{riuso}{FMA e subnormali}{ric:fma}
+\textbf{1. FMA} (\cpuR{10}). \(a\cdot b + c\) con un solo arrotondamento alla fine. Sulla GPU è l'istruzione di base: il core CUDA fp32 \emph{è} un'unità FMA (\code{FFMA}), e una moltiplicazione da sola o una somma da sola occupano lo stesso posto.
+
+\textbf{2. Subnormali} (\cpuR{11}). Sotto \(2^{-126}\approx1{,}18\cdot10^{-38}\) i float perdono cifre gradualmente invece di saltare a zero. La CPU li tratta secondo \code{mxcsr}. La GPU li tratta secondo un flag di compilazione (\code{-ftz}): di default li tiene, con \code{--use_fast_math} li azzera.
+
+\textbf{Che cosa cambia sulla GPU.} Su gcc con \code{-std=c11} il compilatore \emph{non} fonde \code{a*b+c} in una FMA se non lo scrivi tu. \code{nvcc} invece lo fa di default, quindi lo stesso codice sorgente può dare bit diversi sulle due macchine. Il riquadro \R{ric:nvccflags} ha un esempio numerico.
+\end{richiamo}
+
+\begin{richiamo}{riuso}{Le tile: riusare i dati vicino al calcolo}{ric:tile}
+\textbf{1. L'idea} (\cpuR{21}). Ogni moltiplicazione-somma usa un \(x\) e un \(w\). Se li si prende ogni volta dalla memoria lenta, il limite è la memoria. Una \emph{tile} di \(r\times c\) uscite tiene i suoi accumulatori vicino al calcolo: ogni \(w\) caricato serve \(r\) volte, ogni \(x\) serve \(c\) volte.
+
+\textbf{2. Sulla GPU i livelli sono due} (figura~\ref{fig:tile}):
+\begin{itemize}
+  \item un \textbf{blocco} di thread calcola una tile grande, per esempio \(64\times64\) uscite. Carica pezzi di \(A\) e \(B\) in \emph{shared memory} (\R{ric:spazi}), una memoria veloce del blocco;
+  \item ogni \textbf{thread} del blocco calcola una sotto-tile piccola, per esempio \(8\times8\), con gli accumulatori nei suoi registri, e legge dalla shared memory.
+\end{itemize}
+\textbf{Esempio.} Tile di blocco \(64\times64\), fetta di \(K\) da 16. Dalla VRAM arrivano \((64+64)\cdot16 = 2048\) valori, che fanno \(64\cdot64\cdot16 = 65\,536\) moltiplicazioni-somme: 32 per valore caricato dalla VRAM. Dentro, un thread con tile \(8\times8\) legge per ogni \(k\) \(8+8\) valori dalla shared memory e fa 64 moltiplicazioni-somme: 4 per valore letto dalla shared.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[scale=0.62,font=\scriptsize]
+  % C = A x B, block tile and thread tile
+  \draw[fill=cb!12] (0,0) rectangle (4,4); \node at (2,-0.4) {\(C\) (\(M\times N\))};
+  \foreach \i in {1,2,3} {\draw[gray!60] (\i,0)--(\i,4); \draw[gray!60] (0,\i)--(4,\i);}
+  \draw[very thick,nuovofr,fill=nuovofr!20] (1,2) rectangle (2,3);
+  \node[nuovofr,anchor=south] at (1.5,4.05) {tile di un blocco};
+  \draw[nuovofr,-{Latex[length=1mm]}] (1.5,4.05) -- (1.5,3.05);
+  \draw[fill=ca!12] (-3.2,0) rectangle (-1.2,4); \node at (-2.2,-0.4) {\(A\)};
+  \draw[fill=ca!40] (-3.2,2) rectangle (-1.2,3); \node[align=center] at (-2.2,4.55) {righe della\\tile};
+  \draw[fill=cc!12] (0,4.9) rectangle (4,6.9); \node[anchor=west] at (4.1,5.9) {\(B\)};
+  \draw[fill=cc!40] (1,4.9) rectangle (2,6.9);
+  % zoom of the block tile
+  \begin{scope}[xshift=8.2cm,yshift=-0.3cm]
+    \draw[fill=nuovofr!8] (0,0) rectangle (4.6,4.6);
+    \foreach \i in {1,...,7} {\draw[gray!50] (\i*0.575,0)--(\i*0.575,4.6); \draw[gray!50] (0,\i*0.575)--(4.6,\i*0.575);}
+    \draw[very thick,keyw,fill=keyw!25] (1.15,2.3) rectangle (1.725,2.875);
+    \node[align=left,anchor=west] at (4.8,3.9) {tile del blocco, \(64\times64\)};
+    \node[align=left,anchor=west] at (4.8,3.2) {\(8\times8 = 64\) thread};
+    \node[align=left,anchor=west,keyw] at (4.8,2.55) {tile di un thread, \(8\times8\):};
+    \node[align=left,anchor=west,keyw] at (4.8,2.0) {64 accumulatori nei registri};
+    \draw[fill=ca!30] (-1.5,0) rectangle (-0.6,4.6); \node[rotate=90] at (-1.05,2.3) {fetta di \(A\) in shared};
+    \draw[fill=cc!30] (0,4.8) rectangle (4.6,5.7); \node at (2.3,5.25) {fetta di \(B\) in shared};
+    \node[anchor=west] at (4.8,1.2) {per ogni \(k\): 8 + 8 letture dalla shared};
+    \node[anchor=west] at (4.8,0.6) {e 64 moltiplicazioni-somme};
+  \end{scope}
+  \draw[dashed,gray] (2,3) -- (8.2,4.3); \draw[dashed,gray] (2,2) -- (8.2,-0.3);
+\end{tikzpicture}
+\captionof{figure}{La tile su due livelli: il blocco porta in shared memory una fetta di \(A\) e una di \(B\), e ogni thread calcola la sua \(8\times8\) con gli accumulatori nei registri. È la tile \(16\times16\) del report CPU, ripetuta su due livelli di memoria.}
+\label{fig:tile}
+\end{minipage}\end{center}
+\inathanor{i kernel del prefill dello step 10 hanno tile \(8\times8\) per thread.}
+\end{richiamo}
+
+\begin{richiamo}{riuso}{Quantizzazione a blocchi e batching}{ric:quant}
+\textbf{1. Blocchi.} Q8\_0: 32 pesi int8 e una scala fp16, 34 byte, 8,5 bit per peso. Il prodotto scalare resta intero, e la scala si applica una volta per blocco:
+\[\textstyle\sum_i (d\,q_i)(d_x p_i) = d\,d_x \sum_i q_i p_i .\]
+\textbf{2. Sulla GPU} la somma intera ha due strumenti. \code{dp4a} fa 4 prodotti int8 e li somma in un int32 in un'istruzione. I tensor core in int8 fanno 4 volte le operazioni dei tensor core bf16 (\R{ric:tc}). Ma convertire un int8 in float sui core CUDA (\code{I2F}) è lento, ed è proprio il collo di bottiglia del kernel Q8\_0 dei prompt di athanor (\R{ric:thr}).
+
+\textbf{3. Batching.} \(B\) utenti insieme leggono i pesi una volta per \(B\) token: l'intensità sale a circa \(B\) flop per byte. Sulla GPU la soglia bf16 è 129 (\R{ric:roof}): in teoria fino a un centinaio di utenti un passo costa quasi come con uno solo. È il caso per cui vLLM è costruito.
+
+\textbf{Esempio.} Per lo 0.8B il tetto di un utente è 637 token/s. Con 64 utenti il passo legge ancora 1,5\,GB (più le loro cache KV) e produce 64 token: in teoria fino a 64 volte i token al secondo totali.
+\end{richiamo}
+
+\begin{richiamo}{riuso}{La legge di Amdahl}{ric:amdahl}
+Se una frazione \(s\) del tempo non accelera, lo speedup non supera mai \(1/s\) (\cpuR{22}): la parte che non accelera diventa il pavimento.
+
+\textbf{Esempio sulla GPU.} Allo step 9 un token di decode durava 2,27\,ms, e solo 1,57 erano la lettura dei pesi. Il resto (0,70\,ms) viene dai costi fissi: il lancio e la coda dei circa 300 kernel, le pause tra un kernel e l'altro. Anche con una banda infinita il passo non scenderebbe sotto 0,70\,ms, cioè 1430 token/s. Sulla CPU la parte seriale era il codice su un thread solo; sulla GPU è spesso ciò che succede \emph{tra} i kernel, o la parte che resta sulla CPU.
+\end{richiamo}

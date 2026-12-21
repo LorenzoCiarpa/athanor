@@ -1,0 +1,207 @@
+% Section D: how the hardware runs a kernel, and where time is lost (new).
+\section{L'architettura in dettaglio: dove si perde tempo}
+\gruppo{L'architettura in dettaglio}
+Cinque concetti che decidono se un kernel corretto è anche veloce. Ognuno ha un equivalente debole sulla CPU, ma sulla GPU pesa molto di più.
+
+\begin{richiamo}{nuovo}{Occupancy: quanti warp stanno in uno SM}{ric:occ}
+\textbf{1. La definizione.} L'\emph{occupancy} è il numero di warp residenti in uno SM diviso il massimo, 48. Un blocco entra in uno SM solo se c'è posto per \emph{tutte} le sue risorse, e le risorse sono quattro:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Risorsa & Limite per SM (5080) & Consumo di un blocco \\
+\midrule
+thread & 1536 (48 warp) & i suoi thread \\
+blocchi & 24 & 1 \\
+registri & 65\,536 & registri per thread \(\times\) thread \\
+shared memory & 100\,KB & la sua shared + 1\,KB riservato dal sistema \\
+\bottomrule
+\end{tabular}
+\end{center}
+I blocchi che entrano sono il \emph{minimo} dei quattro rapporti. La risorsa che finisce per prima decide.
+
+\textbf{2. Cinque esempi, passo per passo.}
+\begin{center}\small
+\begin{tabular}{@{}lccccl@{}}
+\toprule
+Kernel & per thread / blocco & \multicolumn{3}{c}{blocchi per SM secondo} & Risultato \\
+ & & thread & registri & shared & \\
+\midrule
+(a) 256 thread, 32 registri & 8192 reg. & 6 & 8 & --- & 6 blocchi = 48 warp: 100\,\% \\
+(b) 256 thread, 64 registri & 16\,384 reg. & 6 & \textbf{4} & --- & 4 blocchi = 32 warp: 67\,\% \\
+(c) come (b) + 40\,KB di shared & 41\,KB & 6 & 4 & \textbf{2} & 2 blocchi = 16 warp: 33\,\% \\
+(d) 512 thread, 128 registri & 65\,536 reg. & 3 & \textbf{1} & --- & 1 blocco = 16 warp: 33\,\% \\
+(e) 32 thread, 32 registri & 1024 reg. & 48 & 64 & --- & \textbf{24} (limite blocchi) = 24 warp: 50\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+Il caso (d) è il kernel Q8\_0 dei prompt di athanor (\R{ric:thr}). Il caso (e) mostra che blocchi troppo piccoli sprecano lo SM anche con poche risorse: con 24 blocchi al massimo, un blocco da un warp riempie metà degli slot.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.11cm,y=0.5cm]
+  \node[anchor=east] at (-1,2.5) {registri (65\,536)};
+  \node[anchor=east] at (-1,1.25) {shared (100 KB)};
+  \node[anchor=east] at (-1,0) {slot di warp (48)};
+  \foreach \y/\n in {2.1/1,0.85/1,-0.4/1} \draw (0,\y) rectangle (96,\y+0.8);
+  % example (c): 2 blocks, each 16384 regs (1/4 of 96 units = 24), 41 KB of 100 (39.4 units), 8 warps of 48 (16 units)
+  \foreach \b/\c in {0/nuovofr,1/cb} {
+    \draw[fill=\c!40] (\b*24,2.1) rectangle ++(24,0.8);
+    \draw[fill=\c!40] (\b*39.36,0.85) rectangle ++(39.36,0.8);
+    \draw[fill=\c!40] (\b*16,-0.4) rectangle ++(16,0.8);}
+  \node at (24,2.5) {blocco 0 \quad blocco 1};
+  \node[anchor=west] at (97,2.5) {metà libera};
+  \node[anchor=west] at (97,1.25) {\textbf{piena} per un 3º blocco};
+  \node[anchor=west] at (97,0) {due terzi liberi};
+\end{tikzpicture}
+\captionof{figure}{Il caso (c): due blocchi esauriscono la shared memory, mentre registri e slot di warp restano in gran parte liberi. La shared è la risorsa che decide.}
+\label{fig:occ}
+\end{minipage}\end{center}
+\textbf{3. Non è un obiettivo in sé.} L'occupancy serve a coprire la latenza (\R{ric:latenza}). Un kernel con pochi warp ma molto lavoro indipendente in ognuno, per esempio con tile grandi nei registri e molti caricamenti in volo, può andare benissimo al 33\,\%. Il riquadro \R{ric:little} mette le due strade a confronto. Il numero si legge con \code{cudaOccupancyMaxActiveBlocksPerMultiprocessor}, o in Nsight Compute.
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Coalescing: come un warp legge la VRAM}{ric:coal}
+\textbf{1. Le unità di trasferimento.} La memoria non trasferisce byte singoli. Tra L2 e SM i dati viaggiano in \emph{settori} da 32 byte; una linea di cache è di 128 byte, cioè 4 settori. Quando i 32 thread di un warp eseguono un caricamento, l'hardware raccoglie gli indirizzi di tutti e chiede i settori che li contengono. Ogni settore toccato costa intero, anche se se ne usano 4 byte.
+
+\textbf{2. Il caso ideale.} Se il thread \(j\) legge il float \(j\) di un array allineato, i 32 thread chiedono 128 byte consecutivi: 4 settori, tutti usati per intero. Si dice che l'accesso è \emph{coalescente}.
+
+\textbf{3. Gli esempi} (figura~\ref{fig:coal}; float da 4 byte):
+\begin{center}\small
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Il thread \(j\) legge & Byte usati & Settori & Efficienza \\
+\midrule
+\code{x[j]} & 128 & 4 & 100\,\% \\
+\code{x[j + 1]} (non allineato) & 128 & 5 & 80\,\% \\
+\code{x[2*j]} (passo 2) & 128 & 8 & 50\,\% \\
+\code{x[8*j]} (passo 32 byte) & 128 & 32 & 12,5\,\% \\
+\code{x[j*K]} (una colonna di una matrice per righe) & 128 & 32 & 12,5\,\% \\
+\code{((float4*)x)[j]} (16 byte per thread) & 512 & 16 & 100\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+\textbf{4. Array di strutture o struttura di array.} Con \texttt{struct \{float x, y, z, w;\} p[n]}, se i thread leggono solo \code{p[j].x} ogni settore porta 8 float e se ne usano 2: 25\,\%. Con quattro array separati \code{x[n]}, \code{y[n]}, \dots{} la lettura di \code{x[j]} è coalescente.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.19cm,y=0.5cm]
+  \newcommand{\riga}[3]{% y, label, stride
+    \node[anchor=east] at (-0.5,#1+0.4) {#2};
+    \foreach \s in {0,...,7} \draw[fill=gray!8] (\s*8,#1) rectangle ++(8,0.8);
+    \foreach \j in {0,...,7} {\pgfmathtruncatemacro{\w}{\j*#3}\ifnum\w<64 \draw[fill=nuovofr!55] (\w,#1) rectangle ++(1,0.8);\fi}}
+  \riga{3}{\code{x[j]}}{1}
+  \riga{1.6}{\code{x[2*j]}}{2}
+  \riga{0.2}{\code{x[8*j]}}{8}
+  \foreach \s in {0,...,7} \node[font=\tiny,gray] at (\s*8+4,4.15) {s\s};
+  \node[anchor=west] at (65,3.4) {1 settore, pieno};
+  \node[anchor=west] at (65,2.0) {2 settori, a metà};
+  \node[anchor=west] at (65,0.6) {8 settori, a un ottavo};
+\end{tikzpicture}
+\captionof{figure}{I primi 8 thread di un warp (in blu i float letti) su una fila di settori da 32 byte (8 float ciascuno). Il costo è il numero di settori toccati, non il numero di float usati.}
+\label{fig:coal}
+\end{minipage}\end{center}
+\textbf{Esempio, la regola pratica.} Lane consecutive devono leggere indirizzi consecutivi. In una matmul con i pesi salvati per righe (\(K\) contiguo), un warp per riga di pesi con le lane lungo \(K\) legge in modo coalescente. Un thread per riga che scorre \(K\) da solo legge invece con passo \(K\) tra le lane: 12,5\,\%.
+\inathanor{nei GEMV del decode un warp calcola un'uscita e le sue lane leggono pezzi consecutivi da 16 byte della stessa riga di pesi: 512 byte contigui per istruzione.}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Bank conflict nella shared memory}{ric:bank}
+\textbf{1. I banchi.} La shared memory è divisa in 32 \emph{banchi}, ognuno largo 4 byte. La parola da 4 byte all'indirizzo \(a\) sta nel banco \((a/4) \bmod 32\): parole consecutive in banchi consecutivi, e ogni 128 byte si ricomincia. In un ciclo ogni banco serve una parola. Se i 32 thread di un warp leggono 32 parole in 32 banchi diversi, basta un ciclo. Se \(m\) thread chiedono parole \emph{diverse} dello stesso banco, servono \(m\) cicli: un \emph{conflitto} a \(m\) vie. Se chiedono la \emph{stessa} parola, il valore viene distribuito a tutti in un ciclo (\emph{broadcast}).
+
+\textbf{2. L'esempio classico: una tile \(32\times32\) di float.} Con \code{__shared__ float t[32][32]} l'elemento \code{t[r][c]} sta nel banco \((32r + c) \bmod 32 = c\): il banco dipende solo dalla colonna (figura~\ref{fig:bank}).
+\begin{itemize}
+  \item Il thread \(j\) legge \code{t[r][j]}, una riga: banchi \(0,1,\dots,31\). Un ciclo.
+  \item Il thread \(j\) legge \code{t[j][c]}, una colonna: tutti nel banco \(c\). Conflitto a 32 vie, 32 cicli.
+  \item Con \code{float t[32][33]} (una colonna in più, mai usata) l'elemento \code{t[j][c]} sta nel banco \((33j + c) \bmod 32 = (j + c) \bmod 32\): 32 banchi diversi. Un ciclo, al prezzo di 128 byte sprecati.
+\end{itemize}
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\tiny,x=0.32cm,y=0.32cm]
+  \begin{scope}
+    \node[font=\scriptsize\bfseries,anchor=south] at (4,8.3) {\code{t[32][32]}: banco = colonna};
+    \foreach \r in {0,...,7} \foreach \c in {0,...,7} {
+      \pgfmathtruncatemacro{\b}{\c}
+      \pgfmathsetmacro{\h}{\b*45}
+      \draw[fill=nuovofr!\the\numexpr 10+\b*10\relax] (\c,7-\r) rectangle ++(1,1); \node at (\c+0.5,7.5-\r) {\b};}
+    \draw[very thick,cd] (2,0) rectangle (3,8);
+    \node[anchor=north,align=center,font=\scriptsize] at (4,-0.2) {colonna 2: 8 thread,\\tutti nel banco 2};
+  \end{scope}
+  \begin{scope}[xshift=5.2cm]
+    \node[font=\scriptsize\bfseries,anchor=south] at (4,8.3) {\code{t[32][33]}: banco = (riga + colonna) mod 32};
+    \foreach \r in {0,...,7} \foreach \c in {0,...,7} {
+      \pgfmathtruncatemacro{\b}{mod(\r+\c,8)}
+      \draw[fill=cc!\the\numexpr 10+\b*10\relax] (\c,7-\r) rectangle ++(1,1); \pgfmathtruncatemacro{\bb}{\r+\c}\node at (\c+0.5,7.5-\r) {\bb};}
+    \draw[very thick,cd] (2,0) rectangle (3,8);
+    \node[anchor=north,align=center,font=\scriptsize] at (4,-0.2) {colonna 2: banchi 2, 3, \dots, 9,\\tutti diversi};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{Le prime 8 righe e colonne di una tile \(32\times32\), con il numero di banco di ogni elemento. A sinistra una colonna cade tutta in un banco; a destra, con una colonna di padding, ogni riga è spostata di un banco e la colonna si distribuisce.}
+\label{fig:bank}
+\end{minipage}\end{center}
+\textbf{3. Dove nasce.} Le trasposte e le tile lette per colonna sono il caso tipico, come nella matmul, dove una delle due matrici si legge "di traverso". Le soluzioni sono il padding, una disposizione permutata (XOR dell'indice), oppure caricare già trasposto.
+\inathanor{il layout comune Q8\_0\_R16 dello step 12 mette i blocchi a gruppi di 16, prima le 16 scale e poi i valori dei 16 blocchi in 16 byte consecutivi. Così la GPU lo legge dalla shared memory senza conflitti, e la CPU con un solo caricamento.}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Il throughput delle istruzioni}{ric:thr}
+\textbf{1. Non tutte le istruzioni costano uguale.} Sulla CPU \code{vaddps} e \code{vdpbf16ps} partono 2 per ciclo (\cpuR{3}). Sulla GPU le unità per tipo di istruzione sono in numero diverso, e il ritmo cambia molto. Misure su questa 5080 (microbenchmark del 28 novembre, un blocco da 1024 thread per SM, catene indipendenti):
+\begin{center}\small
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Istruzione SASS & Che cosa fa & Molt.-somme per ciclo per SM & Picco \\
+\midrule
+\code{FFMA} & FMA fp32 & 128 & circa 60 TFLOP/s \\
+\code{HFMA2} & 2 FMA bf16 & 128 & circa 60: nessun guadagno sul fp32 \\
+\code{IMAD} & moltiplicazione-somma int32 & 64 & circa 31 TOPS: metà del float \\
+\code{IDP4A} & 4 prodotti int8 sommati in int32 & 256 & circa 124 TOPS \\
+\code{I2F.S8} & converte un int8 in float & 16 conversioni & circa \(3{,}9\cdot10^{12}\) conversioni/s \\
+\code{HMMA} bf16 & tensor core, \R{ric:tc} & 256 & circa 124 TFLOP/s \\
+\code{IMMA} int8 & tensor core int8 & 1024 & 470--495 TOPS \\
+\bottomrule
+\end{tabular}
+\end{center}
+\textbf{2. Le lezioni.} Sui core CUDA l'intero non è più veloce del float: va alla metà. La conversione da int8 a float costa un ottavo di una FMA. L'intero conviene solo dove l'hardware mette insieme più moltiplicatori piccoli: \code{dp4a} e soprattutto i tensor core.
+
+\textbf{Esempio: perché il kernel Q8\_0 dei prompt fa 9 TFLOP/s.} Per ogni gruppo di 512 valori di \(K\) ogni thread esegue 512 \code{FFMA} e 128 \code{I2F.S8} (dal SASS, \R{ric:cc}). In una partizione un'istruzione \code{FFMA} di un warp occupa 1 ciclo, una \code{I2F.S8} 8 cicli (4 conversioni per ciclo per partizione).
+\[ \text{FFMA: } 512 \times 1 = 512 \text{ cicli}, \qquad \text{I2F: } 128 \times 8 = 1024 \text{ cicli}. \]
+Le conversioni da sole occupano il doppio del tempo dei conti: anche con una sovrapposizione perfetta il kernel non supera metà del picco FFMA, circa 30\,TFLOP/s. Ci sono poi un solo blocco per SM (\R{ric:occ}, caso d) e il caricamento del gruppo non sovrapposto al calcolo (\R{ric:volo}). Misurato: circa 9\,TFLOP/s.
+
+\textbf{3. Le strade} (dal vault, ancora da decidere):
+\begin{itemize}
+  \item \textbf{stessi bit}: convertire con il trucco del numero magico. Il byte si mette nella mantissa di \(2^{23}\), cioè \code{0x4B0000xx}, e poi si sottrae: due istruzioni veloci ed esatte invece di una lenta. Più prefetch e tile più grandi;
+  \item \textbf{tensor core bf16}: gli int8 sono esatti in bf16, e la scala si applica dopo la \code{mma}. I bit cambiano rispetto all'ordine canonico;
+  \item \textbf{tensor core int8}, con le attivazioni quantizzate a blocchi di 32 (il \(k=32\) di \code{m16n8k32} è proprio un blocco Q8\_0): 4 volte il bf16, ma cambia la numerica. È l'MMQ di llama.cpp.
+\end{itemize}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{L'effetto coda: blocchi e SM}{ric:coda}
+\textbf{1. Le ondate.} Se in ogni SM entrano \(k\) blocchi (\R{ric:occ}), la GPU ne esegue al massimo \(84\,k\) insieme: un'\emph{ondata}. Una grid di \(B\) blocchi tutti uguali richiede \(\lceil B/(84k)\rceil\) ondate, e l'ultima può essere quasi vuota.
+
+\textbf{2. Esempi con \(k = 1\)} (figura~\ref{fig:coda}):
+\begin{center}\small
+\begin{tabular}{@{}rrl@{}}
+\toprule
+Blocchi & Ondate & Efficienza \\
+\midrule
+84 & 1 & 100\,\% \\
+100 & 2 (84 + 16) & \(100/168 = 60\,\%\) \\
+336 & 4 & 100\,\% \\
+337 & 5 (l'ultima con 1 blocco) & \(337/420 = 80\,\%\) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Nel secondo caso il secondo giro dura quanto il primo con 16 SM al lavoro e 68 fermi.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.11cm,y=0.9cm]
+  \node[anchor=east] at (-1,1.4) {ondata 1};
+  \node[anchor=east] at (-1,0.4) {ondata 2};
+  \foreach \s in {0,...,83} \draw[fill=nuovofr!35,draw=white,line width=0.2pt] (\s,1) rectangle ++(1,0.8);
+  \foreach \s in {0,...,15} \draw[fill=nuovofr!35,draw=white,line width=0.2pt] (\s,0) rectangle ++(1,0.8);
+  \foreach \s in {16,...,83} \draw[fill=gray!12,draw=white,line width=0.2pt] (\s,0) rectangle ++(1,0.8);
+  \draw[decorate,decoration={brace,amplitude=3pt}] (0,1.9) -- (84,1.9) node[midway,above=2pt] {84 SM};
+  \node[anchor=west] at (85,0.4) {68 SM fermi};
+  \draw[-{Latex[length=1.2mm]}] (-0.5,-0.3) -- (-0.5,2.2);
+  \node[anchor=north] at (42,-0.15) {100 blocchi da un SM ciascuno: il tempo è quello di 2 ondate intere};
+\end{tikzpicture}
+\captionof{figure}{L'effetto coda con 100 blocchi su 84 SM.}
+\label{fig:coda}
+\end{minipage}\end{center}
+\textbf{3. I rimedi.} Sono gli stessi della CPU: più pezzi, più piccoli. Allo step C3 la CPU è passata da 4 a 16 task per thread, perché un giro finisse più alla pari. Sulla GPU si lanciano molti blocchi per SM, oppure si divide il lavoro di un blocco lungo \(K\) (\emph{split-K}) quando le uscite sono poche.
+\inathanor{l'attention del decode divide il lavoro per gruppo GQA e a pezzi di 64 chiavi, così anche un contesto corto riempie più SM. I GEMV dividono le righe lunghe su 2 o 4 warp in base a \(K\) soltanto, così i bit di una riga non dipendono dalle altre.}
+\end{richiamo}

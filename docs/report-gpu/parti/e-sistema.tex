@@ -1,0 +1,172 @@
+% Section E: the CPU + GPU system (new).
+\section{Il sistema CPU + GPU}
+\gruppo{Il sistema CPU + GPU}
+Fin qui la GPU era una macchina a sé. In realtà è un \emph{coprocessore}: la CPU le prepara il lavoro, glielo manda e ne raccoglie i risultati, e le due hanno memorie separate. Questa sezione non ha equivalenti nel report CPU, ed è quella che spiega i costi fissi del decode e il MoE dello step 12.
+
+\begin{richiamo}{nuovo}{Due memorie e il PCIe}{ric:pcie}
+\textbf{1. Due macchine.} La CPU ha la sua RAM, la GPU la sua VRAM. Un puntatore della CPU non vale sulla GPU, salvo i casi di \R{ric:pinned}. I dati passano da una all'altra lungo il \textbf{PCIe}, un collegamento seriale a 16 corsie (figura~\ref{fig:sistema}).
+
+\textbf{2. Il conto della banda.} PCIe 5.0 trasferisce 32\,GT/s per corsia con codifica 128b/130b: \(32\times128/130/8 = 3{,}94\)\,GB/s per corsia, 63\,GB/s su 16 corsie, \emph{in ciascuna direzione}. È 15 volte meno della VRAM, e circa quanto la banda della RAM della CPU.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,
+  b/.style={draw,rounded corners=3pt,fill=#1,minimum height=0.9cm,align=center,inner sep=4pt}]
+  \node[b=cambiafr!15,minimum width=2.6cm] (cpu) at (0,1.6) {CPU\\8 core Zen 5};
+  \node[b=cambiafr!8,minimum width=2.6cm] (ram) at (0,-0.4) {RAM DDR5\\64 GB};
+  \node[b=nuovofr!15,minimum width=2.6cm] (gpu) at (8,1.6) {GPU\\84 SM};
+  \node[b=nuovofr!8,minimum width=2.6cm] (vram) at (8,-0.4) {VRAM GDDR7\\16 GB};
+  \draw[{Latex}-{Latex},very thick,cambiafr] (cpu) -- node[left,align=right] {62,7 GB/s\\(misurati)} (ram);
+  \draw[{Latex}-{Latex},line width=3pt,nuovofr] (gpu) -- node[right,align=left] {960 GB/s} (vram);
+  \draw[{Latex}-{Latex},thick,keyw] (cpu) -- node[above,align=center] {PCIe 5.0 x16\\63 GB/s per direzione} node[below,align=center] {2 motori di copia (DMA)} (gpu);
+\end{tikzpicture}
+\captionof{figure}{Il sistema: due processori, due memorie, un collegamento. Lo spessore delle frecce suggerisce la banda.}
+\label{fig:sistema}
+\end{minipage}\end{center}
+
+\textbf{Esempio 1, caricare lo 0.8B.} 1,5\,GB attraversano il PCIe in almeno 24\,ms, una volta sola all'avvio; poi i pesi restano in VRAM, e ogni token li rilegge da lì in 1,57\,ms.
+
+\textbf{Esempio 2, gli esperti del 35B} (Qwen3.6-35B-A3B, Q8\_0). Un esperto ha tre matrici \(512\times2048\): \(3{,}15\) milioni di pesi, \(3{,}34\)\,MB in Q8\_0. Ogni token ne usa 8 per layer su 40 layer, cioè 320 esperti, 1,07\,GB. Leggerli costa:
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Da dove & Un esperto & Un token (320 esperti) \\
+\midrule
+dalla VRAM, sulla GPU (960\,GB/s) & 3,5\,µs & 1,1\,ms \\
+copiato via PCIe (63\,GB/s, teorico) & 53\,µs & 17\,ms \\
+calcolato dalla CPU nella RAM (circa 43\,GB/s, step 12) & 78\,µs & 25\,ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+Nel decode un esperto serve a un solo token: portarlo sulla GPU costa più che calcolarlo dove sta. Per questo athanor tiene in VRAM gli esperti più usati e fa calcolare gli altri alla CPU, in parallelo. Nel prefill di 4096 token invece un esperto serve in media \(4096\cdot8/256 = 128\) token. I 53\,µs della copia si dividono su 128 token, e mandarlo sulla GPU conviene: è ciò che fa Strata, con 3140 token/s contro i 209 di athanor.
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Memoria pinned, DMA e UVA}{ric:pinned}
+\textbf{1. Il DMA.} Le copie sul PCIe le fanno i \emph{motori di copia} della GPU (la 5080 ne ha 2), non la CPU. Leggono e scrivono la RAM da soli, con gli indirizzi \emph{fisici}, mentre la CPU fa altro: è il \emph{DMA} (\emph{direct memory access}).
+
+\textbf{2. Perché serve la memoria pinned} (\cpuR{18}). La memoria di un processo è virtuale: il sistema operativo può spostare una pagina in un'altra posizione fisica o scriverla su disco. Un motore DMA che sta copiando non se ne accorgerebbe. Per questo il DMA lavora solo su pagine \emph{bloccate} (\emph{page-locked}, o \emph{pinned}), che il sistema operativo promette di non toccare. Se si copia da memoria normale (\emph{pageable}), il driver passa per un buffer pinned suo: due copie, e la chiamata non può essere asincrona (figura~\ref{fig:pinned}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,
+  b/.style={draw,rounded corners=2pt,fill=#1,minimum width=2.4cm,minimum height=0.6cm,align=center}]
+  \node[font=\bfseries,anchor=west] at (-1.3,1.0) {memoria normale (pageable)};
+  \node[b=cambiafr!12] (p1) at (0,0) {buffer del programma};
+  \node[b=cambiafr!25,right=2.0cm of p1] (p2) {buffer pinned\\del driver};
+  \node[b=nuovofr!15,right=1.4cm of p2] (p3) {VRAM};
+  \draw[-{Latex}] (p1) -- node[above] {CPU: memcpy} (p2);
+  \draw[-{Latex}] (p2) -- node[above] {DMA} (p3);
+  \node[font=\bfseries,anchor=west] at (-1.3,-1.0) {memoria pinned (\code{cudaMallocHost})};
+  \node[b=cambiafr!25] (q1) at (0,-2.0) {buffer pinned\\del programma};
+  \node[b=nuovofr!15,right=6.4cm of q1] (q3) {VRAM};
+  \draw[-{Latex}] (q1) -- node[above] {DMA: una copia, asincrona} (q3);
+\end{tikzpicture}
+\captionof{figure}{Copiare verso la GPU da memoria normale costa due copie; da memoria pinned una sola, e la CPU è libera intanto.}
+\label{fig:pinned}
+\end{minipage}\end{center}
+\textbf{3. Il prezzo.} La memoria pinned è sottratta al sistema operativo: non può andare in swap, e allocarne tanta è lento. Si alloca una volta e si riusa.
+
+\textbf{4. UVA e memoria mappata.} Con l'\emph{unified virtual addressing} CPU e GPU usano un solo spazio di indirizzi, e un puntatore dice da sé se punta alla RAM o alla VRAM. Una zona pinned \emph{mappata} può essere letta direttamente da un kernel. Ogni lettura attraversa il PCIe, quindi è lenta per byte, ma non serve una copia esplicita (\emph{zero-copy}). Conviene per pochi dati usati una volta.
+
+\inathanor{allo step 12 tutti gli esperti del 35B stanno in RAM pinned (31,9\,GiB) nello stesso layout della VRAM (Q8\_0\_R16), così portarne uno in VRAM è una sola copia DMA. Il kernel che unisce i risultati legge quelli calcolati dalla CPU direttamente dalla memoria pinned, via UVA.}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Stream ed eventi: sovrapporre copie e calcolo}{ric:stream}
+\textbf{1. Lo stream.} Uno \emph{stream} è una coda di operazioni (copie, kernel) che la GPU esegue nell'ordine in cui sono state messe. La CPU accoda e prosegue. Operazioni di stream \emph{diversi} possono sovrapporsi: un kernel di uno stream mentre un motore di copia lavora per un altro.
+
+\textbf{2. L'evento.} Un \emph{evento} è un segnaposto in uno stream. Serve a due cose: misurare il tempo tra due punti (\code{cudaEventElapsedTime}) e far aspettare a uno stream che un altro arrivi a un certo punto (\code{cudaStreamWaitEvent}), senza fermare la CPU.
+
+\textbf{Esempio, la pipeline.} Quattro pezzi di dati: ognuno va copiato sulla GPU (2\,ms), elaborato (3\,ms) e copiato indietro (2\,ms). In uno stream solo costano \(4\times7 = 28\)\,ms. In più stream, con la copia di andata, il kernel e la copia di ritorno su tre motori diversi, i pezzi si accavallano. Comanda la fase più lunga: \(2 + 4\times3 + 2 = 16\)\,ms (figura~\ref{fig:stream}).
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.42cm,y=0.5cm]
+  \newcommand{\op}[4]{\draw[fill=#4] (#1,#2) rectangle ++(#3,0.8);}
+  \node[anchor=east] at (-0.3,3.4) {uno stream};
+  \foreach \k in {0,...,3} {\op{\k*7}{3}{2}{cb!45}\op{\k*7+2}{3}{3}{nuovofr!40}\op{\k*7+5}{3}{2}{cc!45}}
+  \node[anchor=west] at (28.3,3.4) {28 ms};
+  \node[anchor=east] at (-0.3,1.6) {copia di andata};
+  \node[anchor=east] at (-0.3,0.6) {kernel};
+  \node[anchor=east] at (-0.3,-0.4) {copia di ritorno};
+  \foreach \k in {0,...,3} {\op{\k*3}{1.2}{2}{cb!45}\op{2+\k*3}{0.2}{3}{nuovofr!40}\op{5+\k*3}{-0.8}{2}{cc!45}}
+  \node[anchor=west] at (16.3,0.6) {16 ms};
+  \draw[-{Latex[length=1.2mm]}] (0,-1.4) -- (30,-1.4) node[below left] {ms};
+  \foreach \t in {0,4,8,12,16,20,24,28} \node[below,font=\tiny] at (\t,-1.4) {\t};
+\end{tikzpicture}
+\captionof{figure}{Lo stesso lavoro in uno stream e in più stream. Con 2 motori di copia la copia di andata, il kernel e la copia di ritorno di pezzi diversi avvengono insieme.}
+\label{fig:stream}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Il costo del lancio e i CUDA graph}{ric:graph}
+\textbf{1. Che cosa costa un kernel oltre al suo lavoro.} Per lanciarne uno la CPU prepara gli argomenti e il driver scrive un comando nella coda. Poi la GPU distribuisce i blocchi sugli SM, aspetta che finisca l'ultimo (\R{ric:coda}) e passa al kernel dopo. Sono pochi microsecondi, che contano quando un kernel lavora per altrettanto.
+
+\textbf{2. Il caso del decode.} Un passo di decode dello 0.8B lancia circa 300 kernel, molti dei quali minuscoli: norme, RoPE, somme, matrici piccole. Allo step 9 Nsight Systems ha misurato circa 2--3\,µs di costo fisso per kernel, tra avvio e coda, e circa 0,6\,µs di pausa tra un kernel e il successivo. Moltiplicato per 300 dà qualche decimo di millisecondo su un passo di 2,27\,ms, coerente con i 0,70\,ms che mancano al tetto della banda (\R{ric:amdahl}). Senza graph si aggiungerebbe il lavoro della CPU per ogni lancio, e la CPU dovrebbe restare sempre avanti alla GPU.
+
+\textbf{3. Il CUDA graph.} Si registra una volta la sequenza dei lanci (\emph{stream capture}) e poi la si riesegue con una sola chiamata (\code{cudaGraphLaunch}). Il driver conosce in anticipo tutti i nodi e li manda insieme: niente lavoro della CPU per kernel, pause più corte (figura~\ref{fig:graph}).
+
+\textbf{4. Il vincolo.} Un graph riesegue i kernel con \emph{gli stessi argomenti}. Tutto ciò che cambia da un token all'altro, come la posizione o la lunghezza della sequenza, deve stare in memoria della GPU, dove i kernel lo leggono, e non negli argomenti.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.4cm,y=0.5cm]
+  \node[anchor=east] at (-0.3,3.4) {CPU};
+  \node[anchor=east] at (-0.3,2.4) {GPU};
+  \foreach \k in {0,...,5} {\draw[fill=cambiafr!35] (\k*4.2,3) rectangle ++(1.6,0.8); \draw[fill=nuovofr!40] (\k*4.2+1.9,2) rectangle ++(1.4,0.8);}
+  \node[anchor=west] at (25.4,2.9) {senza graph: un lancio per kernel};
+  \node[anchor=east] at (-0.3,0.9) {CPU};
+  \node[anchor=east] at (-0.3,-0.1) {GPU};
+  \draw[fill=cambiafr!35] (0,0.5) rectangle ++(1.6,0.8); \node[anchor=west] at (1.7,0.9) {un \code{cudaGraphLaunch}};
+  \foreach \k in {0,...,5} \draw[fill=nuovofr!40] (1.9+\k*1.65,-0.5) rectangle ++(1.4,0.8);
+  \node[anchor=west] at (25.4,0.4) {con graph: kernel quasi attaccati};
+  \draw[-{Latex[length=1.2mm]}] (0,-1.2) -- (25,-1.2) node[below left] {tempo};
+\end{tikzpicture}
+\captionof{figure}{Sei kernel brevi, lanciati uno per uno o con un graph.}
+\label{fig:graph}
+\end{minipage}\end{center}
+\inathanor{dallo step 9 ogni token è un graph. Le posizioni stanno in un tensore sulla GPU e le chiavi e i valori si scrivono per posizione. L'attention lavora sull'intera cache con la posizione di ogni query. Gli ingressi (token, posizione) si copiano dalla memoria pinned come primo nodo del graph, e la CPU legge alla fine 4 byte. Il primo passo gira senza graph e dimensiona le memorie; il secondo si registra; dal terzo si riesegue. Il decode passò da 287 a 441 token/s, anche grazie ai nuovi GEMV.}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{La CPU dentro il graph}{ric:hostfn}
+\textbf{1. Il nodo host.} \code{cudaLaunchHostFunc(stream, f, dati)} mette in uno stream una funzione \emph{della CPU}. Quando lo stream arriva a quel punto, il driver chiama \code{f} su un thread della CPU, e lo stream prosegue quando \code{f} ritorna. Può far parte di un graph come qualunque kernel.
+
+\textbf{2. A che cosa serve.} A mettere nel graph un lavoro che deve fare la CPU, senza spezzare il graph in pezzi e senza che il thread principale stia ad aspettare.
+
+\textbf{Esempio: un layer MoE allo step 12} (figura~\ref{fig:hostfn}). Il router sulla GPU sceglie 8 esperti per token; alcuni sono in VRAM, altri solo in RAM.
+\begin{enumerate}
+  \item Uno stream laterale copia l'ingresso del layer e le scelte del router in memoria pinned.
+  \item Un nodo host fa calcolare alla CPU gli esperti assenti dalla VRAM, con i kernel AVX-512.
+  \item Intanto, sullo stream principale, la GPU calcola gli esperti presenti.
+  \item Un evento riunisce i due stream, e un kernel di unione legge i risultati della CPU dalla memoria pinned (UVA) e li somma.
+\end{enumerate}
+Quali esperti stanno in VRAM cambia tra un passo e l'altro, aggiornando una tabella in memoria della GPU. Il graph registrato vede le nuove posizioni senza essere registrato di nuovo.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\scriptsize,x=0.5cm,y=0.55cm]
+  \node[anchor=east] at (-0.3,2.4) {stream principale (GPU)};
+  \node[anchor=east] at (-0.3,1.2) {stream laterale};
+  \node[anchor=east] at (-0.3,0) {thread della CPU};
+  \draw[fill=nuovofr!35] (0,2) rectangle ++(3,0.8); \node at (1.5,2.4) {router};
+  \draw[fill=nuovofr!55] (3.6,2) rectangle ++(8,0.8); \node at (7.6,2.4) {esperti in VRAM};
+  \draw[fill=cb!40] (3.2,0.8) rectangle ++(1.6,0.8); \node at (4.0,1.2) {copia};
+  \draw[fill=cambiafr!40] (5.0,-0.4) rectangle ++(7.6,0.8); \node at (8.8,0) {nodo host: esperti assenti, AVX-512};
+  \draw[fill=cc!45] (13.2,2) rectangle ++(2.6,0.8); \node at (14.5,2.4) {unione};
+  \draw[-{Latex[length=1mm]},dashed] (3,2.2) -- (3.2,1.4);
+  \draw[-{Latex[length=1mm]},dashed] (4.8,1.0) -- (5.0,0.2);
+  \draw[-{Latex[length=1mm]},dashed,keyw] (12.6,0.2) -- (13.2,2.2) node[midway,right,keyw] {evento};
+  \draw[-{Latex[length=1.2mm]}] (0,-1.1) -- (17,-1.1) node[below left] {tempo, un layer};
+\end{tikzpicture}
+\captionof{figure}{Un layer MoE allo step 12: GPU e CPU calcolano esperti diversi nello stesso momento, dentro un solo graph.}
+\label{fig:hostfn}
+\end{minipage}\end{center}
+\end{richiamo}
+
+\begin{richiamo}{nuovo}{Tutto è asincrono: misurare e trovare gli errori}{ric:async}
+\textbf{1. Misurare.} Un lancio ritorna appena il lavoro è in coda. Se si misura con l'orologio della CPU senza aspettare la GPU, si misura solo l'accodamento:
+\begin{lstlisting}[style=cu]
+t0 = now(); kernel<<<g, b>>>(...); t1 = now();          // sbagliato: misura il lancio
+cudaEventRecord(e0, s); kernel<<<g, b, 0, s>>>(...); cudaEventRecord(e1, s);
+cudaEventSynchronize(e1); cudaEventElapsedTime(&ms, e0, e1);   // giusto: tempo della GPU
+\end{lstlisting}
+Anche il primo lancio di un kernel costa di più (caricamento del modulo, allocazioni): si scarta un giro di riscaldamento, come per la CPU.
+
+\textbf{Esempio, un errore vero.} Allo step 9 un benchmark di decode partiva subito dopo un prefill. Una chiamata senza logit ritorna appena accodata, quindi il cronometro del decode contava anche la coda del prefill. I numeri a 4096 e 32\,768 token di contesto risultavano da 3 a 8 volte peggiori del vero. La correzione è stata sincronizzare prima di far partire il cronometro.
+
+\textbf{2. Gli errori arrivano in ritardo.} Se un kernel legge fuori da un array, l'errore si vede alla prima chiamata che sincronizza, magari molte righe dopo. Si controlla con \code{cudaGetLastError()} dopo i lanci e \code{cudaDeviceSynchronize()} nei test. \code{compute-sanitizer} fa per la GPU quello che ASan fa per la CPU: \code{memcheck} per gli accessi fuori misura, \code{racecheck} per le corse in shared memory.
+\end{richiamo}
