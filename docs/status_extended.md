@@ -1465,6 +1465,15 @@ Branch `gpu-only`, from `main` at the end of step 14. The GPU line keeps Qwen3.5
 | `docs/MODELS.md`, `docs/contract/qwen35-9b.md`, `qwen36-35b-a3b.md`, `README.md` | Changed | The two models of the gpu-only line; the removed models' contracts marked |
 | `src/core/README.md`, `src/infer/README.md`, `src/net/README.md`, `tools/README.md` | Changed | Examples on models still on the machine; the 35B's measurements marked as such |
 
+Commit `2923eb3`.
+
+#### Against llama.cpp (outside the step's tasks, at the maintainer's request)
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `src/ops/cuda/attn.cu` | Changed | `attn_merge` through `merge_walk`: the loads of 16 pieces at once (`MERGE_AHEAD`), then the same combines in the same order; decode at depth 32,768 +9.3% |
+| `docs/results/2026-12-22-vs-llamacpp/` | New | The first comparison (two llama.cpp builds), the merge's A/B, the profile of `fast_split` |
+
 ---
 
 ## Files by step

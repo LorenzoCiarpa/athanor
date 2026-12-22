@@ -1,0 +1,5 @@
+athanor bench: qwen35 on NVIDIA GeForce RTX 5080, context 32897, 5 runs after 1 warm-up
+tg128@d0            442.6 tok/s  (min 442.5, max 442.7)  2.259 ms/token
+tg128@d4096         403.9 tok/s  (min 403.8, max 403.9)  2.476 ms/token
+tg128@d32768        286.7 tok/s  (min 286.7, max 286.7)  3.488 ms/token
+report: docs/results/2026-12-22-vs-llamacpp/ab/tg-merge-2.json

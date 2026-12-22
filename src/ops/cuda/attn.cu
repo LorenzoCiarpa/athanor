@@ -262,7 +262,49 @@ attn_split(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos,
     }
 }
 
-/* split, second kernel: one block per (query, head) combines its pieces. */
+/* split, second kernel: one block per (query, head) combines its pieces,
+ * in order, as rows does. A decode step has a handful of these blocks (one
+ * per query head), each walking every piece of a long cache: loading one
+ * piece and waiting for it before combining it made the walk a chain of
+ * trips to memory, some 1.5 ms per token over Qwen3.5-0.8B's 6 attention
+ * layers at depth 32,768. So the loads of several pieces (MERGE_AHEAD) go
+ * out at once, and the pieces are then combined one by one: the same combines in
+ * the same order, the same bits. */
+#define MERGE_AHEAD(E) ((E) <= 2 ? 16 : 4)   /* pieces loaded at once */
+#define MERGE_PER_THREAD 2       /* elements of a head per thread, dv ≤ 256 */
+
+template <int E>
+static __device__ __forceinline__ void merge_walk(const float *part, int64_t th, int64_t pieces, int64_t dv,
+                                                  int64_t n, float *m, float *l, float acc[ATTN_PER_THREAD])
+{
+    constexpr int A = MERGE_AHEAD(E);
+    for (int64_t p0 = 0; p0 < n; p0 += A) {
+        float mp[A], lp[A], ap[A][E];
+#pragma unroll
+        for (int u = 0; u < A; u++) {
+            if (p0 + u >= n)
+                break;
+            const float *o = part + (th * pieces + p0 + u) * (dv + 2);
+            mp[u] = o[0], lp[u] = o[1];
+#pragma unroll
+            for (int r = 0; r < E; r++) {
+                const int64_t i = threadIdx.x + (int64_t)r * ATTN_THREADS;
+                ap[u][r] = i < dv ? o[2 + i] : 0.0f;
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < A; u++) {
+            if (p0 + u >= n)
+                break;
+            float a[ATTN_PER_THREAD];
+#pragma unroll
+            for (int r = 0; r < ATTN_PER_THREAD; r++)
+                a[r] = r < E ? ap[u][r] : 0.0f;
+            attn_combine(m, l, acc, mp[u], lp[u], a);
+        }
+    }
+}
+
 static __global__ void __launch_bounds__(ATTN_THREADS)
 attn_merge(const float *part, const int32_t *pos, void *out, int odt, int64_t T, int64_t S, int64_t nh,
            int64_t dv, int64_t pieces)
@@ -273,16 +315,11 @@ attn_merge(const float *part, const int32_t *pos, void *out, int odt, int64_t T,
 #pragma unroll
     for (int r = 0; r < ATTN_PER_THREAD; r++)
         acc[r] = 0.0f;
-    for (int64_t p = 0; p * ATH_ATTN_SPLIT <= last; p++) {
-        const float *o = part + (th * pieces + p) * (dv + 2);
-        float ap[ATTN_PER_THREAD];
-#pragma unroll
-        for (int r = 0; r < ATTN_PER_THREAD; r++) {
-            const int64_t i = threadIdx.x + (int64_t)r * ATTN_THREADS;
-            ap[r] = i < dv ? o[2 + i] : 0.0f;
-        }
-        attn_combine(&m, &l, acc, o[0], o[1], ap);
-    }
+    const int64_t n = last >= 0 ? last / ATH_ATTN_SPLIT + 1 : 0;   /* the pieces up to the query */
+    if (dv <= MERGE_PER_THREAD * ATTN_THREADS)
+        merge_walk<MERGE_PER_THREAD>(part, th, pieces, dv, n, &m, &l, acc);
+    else
+        merge_walk<ATTN_PER_THREAD>(part, th, pieces, dv, n, &m, &l, acc);
     attn_store(out, odt, th, dv, l, acc, last >= 0);
 }
 
