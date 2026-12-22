@@ -76,3 +76,187 @@ extern "C" ath_status ath_ix_compress_launch(const ath_device *d, const ath_tens
         rope_dim / 2, fr, rope_off, comp->data, keys->shape[1]);
     return ath_gpu_launched("ix_compress_kernel");
 }
+
+/* ---- the keys of every query (step 17) ----------------------------------------------
+ *
+ * ix_scores: a thread per (group, query), the reference's chain: each head's
+ * dot product in order of elements with a rounding after every product and
+ * every sum (__fmul_rn, __fadd_rn: no fused multiply-add), relu, the heads
+ * in order, the division by √D: the reference's bits. The query's rows in
+ * shared memory (one address for the whole warp).
+ *
+ * ix_select: a block per query. The budget-th largest score by radix select
+ * over keys that order as the floats do (−0 taken as +0, which compares
+ * equal to it), 8 bits at a time from the top: then every group above it and
+ * the first ones equal to it in order of ids, as the reference picks them;
+ * the ids in ascending order by two scans over the threads' runs of ids. */
+
+#define IXS_THREADS 128
+#define IXT_THREADS 256
+#define IXT_WARPS (IXT_THREADS / 32)
+
+static __global__ void __launch_bounds__(IXS_THREADS)
+ix_scores(const void *q, int qdt, const void *comp, int cdt, const int32_t *pos, int64_t ratio, int64_t t0,
+          int64_t H, int64_t D, int64_t groups, float root, float *scores)
+{
+    extern __shared__ float qs[];   /* [H][D] */
+    const int64_t r = blockIdx.y, t = t0 + r;
+    for (int64_t i = threadIdx.x; i < H * D; i += blockDim.x)
+        qs[i] = k_ld(q, qdt, t * H * D + i);
+    __syncthreads();
+    const int64_t g = (int64_t)blockIdx.x * IXS_THREADS + threadIdx.x;
+    const int64_t cg = ((int64_t)pos[t] + 1) / ratio;
+    if (g >= cg || g >= groups)
+        return;
+    float dt[ATH_IX_MAX_HEADS];
+#pragma unroll
+    for (int h = 0; h < ATH_IX_MAX_HEADS; h++)
+        dt[h] = 0.0f;
+    for (int64_t i = 0; i < D; i++) {
+        const float kv = k_ld(comp, cdt, g * D + i);
+#pragma unroll
+        for (int h = 0; h < ATH_IX_MAX_HEADS; h++)
+            if (h < H)
+                dt[h] = __fadd_rn(dt[h], __fmul_rn(qs[h * D + i], kv));
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < ATH_IX_MAX_HEADS; h++)
+        if (h < H)
+            s = __fadd_rn(s, dt[h] > 0.0f ? dt[h] : 0.0f);
+    scores[r * groups + g] = __fdiv_rn(s, root);
+}
+
+static __device__ __forceinline__ uint32_t ix_key(float s)
+{
+    const uint32_t u = __float_as_uint(s == 0.0f ? 0.0f : s);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/* The exclusive running sum of v over the block, and the total. */
+static __device__ int32_t ix_scan(int32_t v, int32_t *sh, int32_t *total)
+{
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int32_t inc = v;
+    for (int o = 1; o < 32; o <<= 1) {
+        const int32_t n = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o)
+            inc += n;
+    }
+    if (lane == 31)
+        sh[w] = inc;
+    __syncthreads();
+    if (w == 0) {
+        const int32_t x = lane < IXT_WARPS ? sh[lane] : 0;
+        int32_t xi = x;
+        for (int o = 1; o < 32; o <<= 1) {
+            const int32_t n = __shfl_up_sync(0xffffffffu, xi, o);
+            if (lane >= o)
+                xi += n;
+        }
+        if (lane < IXT_WARPS)
+            sh[lane] = xi - x;
+        if (lane == IXT_WARPS - 1)
+            sh[IXT_WARPS] = xi;
+    }
+    __syncthreads();
+    const int32_t r = sh[w] + inc - v;
+    *total = sh[IXT_WARPS];
+    __syncthreads();                                  /* sh is used again */
+    return r;
+}
+
+static __global__ void __launch_bounds__(IXT_THREADS)
+ix_select(const float *scores, int64_t groups, const int32_t *pos, int64_t ratio, int64_t budget, int64_t t0,
+          int64_t rs, int32_t *idx, int32_t *last)
+{
+    __shared__ int32_t hist[256], sh[IXT_WARPS + 1], s_want;
+    __shared__ uint32_t s_prefix;
+    const int tid = threadIdx.x;
+    const int64_t r = blockIdx.x, t = t0 + r, p = pos[t], cg = (p + 1) / ratio;
+    int32_t *out = idx + t * rs;
+    const float *sc = scores + r * groups;
+    if (cg <= budget) {                               /* every token up to the query */
+        for (int64_t j = tid; j <= p; j += IXT_THREADS)
+            out[j] = (int32_t)j;
+        if (tid == 0)
+            last[t] = (int32_t)p;
+        return;
+    }
+    uint32_t prefix = 0, mask = 0;
+    int32_t want = (int32_t)budget;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;                                /* IXT_THREADS == 256 */
+        __syncthreads();
+        for (int64_t g = tid; g < cg; g += IXT_THREADS) {
+            const uint32_t key = ix_key(sc[g]);
+            if ((key & mask) == prefix)
+                atomicAdd(&hist[(key >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t cum = 0;
+            int dsel = 0;
+            for (int dd = 255; dd >= 0; dd--) {
+                if (cum + hist[dd] >= want) {
+                    dsel = dd;
+                    break;
+                }
+                cum += hist[dd];
+            }
+            s_prefix = prefix | ((uint32_t)dsel << shift);
+            s_want = want - cum;
+        }
+        __syncthreads();
+        prefix = s_prefix, want = s_want;
+        mask |= 255u << shift;
+    }
+    /* prefix: the budget-th largest key; want: how many equal to it are taken */
+    const int64_t per = (cg + IXT_THREADS - 1) / IXT_THREADS, c0 = tid * per;
+    const int64_t c1 = c0 + per < cg ? c0 + per : cg;
+    int32_t eq = 0, tot = 0;
+    for (int64_t g = c0; g < c1; g++)
+        eq += ix_key(sc[g]) == prefix;
+    const int32_t eq0 = ix_scan(eq, sh, &tot);
+    int32_t sel = 0;
+    for (int64_t g = c0, e = eq0; g < c1; g++) {
+        const uint32_t key = ix_key(sc[g]);
+        sel += key > prefix || (key == prefix && e++ < want);
+    }
+    int32_t at = ix_scan(sel, sh, &tot);
+    for (int64_t g = c0, e = eq0; g < c1; g++) {
+        const uint32_t key = ix_key(sc[g]);
+        if (key > prefix || (key == prefix && e++ < want)) {
+            for (int64_t q = 0; q < ratio; q++)
+                out[at * ratio + q] = (int32_t)(g * ratio + q);
+            at++;
+        }
+    }
+    const int64_t base = (int64_t)tot * ratio, u0 = cg * ratio;   /* the unfinished group */
+    for (int64_t j = u0 + tid; j <= p; j += IXT_THREADS)
+        out[base + j - u0] = (int32_t)j;
+    if (tid == 0)
+        last[t] = (int32_t)(base + p - u0);
+}
+
+extern "C" ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+                                              const ath_tensor *pos, int64_t ratio, int64_t budget, int64_t t0,
+                                              int64_t n, float *scores, ath_tensor *idx, ath_tensor *last)
+{
+    const int64_t H = q->shape[1], D = q->shape[2], groups = comp->shape[0];
+    if (n == 0)
+        return ATH_OK;
+    ATH_CHECK(ath_gpu_use(d));
+    const float root = sqrtf((float)D);
+    if (groups > 0) {
+        const dim3 grid((unsigned)((groups + IXS_THREADS - 1) / IXS_THREADS), (unsigned)n);
+        ix_scores<<<grid, IXS_THREADS, (size_t)(H * D) * sizeof(float), k_stream(d)>>>(
+            q->data, q->dtype, comp->data, comp->dtype, (const int32_t *)pos->data, ratio, t0, H, D, groups, root,
+            scores);
+        ATH_CHECK(ath_gpu_launched("ix_scores"));
+    }
+    ix_select<<<(unsigned)n, IXT_THREADS, 0, k_stream(d)>>>(scores, groups, (const int32_t *)pos->data, ratio, budget,
+                                                            t0, idx->shape[1], (int32_t *)idx->data,
+                                                            (int32_t *)last->data);
+    return ath_gpu_launched("ix_select");
+}

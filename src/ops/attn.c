@@ -64,7 +64,8 @@ static float kvld(kvt a, int64_t i)
     return ath_round_to(a.rnd, (float)((const int8_t *)a.t->data)[i] * ((const float *)a.s->data)[i / a.g]);
 }
 
-static void attn_core(const ath_tensor *q, kvt k, kvt v, const ath_tensor *pos, float scale, ath_tensor *out)
+static void attn_core(const ath_tensor *q, kvt k, kvt v, const ath_tensor *pos, const int32_t *idx, int64_t rs,
+                      float scale, ath_tensor *out)
 {
     const int64_t T = q->shape[0], nh = q->shape[1], d = q->shape[2];
     const int64_t S = k.t->shape[0], nkv = k.t->shape[1], dv = v.t->shape[2];
@@ -77,9 +78,10 @@ static void attn_core(const ath_tensor *q, kvt k, kvt v, const ath_tensor *pos, 
             const int64_t qb = (t * nh + h) * d;
             float max = -INFINITY;
             for (int64_t j = 0; j <= last; j++) {
+                const int64_t r = idx ? idx[t * rs + j] : j;   /* step 17: the row of key j */
                 float s = 0.0f;
                 for (int64_t i = 0; i < d; i++)
-                    s += ld(q, qb + i) * kvld(k, (j * nkv + kh) * d + i);
+                    s += ld(q, qb + i) * kvld(k, (r * nkv + kh) * d + i);
                 s *= scale;
                 if (s > max)
                     max = s;
@@ -88,13 +90,14 @@ static void attn_core(const ath_tensor *q, kvt k, kvt v, const ath_tensor *pos, 
             for (int64_t i = 0; i < dv; i++)
                 acc[i] = 0.0f;
             for (int64_t j = 0; j <= last; j++) {
+                const int64_t r = idx ? idx[t * rs + j] : j;
                 float s = 0.0f;
                 for (int64_t i = 0; i < d; i++)
-                    s += ld(q, qb + i) * kvld(k, (j * nkv + kh) * d + i);
+                    s += ld(q, qb + i) * kvld(k, (r * nkv + kh) * d + i);
                 float e = expf(s * scale - max);
                 sum += e;
                 for (int64_t i = 0; i < dv; i++)
-                    acc[i] += e * kvld(v, (j * nkv + kh) * dv + i);
+                    acc[i] += e * kvld(v, (r * nkv + kh) * dv + i);
             }
             for (int64_t i = 0; i < dv; i++)
                 st(out, (t * nh + h) * dv + i, acc[i] / sum);
@@ -106,7 +109,7 @@ ath_status ath_attn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tens
                         float scale, ath_tensor *out)
 {
     ATH_CHECK(args(q, k, v, pos, out, OPS_HOST));
-    attn_core(q, (kvt){k, NULL, q->dtype, 1}, (kvt){v, NULL, q->dtype, 1}, pos, scale, out);
+    attn_core(q, (kvt){k, NULL, q->dtype, 1}, (kvt){v, NULL, q->dtype, 1}, pos, NULL, 0, scale, out);
     return ATH_OK;
 }
 
@@ -136,7 +139,7 @@ ath_status ath_attn_q8_ref(const ath_tensor *q, const ath_tensor *k, const ath_t
 {
     ATH_CHECK(args_q8(q, k, ks, v, vs, pos, out, OPS_HOST));
     attn_core(q, (kvt){k, ks, q->dtype, k->shape[2] / ks->shape[2]}, (kvt){v, vs, q->dtype, v->shape[2] / vs->shape[2]},
-              pos, scale, out);
+              pos, NULL, 0, scale, out);
     return ATH_OK;
 }
 
@@ -188,5 +191,67 @@ ath_status ath_attn_gpu(const ath_device *d, const ath_tensor *q, const ath_tens
     ath_status st = ath_attn_launch(d, q, k, v, pos, scale, part, out);
     if (part)
         ath_dev_arena_reset(scratch, mark);   /* the next work on the stream comes after the kernels */
+    return st;
+}
+
+/* ---- keys picked per query (step 17) ------------------------------------------------ */
+
+static ath_status args_idx(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, const ath_tensor *idx,
+                           const ath_tensor *last, const ath_tensor *out, ops_where where)
+{
+    ATH_CHECK(ops_tensor(idx, ATH_DTYPE_I32, op, "idx"));
+    if (idx->ndim != 2 || q->ndim < 1 || idx->shape[0] != q->shape[0])
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "idx must be [T, rs]");
+    ATH_CHECK(args(q, k, v, last, out, where));   /* last as the positions: [T], i32 */
+    ATH_CHECK(OPS_PLACE(op, where, idx));
+    const int64_t T = q->shape[0], rs = idx->shape[1], S = k->shape[0];
+    for (int64_t t = 0; where == OPS_HOST && t < T; t++) {
+        const int32_t l = ((const int32_t *)last->data)[t];
+        if (l < 0 || l >= rs)
+            return ops_fail(ATH_ERR_RANGE, op, "query %lld: %d keys, more than the %lld of idx", (long long)t, l + 1,
+                            (long long)rs);
+        for (int32_t j = 0; j <= l; j++) {
+            const int32_t r = ((const int32_t *)idx->data)[t * rs + j];
+            if (r < 0 || r >= S)
+                return ops_fail(ATH_ERR_RANGE, op, "query %lld: key %d at row %d outside the %lld rows", (long long)t,
+                                j, r, (long long)S);
+        }
+    }
+    return ATH_OK;
+}
+
+ath_status ath_attn_idx_ref(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, const ath_tensor *idx,
+                            const ath_tensor *last, float scale, ath_tensor *out)
+{
+    ATH_CHECK(args_idx(q, k, v, idx, last, out, OPS_HOST));
+    attn_core(q, (kvt){k, NULL, q->dtype, 1}, (kvt){v, NULL, q->dtype, 1}, last, idx->data, idx->shape[1], scale,
+              out);
+    return ATH_OK;
+}
+
+ath_status ath_attn_idx_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                            const ath_tensor *idx, const ath_tensor *last, float scale, ath_dev_arena *scratch,
+                            ath_tensor *out)
+{
+    ATH_CHECK(args_idx(q, k, v, idx, last, out, OPS_GPU));
+    const int64_t T = q->shape[0], nh = q->shape[1], hd = q->shape[2], rs = idx->shape[1], dv = v->shape[2];
+    const bool fits = (k->dtype == ATH_DTYPE_BF16 || k->dtype == ATH_DTYPE_F32) && k->dtype == v->dtype &&
+                      hd <= 256 && dv <= 256 && hd % 8 == 0 && dv % 8 == 0 && (uintptr_t)k->data % 16 == 0 &&
+                      (uintptr_t)v->data % 16 == 0;
+    if (!fits)
+        return ops_fail(ATH_ERR_UNSUPPORTED, op, "picked keys on the GPU: bf16 or f32, d and dv multiples of 8 up "
+                                                 "to 256, aligned");
+    float *part = NULL;
+    ath_dev_arena_pos mark = {0};
+    if (scratch && T <= ATH_ATTN_SPLIT_MAX_T && T > 0) {
+        const int64_t pieces = (rs + ATH_ATTN_SPLIT - 1) / ATH_ATTN_SPLIT;
+        mark = ath_dev_arena_mark(scratch);
+        part = ath_dev_arena_alloc(scratch, (size_t)(T * nh * pieces * (dv + 2)) * sizeof(float), 0);
+        if (!part)
+            return ATH_ERR_NOMEM;
+    }
+    ath_status st = ath_attn_idx_launch(d, q, k, v, idx, last, scale, part, out);
+    if (part)
+        ath_dev_arena_reset(scratch, mark);
     return st;
 }

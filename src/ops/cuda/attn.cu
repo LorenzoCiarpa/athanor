@@ -50,12 +50,27 @@
  * arithmetic after the load is the same either way, so attention over an
  * int8 cache gives the bits it gives over the cache those values make. */
 typedef struct {
-    const void  *p;
-    int          dt;     /* ATH_DTYPE_F32, ATH_DTYPE_BF16 or ATH_DTYPE_I8 */
-    const float *s;      /* I8: the group scales                          */
-    int          rnd;    /* I8: the dtype the values round to             */
-    int64_t      g;      /* I8: values per scale                          */
+    const void    *p;
+    int            dt;   /* ATH_DTYPE_F32, ATH_DTYPE_BF16 or ATH_DTYPE_I8 */
+    const float   *s;    /* I8: the group scales                          */
+    int            rnd;  /* I8: the dtype the values round to             */
+    int64_t        g;    /* I8: values per scale                          */
+    const int32_t *idx;  /* step 17 (fast kernels): key j of query t is   */
+    int64_t        rs;   /* row idx[t · rs + j]; NULL: row j              */
 } kvsrc;
+
+/* The row of key j (idx already at the query's own list). */
+static __device__ __forceinline__ int64_t kv_row(const kvsrc &a, int64_t j)
+{
+    return a.idx ? (int64_t)__ldg(a.idx + j) : j;
+}
+
+/* The keys and values of query t: its own list of rows, if any. */
+static __device__ __forceinline__ void kv_query(kvsrc &k, kvsrc &v, int64_t t)
+{
+    if (k.idx)
+        k.idx += t * k.rs, v.idx += t * v.rs;
+}
 
 /* Element i of a [S, nkv, n] buffer. */
 static __device__ __forceinline__ float kv_ld(kvsrc a, int64_t i)
@@ -339,8 +354,9 @@ attn_merge(const float *part, const int32_t *pos, void *out, int odt, int64_t T,
  * out of L2, and those kernels took some 80 µs more per token at depth
  * 32,768 than at depth 0.
  *
- * A head's arithmetic is the same whatever G is, so rows (G = 1: prompts)
- * and split (G = FAST_SPLIT_G: decode) give the same bits, and decoding a
+ * A head's arithmetic is the same whatever G is, so rows (G = FAST_ROWS_G
+ * or 1: prompts; 1 before step 17) and split (G = FAST_SPLIT_G: decode)
+ * give the same bits, and decoding a
  * token gives the bits of the last row of a prompt that ends with it. Step
  * 15 replaced step 9's layout: a softmax per tile of 32 keys over the whole
  * block, three barriers per tile, the values loaded after the scores, 4
@@ -352,6 +368,9 @@ attn_merge(const float *part, const int32_t *pos, void *out, int odt, int64_t T,
 #define FAST_WARPS (ATTN_THREADS / ATH_WARP)
 #define FAST_WSP (ATH_WARP + 2 * ATTN_MAX_GROUP)      /* a warp's scratch: probabilities, corrections, maxima */
 #define FAST_SPLIT_G 2       /* query heads per block of fast_split: 140 registers (4: 187, and slower) */
+#ifndef FAST_ROWS_G
+#define FAST_ROWS_G 4        /* query heads per block of fast_rows (step 17) */
+#endif
 static_assert(ATTN_MAX_GROUP * FAST_KEYS == ATH_WARP, "a group's scores: one per lane");
 
 /* 8 elements of a row of keys or values, as loaded (streaming: see above). */
@@ -452,10 +471,14 @@ static __device__ __forceinline__ void fast_piece(const float *qs, float *wsp, f
     for (int64_t t0 = j0 + FAST_KEYS * warp; t0 < j1; t0 += FAST_KEYS * FAST_WARPS) {
         const int n = (int)(j1 - t0 < FAST_KEYS ? j1 - t0 : FAST_KEYS);
         kvrow<DT> kr[FAST_KEYS], vr[FAST_KEYS];
+        int64_t row[FAST_KEYS];
+#pragma unroll
+        for (int q = 0; q < FAST_KEYS; q++)
+            row[q] = q < n ? kv_row(k, t0 + q) : 0;
 #pragma unroll
         for (int q = 0; q < FAST_KEYS; q++)
             if (q < n && kq)
-                kvrow_ld(k, (((t0 + q) * nkv + kh) * d) / 8 + lane, kr[q]);
+                kvrow_ld(k, ((row[q] * nkv + kh) * d) / 8 + lane, kr[q]);
             else
                 kvrow_zero(kr[q]);
         /* each lane's parts of the group's 8G dots */
@@ -476,7 +499,7 @@ static __device__ __forceinline__ void fast_piece(const float *qs, float *wsp, f
 #pragma unroll
         for (int q = 0; q < FAST_KEYS; q++)
             if (q < n && vq)
-                kvrow_ld(v, (((t0 + q) * nkv + kh) * dv) / 8 + lane, vr[q]);
+                kvrow_ld(v, ((row[q] * nkv + kh) * dv) / 8 + lane, vr[q]);
             else
                 kvrow_zero(vr[q]);
         /* the score of head gj and key qj on this lane; the group's softmax:
@@ -566,39 +589,53 @@ static __device__ __forceinline__ void fast_piece(const float *qs, float *wsp, f
     __syncthreads();                                     /* the next piece overwrites xst and xch */
 }
 
-template <int DT>
+/* rows: a block per query and group of G query heads (step 17: G > 1, the
+ * heads that share a key head read its keys once), the pieces in order;
+ * each head's arithmetic is G = 1's. */
+template <int DT, int G>
 static __global__ void __launch_bounds__(ATTN_THREADS)
 fast_rows(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos, void *out,
           int odt, int64_t T, int64_t S, int64_t nh, int64_t nkv, int64_t d, int64_t dv, float scale)
 {
-    __shared__ float qs[FAST_DIM], wsp[FAST_WARPS * FAST_WSP], xst[(FAST_WARPS - 1) * 2],
-        xch[(FAST_WARPS - 1) * FAST_DIM];
+    __shared__ float qs[G * FAST_DIM], wsp[FAST_WARPS * FAST_WSP], xst[(FAST_WARPS - 1) * G * 2],
+        xch[(FAST_WARPS - 1) * G * FAST_DIM];
     const int lane = threadIdx.x % ATH_WARP, warp = threadIdx.x / ATH_WARP;
-    const int64_t th = blockIdx.x, t = th / nh, kh = th % nh / (nh / nkv);
+    const int64_t hg = nh / G, t = blockIdx.x / hg, h0 = (int64_t)(blockIdx.x % hg) * G;
+    const int64_t kh = h0 / (nh / nkv);
     const int64_t last = attn_last(pos, S, T, t);
+    kv_query(k, v, t);
 #pragma unroll
-    for (int r = 0; r < FAST_DIM / ATTN_THREADS; r++) {
+    for (int r = 0; r < G * FAST_DIM / ATTN_THREADS; r++) {
         const int64_t i = threadIdx.x + (int64_t)r * ATTN_THREADS;
-        if (i < d)
-            qs[i] = k_ld(q, qdt, th * d + i);
+        if (i < G * d)
+            qs[i] = k_ld(q, qdt, (t * nh + h0) * d + i);
     }
     __syncthreads();
-    float m = -INFINITY, l = 0.0f, acc[ATTN_PER_THREAD];
+    float m[G], l[G], acc[G][ATTN_PER_THREAD];
 #pragma unroll
-    for (int r = 0; r < ATTN_PER_THREAD; r++)
-        acc[r] = 0.0f;
+    for (int g = 0; g < G; g++) {
+        m[g] = -INFINITY, l[g] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < ATTN_PER_THREAD; r++)
+            acc[g][r] = 0.0f;
+    }
     for (int64_t j0 = 0; j0 <= last; j0 += ATH_ATTN_SPLIT) {
         const int64_t j1 = j0 + ATH_ATTN_SPLIT < last + 1 ? j0 + ATH_ATTN_SPLIT : last + 1;
         float mp[ATTN_MAX_GROUP], lp[ATTN_MAX_GROUP], ap[ATTN_MAX_GROUP][8];
-        fast_piece<DT, 1>(qs, wsp, xst, xch, k, v, nkv, kh, d, dv, scale, j0, j1, mp, lp, ap);
+        fast_piece<DT, G>(qs, wsp, xst, xch, k, v, nkv, kh, d, dv, scale, j0, j1, mp, lp, ap);
         if (warp == 0)
-            attn_combine(&m, &l, acc, mp[0], lp[0], ap[0]);
+#pragma unroll
+            for (int g = 0; g < G; g++)
+                attn_combine(&m[g], &l[g], acc[g], mp[g], lp[g], ap[g]);
     }
     if (warp == 0)
 #pragma unroll
-        for (int i = 0; i < 8; i++)
-            if (8 * lane + i < dv)
-                k_st(out, odt, th * dv + 8 * lane + i, last >= 0 ? __fdiv_rn(acc[i], l) : NAN);
+        for (int g = 0; g < G; g++)
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                if (8 * lane + i < dv)
+                    k_st(out, odt, (t * nh + h0 + g) * dv + 8 * lane + i,
+                         last >= 0 ? __fdiv_rn(acc[g][i], l[g]) : NAN);
 }
 
 /* Block (group of G query heads, piece, query): the head groups vary
@@ -618,6 +655,7 @@ fast_split(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos, float *
     if (j0 > last)
         return;
     const int64_t j1 = j0 + ATH_ATTN_SPLIT < last + 1 ? j0 + ATH_ATTN_SPLIT : last + 1;
+    kv_query(k, v, t);
 #pragma unroll
     for (int r = 0; r < G * FAST_DIM / ATTN_THREADS; r++) {   /* the loads at once */
         const int64_t i = threadIdx.x + (int64_t)r * ATTN_THREADS;
@@ -667,11 +705,19 @@ static ath_status attn_run(const ath_device *d, const ath_tensor *q, kvsrc k, kv
     ATH_CHECK(ath_gpu_use(d));
     const bool kvdt = k.dt == v.dt && (k.dt == ATH_DTYPE_BF16 || k.dt == ATH_DTYPE_F32 || k.dt == ATH_DTYPE_I8);
     const bool fast = hd <= FAST_DIM && dv <= FAST_DIM && hd % 8 == 0 && dv % 8 == 0 && aligned && kvdt;
+    if (k.idx && !fast)
+        return ATH_ERR_UNSUPPORTED;                  /* picked keys: the fast kernels only */
     if (fast && !part) {
+        /* FAST_ROWS_G heads per block where the group size is a multiple */
+        const bool many = (nh / nkv) % FAST_ROWS_G == 0;
         fast_dispatch(k.dt, [&](auto r) {
             constexpr int DT = decltype(r)::dt;
-            fast_rows<DT><<<(unsigned)(T * nh), ATTN_THREADS, 0, k_stream(d)>>>(q->data, q->dtype, k, v, p, out->data,
-                                                                               out->dtype, T, S, nh, nkv, hd, dv, scale);
+            if (many)
+                fast_rows<DT, FAST_ROWS_G><<<(unsigned)(T * nh / FAST_ROWS_G), ATTN_THREADS, 0, k_stream(d)>>>(
+                    q->data, q->dtype, k, v, p, out->data, out->dtype, T, S, nh, nkv, hd, dv, scale);
+            else
+                fast_rows<DT, 1><<<(unsigned)(T * nh), ATTN_THREADS, 0, k_stream(d)>>>(
+                    q->data, q->dtype, k, v, p, out->data, out->dtype, T, S, nh, nkv, hd, dv, scale);
         });
         return ath_gpu_launched("attn fast_rows");
     }
@@ -715,9 +761,20 @@ extern "C" ath_status ath_attn_launch(const ath_device *d, const ath_tensor *q, 
                                       const ath_tensor *v, const ath_tensor *pos, float scale, float *part,
                                       ath_tensor *out)
 {
-    const kvsrc ks = {k->data, k->dtype, NULL, 0, 1}, vs = {v->data, v->dtype, NULL, 0, 1};
+    const kvsrc ks = {k->data, k->dtype, NULL, 0, 1, NULL, 0}, vs = {v->data, v->dtype, NULL, 0, 1, NULL, 0};
     const bool aligned = (uintptr_t)k->data % 16 == 0 && (uintptr_t)v->data % 16 == 0;
     return attn_run(d, q, ks, vs, k->shape[0], k->shape[1], v->shape[2], aligned, pos, scale, part, out);
+}
+
+extern "C" ath_status ath_attn_idx_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *k,
+                                          const ath_tensor *v, const ath_tensor *idx, const ath_tensor *last,
+                                          float scale, float *part, ath_tensor *out)
+{
+    const int64_t rs = idx->shape[1];
+    const kvsrc ks = {k->data, k->dtype, NULL, 0, 1, (const int32_t *)idx->data, rs};
+    const kvsrc vs = {v->data, v->dtype, NULL, 0, 1, (const int32_t *)idx->data, rs};
+    const bool aligned = (uintptr_t)k->data % 16 == 0 && (uintptr_t)v->data % 16 == 0;
+    return attn_run(d, q, ks, vs, rs, k->shape[1], v->shape[2], aligned, last, scale, part, out);
 }
 
 extern "C" ath_status ath_attn_q8_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *k,
@@ -725,8 +782,8 @@ extern "C" ath_status ath_attn_q8_launch(const ath_device *d, const ath_tensor *
                                          const ath_tensor *pos, float scale, float *part, ath_tensor *out)
 {
     const int64_t gk = k->shape[2] / ks->shape[2], gv = v->shape[2] / vs->shape[2];
-    const kvsrc kq = {k->data, ATH_DTYPE_I8, (const float *)ks->data, q->dtype, gk};
-    const kvsrc vq = {v->data, ATH_DTYPE_I8, (const float *)vs->data, q->dtype, gv};
+    const kvsrc kq = {k->data, ATH_DTYPE_I8, (const float *)ks->data, q->dtype, gk, NULL, 0};
+    const kvsrc vq = {v->data, ATH_DTYPE_I8, (const float *)vs->data, q->dtype, gv, NULL, 0};
     /* the 8-value loads of the fast kernels need 8 values under one scale */
     const bool aligned = (uintptr_t)k->data % 8 == 0 && (uintptr_t)v->data % 8 == 0 && gk % 8 == 0 && gv % 8 == 0;
     return attn_run(d, q, kq, vq, k->shape[0], k->shape[1], v->shape[2], aligned, pos, scale, part, out);

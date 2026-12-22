@@ -213,39 +213,46 @@ static double score(const float *got, const float *want, int64_t n)
 
 /* The tiny model on a GPU, in f32 and in bf16, all at once, in pieces and
  * token by token, against the CPU: the experts in device memory in bf16
- * (the CPU's dequantized values), the n-gram rows from the host. */
+ * (the CPU's dequantized values), the n-gram rows from the host. Also the
+ * sparse model (a budget of 4: sparse attention from position 5, step 17). */
 ATH_TEST(qwen4_tiny_gpu)
 {
     GPU_OR_SKIP();
     ath_arena a, scratch;
     ath_arena_init(&a, 0);
     ath_arena_init(&scratch, 0);
-    ath_model m;
-    tmpdir d;
-    ATH_REQUIRE_OK(open_tiny_qwen4(&a, &m, &d, 7, false));
-    ath_engine e;
-    ATH_REQUIRE_OK(ath_engine_open(&e, &m, 0, &a));
-    ATH_REQUIRE(e.tier != NULL);
-    ATH_EXPECT(e.tier->slots == Q4_E && e.tier->layers[0].dev_dtype == ATH_DTYPE_BF16);
-    static const struct { const int *sizes; int n; const char *name; } runs[] = {
-        {whole, 1, "at once"}, {split, 3, "5 + 1 + 6"}, {single, NTOK, "one at a time"}};
-    const ath_dtype acts[2] = {ATH_DTYPE_F32, ATH_DTYPE_BF16};
-    for (int k = 0; k < 2; k++) {
-        float cpu[NTOK * Q4_V], gpu[NTOK * Q4_V];
-        ath_state sc, sg;
-        ATH_REQUIRE_OK(run_pieces(&m, whole, 1, acts[k], &a, &scratch, NULL, NULL, &sc, cpu));
-        for (int r = 0; r < 3; r++) {
-            ATH_REQUIRE_OK(run_pieces(&m, runs[r].sizes, runs[r].n, acts[k], &a, &scratch, &e.exec, &e, &sg, gpu));
-            const double s = score(gpu, cpu, NTOK * Q4_V);
-            printf("    %s, GPU %-14s against the CPU %.2e\n", ath_dtype_name(acts[k]), runs[r].name, s);
-            /* f32: the orders of the sums; bf16: a flipped rounding goes
-             * through 4 layers of a random network */
-            ATH_EXPECT(s <= (acts[k] == ATH_DTYPE_F32 ? 1e-4 : 0.1));
+    for (int sp = 0; sp < 2; sp++) {
+        ath_model m;
+        tmpdir d;
+        if (sp)
+            ATH_REQUIRE_OK(open_tiny_qwen4_budget(&a, &m, &d, 7, false, 4));
+        else
+            ATH_REQUIRE_OK(open_tiny_qwen4(&a, &m, &d, 7, false));
+        ath_engine e;
+        ATH_REQUIRE_OK(ath_engine_open(&e, &m, 0, &a));
+        ATH_REQUIRE(e.tier != NULL);
+        ATH_EXPECT(e.tier->slots == Q4_E && e.tier->layers[0].dev_dtype == ATH_DTYPE_BF16);
+        static const struct { const int *sizes; int n; const char *name; } runs[] = {
+            {whole, 1, "at once"}, {split, 3, "5 + 1 + 6"}, {single, NTOK, "one at a time"}};
+        const ath_dtype acts[2] = {ATH_DTYPE_F32, ATH_DTYPE_BF16};
+        for (int k = 0; k < 2; k++) {
+            float cpu[NTOK * Q4_V], gpu[NTOK * Q4_V];
+            ath_state sc, sg;
+            ATH_REQUIRE_OK(run_pieces(&m, whole, 1, acts[k], &a, &scratch, NULL, NULL, &sc, cpu));
+            for (int r = 0; r < 3; r++) {
+                ATH_REQUIRE_OK(run_pieces(&m, runs[r].sizes, runs[r].n, acts[k], &a, &scratch, &e.exec, &e, &sg, gpu));
+                const double s = score(gpu, cpu, NTOK * Q4_V);
+                printf("    %s%s, GPU %-14s against the CPU %.2e\n", sp ? "sparse, " : "", ath_dtype_name(acts[k]),
+                       runs[r].name, s);
+                /* f32: the orders of the sums; bf16: a flipped rounding goes
+                 * through 4 layers of a random network */
+                ATH_EXPECT(s <= (acts[k] == ATH_DTYPE_F32 ? 1e-4 : 0.1));
+            }
         }
+        ath_engine_close(&e);
+        ath_model_close(&m);
+        tmpdir_remove(&d);
     }
-    ath_engine_close(&e);
-    ath_model_close(&m);
-    tmpdir_remove(&d);
     ath_arena_free(&scratch);
     ath_arena_free(&a);
 }
@@ -254,8 +261,8 @@ ATH_TEST(qwen4_tiny_gpu)
  * recorded and replayed step gives the logits of the same step run
  * directly, bit for bit, and the same tokens. On the sparse model the
  * recording made before position graph_until is not replayed at it: the
- * step is recorded again, and refused on a GPU until sparse attention
- * runs there. */
+ * step is recorded again, and that recording serves the sparse steps
+ * after it. */
 ATH_TEST(qwen4_tiny_decoder)
 {
     GPU_OR_SKIP();
@@ -291,10 +298,9 @@ ATH_TEST(qwen4_tiny_decoder)
             ATH_REQUIRE_OK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, Q4_V}, want_l[i], ATH_TIER_RAM));
             const ath_status st = ath_model_forward(mm, &(ath_batch){.tokens = &tok, .n_tokens = 1, .logits = &l}, &sd,
                                                     NULL, &scratch, &e.exec);
-            if (st != ATH_OK) {
-                ATH_EXPECT(k == 1 && st == ATH_ERR_UNSUPPORTED && sd.n_past == ms.graph_until);
+            ATH_EXPECT_OK(st);
+            if (st != ATH_OK)
                 break;
-            }
             ATH_REQUIRE_OK(ath_sample_ref(&l, &host, us[i], &scratch, &tok));
             want[i] = tok, n_direct++;
         }
@@ -315,11 +321,8 @@ ATH_TEST(qwen4_tiny_decoder)
                n_direct, same_logits, n_direct);
         ATH_EXPECT(same_tokens == n_direct && same_logits == n_direct);
         ATH_EXPECT(dc.g.exec != NULL);
-        if (k == 1) {   /* position graph_until: recorded again, refused */
-            ATH_EXPECT_EQ_INT(sg.n_past, ms.graph_until);
-            ATH_EXPECT_STATUS(ath_decoder_step(&dc, tok, 0.5, &tok), ATH_ERR_UNSUPPORTED);
-            ATH_EXPECT_EQ_INT(sg.n_past, ms.graph_until);
-        }
+        if (k == 1)   /* past graph_until: recorded there again */
+            ATH_EXPECT(sg.n_past > ms.graph_until && dc.g_pos >= ms.graph_until);
         ath_decoder_close(&dc);
         ath_engine_close(&e);
     }

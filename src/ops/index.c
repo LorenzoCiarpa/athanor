@@ -84,6 +84,92 @@ ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t 
     return ATH_OK;
 }
 
+/* ---- the keys of every query (step 17) -------------------------------------------- */
+
+static const char sop[] = "index_select";
+
+static ath_status select_args(const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos, int64_t ratio,
+                              int64_t budget, const ath_tensor *idx, const ath_tensor *last, ops_where where)
+{
+    ATH_CHECK(ops_float(q, sop, "q"));
+    ATH_CHECK(ops_float(comp, sop, "comp"));
+    ATH_CHECK(ops_tensor(pos, ATH_DTYPE_I32, sop, "pos"));
+    ATH_CHECK(ops_tensor(idx, ATH_DTYPE_I32, sop, "idx"));
+    ATH_CHECK(ops_tensor(last, ATH_DTYPE_I32, sop, "last"));
+    if (q->ndim != 3 || comp->ndim != 2 || pos->ndim != 1 || idx->ndim != 2 || last->ndim != 1 || ratio < 1 ||
+        budget < 1 || q->shape[2] != comp->shape[1] || pos->shape[0] != q->shape[0] ||
+        idx->shape[0] != q->shape[0] || last->shape[0] != q->shape[0] || idx->shape[1] < budget * ratio + ratio - 1)
+        return ops_fail(ATH_ERR_INVALID_ARG, sop,
+                        "q [T, heads, D], comp [groups, D], pos and last [T], idx [T, >= budget·ratio + ratio − 1]");
+    ATH_CHECK(OPS_PLACE(sop, where, q, comp, pos, idx, last));
+    for (int64_t t = 0; where == OPS_HOST && t < q->shape[0]; t++) {
+        const int64_t p = ((const int32_t *)pos->data)[t];
+        if (p < 0 || (p + 1) / ratio > comp->shape[0])
+            return ops_fail(ATH_ERR_RANGE, sop, "position %lld: more complete groups than the %lld of comp",
+                            (long long)p, (long long)comp->shape[0]);
+    }
+    return ATH_OK;
+}
+
+ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos, int64_t ratio,
+                                int64_t budget, ath_arena *host, ath_tensor *idx, ath_tensor *last)
+{
+    ATH_CHECK(select_args(q, comp, pos, ratio, budget, idx, last, OPS_HOST));
+    if (!host)
+        return ops_fail(ATH_ERR_INVALID_ARG, sop, "no scratch arena");
+    const int64_t T = q->shape[0], rs = idx->shape[1];
+    for (int64_t t = 0; t < T; t++) {
+        const int64_t p = ((const int32_t *)pos->data)[t], cg = (p + 1) / ratio;
+        const ath_arena_pos mark = ath_arena_mark(host);
+        int32_t *groups = ath_arena_alloc(host, (size_t)(budget + 1) * sizeof *groups, 64);
+        float *scores = ath_arena_alloc(host, (size_t)(2 * cg + 1) * sizeof *scores, 64);
+        if (!groups || !scores)
+            return ATH_ERR_NOMEM;
+        ath_tensor qt, qh;
+        ATH_CHECK(ath_tensor_slice(q, 0, t, 1, &qt));
+        ATH_CHECK(ath_tensor_init(&qh, q->dtype, 2, (int64_t[]){q->shape[1], q->shape[2]}, qt.data, q->tier));
+        int64_t ng = 0;
+        ATH_CHECK(ath_index_topk_ref(&qh, comp, cg, budget, groups, &ng, scores));
+        int32_t *out = (int32_t *)idx->data + t * rs;
+        int64_t n = 0;
+        for (int64_t g = 0; g < ng; g++)
+            for (int64_t r = 0; r < ratio; r++)
+                out[n++] = (int32_t)(groups[g] * ratio + r);
+        for (int64_t j = cg * ratio; j <= p; j++)   /* the unfinished group up to the query */
+            out[n++] = (int32_t)j;
+        ((int32_t *)last->data)[t] = (int32_t)(n - 1);
+        ath_arena_reset(host, mark);
+    }
+    return ATH_OK;
+}
+
+ath_status ath_index_select_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+                                const ath_tensor *pos, int64_t ratio, int64_t budget, ath_dev_arena *scratch,
+                                ath_tensor *idx, ath_tensor *last)
+{
+    ATH_CHECK(select_args(q, comp, pos, ratio, budget, idx, last, OPS_GPU));
+    const int64_t T = q->shape[0], groups = comp->shape[0];
+    if (q->shape[1] > ATH_IX_MAX_HEADS || q->shape[2] > ATH_IX_MAX_D)
+        return ops_fail(ATH_ERR_UNSUPPORTED, sop, "%lld heads of %lld on the GPU: at most %d of %d",
+                        (long long)q->shape[1], (long long)q->shape[2], ATH_IX_MAX_HEADS, ATH_IX_MAX_D);
+    if (!scratch)
+        return ops_fail(ATH_ERR_INVALID_ARG, sop, "no scratch arena");
+    if (T == 0)
+        return ATH_OK;
+    /* the scores of up to 32 MiB at once: pieces of queries */
+    int64_t n = groups > 0 ? (int64_t)(((size_t)32 << 20) / ((size_t)groups * sizeof(float))) : T;
+    n = n < 1 ? 1 : n > T ? T : n;
+    const ath_dev_arena_pos mark = ath_dev_arena_mark(scratch);
+    float *scores = ath_dev_arena_alloc(scratch, (size_t)(n * (groups > 0 ? groups : 1)) * sizeof(float), 0);
+    if (!scores)
+        return ATH_ERR_NOMEM;
+    ath_status st = ATH_OK;
+    for (int64_t t0 = 0; t0 < T && st == ATH_OK; t0 += n)
+        st = ath_index_select_launch(d, q, comp, pos, ratio, budget, t0, T - t0 < n ? T - t0 : n, scores, idx, last);
+    ath_dev_arena_reset(scratch, mark);   /* the next work on the stream comes after the kernels */
+    return st;
+}
+
 /* ---- the compressed keys ------------------------------------------------------------ */
 
 static const char cop[] = "ix_compress";

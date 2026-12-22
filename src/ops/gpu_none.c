@@ -91,6 +91,23 @@ ath_status ath_act_launch(const ath_device *d, const ath_tensor *x, ath_act act,
     return none("act");
 }
 
+ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+                                   const ath_tensor *pos, int64_t ratio, int64_t budget, int64_t t0, int64_t n,
+                                   float *scores, ath_tensor *idx, ath_tensor *last)
+{
+    (void)d, (void)q, (void)comp, (void)pos, (void)ratio, (void)budget, (void)t0, (void)n, (void)scores, (void)idx,
+        (void)last;
+    return none("index_select");
+}
+
+ath_status ath_attn_idx_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                               const ath_tensor *idx, const ath_tensor *last, float scale, float *part,
+                               ath_tensor *out)
+{
+    (void)d, (void)q, (void)k, (void)v, (void)idx, (void)last, (void)scale, (void)part, (void)out;
+    return none("attn_idx");
+}
+
 ath_status ath_ix_compress_launch(const ath_device *d, const ath_tensor *keys, const ath_tensor *pos, int64_t ratio,
                                   const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, const float *freq,
                                   int32_t rope_off, ath_tensor *comp)

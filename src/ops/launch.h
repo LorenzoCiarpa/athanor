@@ -96,6 +96,13 @@ typedef enum { ATH_HC_MIX, ATH_HC_INJECT, ATH_HC_PLE_GATE } ath_hc_kind;
 ath_status ath_ix_compress_launch(const ath_device *d, const ath_tensor *keys, const ath_tensor *pos, int64_t ratio,
                                   const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, const float *freq,
                                   int32_t rope_off, ath_tensor *comp);
+/* ath_index_select_gpu over queries [t0, t0 + n): scores [n, groups] floats. */
+ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+                                   const ath_tensor *pos, int64_t ratio, int64_t budget, int64_t t0, int64_t n,
+                                   float *scores, ath_tensor *idx, ath_tensor *last);
+ath_status ath_attn_idx_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                               const ath_tensor *idx, const ath_tensor *last, float scale, float *part,
+                               ath_tensor *out);
 ath_status ath_hc_launch(const ath_device *d, ath_hc_kind kind, const ath_tensor *a, const ath_tensor *b,
                          const ath_tensor *c, int64_t groups, ath_tensor *out);
 ath_status ath_gdn_gates_launch(const ath_device *d, const ath_tensor *a, const ath_tensor *b,

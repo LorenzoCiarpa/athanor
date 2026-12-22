@@ -62,6 +62,22 @@ ath_status ath_attn(const ath_device *d, const ath_tensor *q, const ath_tensor *
     return d ? ath_attn_gpu(d, q, k, v, pos, scale, scratch, out) : ath_attn_ref(q, k, v, pos, scale, out);
 }
 
+ath_status ath_attn_idx(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                        const ath_tensor *idx, const ath_tensor *last, float scale, ath_dev_arena *scratch,
+                        ath_tensor *out)
+{
+    return d ? ath_attn_idx_gpu(d, q, k, v, idx, last, scale, scratch, out)
+             : ath_attn_idx_ref(q, k, v, idx, last, scale, out);
+}
+
+ath_status ath_index_select(const ath_device *d, const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos,
+                            int64_t ratio, int64_t budget, ath_arena *host, ath_dev_arena *scratch, ath_tensor *idx,
+                            ath_tensor *last)
+{
+    return d ? ath_index_select_gpu(d, q, comp, pos, ratio, budget, scratch, idx, last)
+             : ath_index_select_ref(q, comp, pos, ratio, budget, host, idx, last);
+}
+
 ath_status ath_kv_store(const ath_device *d, const ath_tensor *x, const ath_tensor *pos, ath_tensor *cache,
                         ath_tensor *scale)
 {

@@ -247,6 +247,20 @@ ath_status ath_attn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tens
 ath_status ath_attn_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                         const ath_tensor *pos, float scale, ath_dev_arena *scratch, ath_tensor *out);
 
+/* Step 17: attention over keys picked per query (Qwen4's sparse attention):
+ * query t sees rows idx[t][0 … last[t]] of k and v, in that order, as
+ * ath_attn_ref sees rows 0 … pos[t] (the same arithmetic as gathering them
+ * first). idx i32 [T, rs], last i32 [T], last[t] < rs, every index a row of
+ * k. The GPU takes ath_attn_gpu's kernels without the tensor cores (bf16 or
+ * f32, d and dv multiples of 8 up to 256), split-K with a scratch arena up
+ * to ATH_ATTN_SPLIT_MAX_T queries; the indices in device memory are not
+ * checked. */
+ath_status ath_attn_idx_ref(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v, const ath_tensor *idx,
+                            const ath_tensor *last, float scale, ath_tensor *out);
+ath_status ath_attn_idx_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                            const ath_tensor *idx, const ath_tensor *last, float scale, ath_dev_arena *scratch,
+                            ath_tensor *out);
+
 /* ---- kv.c (step 14): the KV cache in int8 ---------------------------------------
  *
  * A cache [S, nkv, d] of ATH_DTYPE_I8 with a scale per group of g
@@ -361,6 +375,25 @@ ath_status ath_ple_gate_gpu(const ath_device *d, const ath_tensor *k, const ath_
 ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t n_groups, int64_t budget,
                               int32_t *out, int64_t *n_out, float *scores);
 
+/* Step 17: the keys of every query of a call, for ath_attn_idx. Query t at
+ * position pos[t] has cg = (pos[t] + 1) / ratio complete groups: the groups
+ * ath_index_topk_ref picks for q[t] among the first cg rows of comp, their
+ * tokens g·ratio … g·ratio + ratio − 1 in ascending order, then those of
+ * the unfinished group, cg·ratio … pos[t], go to idx[t], their count less
+ * one to last[t]; with cg <= budget that is every token up to pos[t].
+ * q [T, heads, D], comp [groups, D], pos and last i32 [T], idx i32 [T, rs],
+ * rs >= budget·ratio + ratio − 1, cg <= groups. The CPU's scratch comes
+ * from host. The GPU computes the scores as the reference (each dot one
+ * chain of products and sums in order, then the heads in order: the same
+ * bits), so it picks the same groups: idx and last are the reference's;
+ * heads <= ATH_IX_MAX_HEADS, working memory from scratch. */
+#define ATH_IX_MAX_HEADS 8
+ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos, int64_t ratio,
+                                int64_t budget, ath_arena *host, ath_tensor *idx, ath_tensor *last);
+ath_status ath_index_select_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+                                const ath_tensor *pos, int64_t ratio, int64_t budget, ath_dev_arena *scratch,
+                                ath_tensor *idx, ath_tensor *last);
+
 /* The compressed key of every group the tokens at pos complete (a token at
  * position p completes group g = (p + 1) / ratio − 1 when ratio divides
  * p + 1; the others are skipped, on the device too, so a decode step needs
@@ -472,7 +505,7 @@ ath_status ath_moe_experts_gpu(const ath_device *d, const ath_tensor *x, const a
  * the kernels at run time, so that a captured graph sees experts move), and
  * in host memory (host_tab) for the ones the CPU computes. A pipeline
  * (src/infer/tier.c) fills it; the forward pass passes it to the ops. */
-typedef struct {
+typedef struct ath_moe_experts {
     int64_t            n_experts, inter, hidden;   /* n, I, H                                  */
     ath_dtype          dev_dtype;                  /* the device copies' dtype                 */
     const void *const *dev_tab;                    /* device memory: 3n pointers, every gate,
@@ -485,6 +518,9 @@ typedef struct {
     uint32_t          *uses;                       /* host memory: [n] choices counted by the
                                                     * CPU's pass (the placement's statistics),
                                                     * or NULL                                  */
+    const struct ath_moe_experts *next;            /* step 17: the next MoE layer of the pass,
+                                                    * whose first streamed experts are copied
+                                                    * as this layer's ring frees, or NULL     */
 } ath_moe_experts;
 
 /* Q8_0 rows regrouped for the CPU (core/tensor.h, ATH_DTYPE_Q8_0_R16): the
@@ -541,6 +577,12 @@ void       ath_moe_ws_free(ath_moe_ws *ws);
  * experts whose host and device copies have the same dtype. */
 ath_status ath_moe_ws_stream(ath_moe_ws *ws, int64_t n_experts, size_t matrix_bytes, int32_t ring, int64_t min_tokens,
                              int64_t max_tokens, ath_arena *a);
+/* The ring holds ring / C chunks of C = min(16, ring / 2) experts (at most
+ * ATH_MOE_RING_CHUNKS): while a layer computes chunk c, chunks c + 1 … are
+ * on their way; once its last chunks are computed, the first chunks of the
+ * next layer (ath_moe_experts.next) are copied, so they arrive while that
+ * layer's attention runs (ring a multiple of C). */
+#define ATH_MOE_RING_CHUNKS 16
 /* Experts copied into the ring so far. */
 uint64_t   ath_moe_ws_streamed(const ath_moe_ws *ws);
 /* Passes of at least min_tokens tokens stream from now on (a ring made). */
@@ -593,6 +635,12 @@ ath_status ath_matmul_n(const ath_device *d, ath_pool *pool, const ath_tensor *x
                         ath_tensor *const *out);
 ath_status ath_attn(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                     const ath_tensor *pos, float scale, ath_dev_arena *scratch, ath_tensor *out);
+ath_status ath_attn_idx(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
+                        const ath_tensor *idx, const ath_tensor *last, float scale, ath_dev_arena *scratch,
+                        ath_tensor *out);
+ath_status ath_index_select(const ath_device *d, const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos,
+                            int64_t ratio, int64_t budget, ath_arena *host, ath_dev_arena *scratch, ath_tensor *idx,
+                            ath_tensor *last);
 ath_status ath_kv_store(const ath_device *d, const ath_tensor *x, const ath_tensor *pos, ath_tensor *cache,
                         ath_tensor *scale);
 ath_status ath_kv_load(const ath_device *d, const ath_tensor *cache, const ath_tensor *scale, ath_tensor *out);

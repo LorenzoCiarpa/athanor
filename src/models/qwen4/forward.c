@@ -14,8 +14,8 @@
  * indexer_compress_ratio attends to every token up to itself (up to 2051
  * tokens of context for Qwen4-35B-A3B: ath_attn over the cache, with the
  * positions, as Qwen3.5's), and a later one to the tokens of the groups the
- * indexer scores best and of its unfinished group (on the CPU; on a GPU
- * step 17). The indexer's state is each token's key and each complete
+ * indexer scores best and of its unfinished group (ath_index_select, then
+ * ath_attn_idx: on both devices, step 17). The indexer's state is each token's key and each complete
  * group's compressed key, kept on every pass (ath_ix_compress decides on
  * the device which tokens complete a group).
  *
@@ -222,64 +222,39 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen4_layer *L, const ath_ten
 
 /* The queries from row i0 on, each over the tokens the indexer picks for
  * it (contract, Sparse attention): its best ix_budget / ix_ratio complete
- * groups and its unfinished group, in order of position; the gathered keys
- * and values, then one query of attention. The CPU's: on a GPU, step 17. */
+ * groups and its unfinished group, in order of position (ath_index_select),
+ * then attention over them (ath_attn_idx). The launches do not depend on
+ * the positions (the groups of the whole cache, the positions in device
+ * memory), so a decode step past graph_until is recorded once (step 17). */
 static ath_status sparse_rows(fwd *f, const ath_qwen4_layer *L, const ath_tensor *qk, const ath_tensor *qr,
                               const ath_tensor *kc, const ath_tensor *vc, int64_t i0, float scale, ath_tensor *o)
 {
     const ath_qwen4_config *c = f->c;
-    const int64_t T = f->T, P = f->P, D = c->ix_dim, R = c->ix_ratio, GB = c->ix_budget / R;
-    const int64_t nkv = c->n_kv_heads, hd = c->head_dim, ixh = c->ix_heads;
+    const int64_t T = f->T, D = c->ix_dim, R = c->ix_ratio, GB = c->ix_budget / R, Ts = T - i0;
+    const int64_t ixh = c->ix_heads, rs = GB * R + R - 1;
     const ath_dtype act = f->act;
-    /* the indexer's queries: QK-norm per head, then RoPE */
-    ath_tensor qi, src, dst, qi_rows, qn, qn3, qrot, comp;
-    ATH_CHECK(tmp(f, &qi, act, 2, T * ixh, D, 0));
-    ATH_CHECK(view(qk, &src, 2, T, (ixh + c->ix_kv_heads) * D, 0));
-    ATH_CHECK(view(&qi, &dst, 2, T, ixh * D, 0));
+    /* the indexer's queries of the sparse rows: QK-norm per head, then RoPE */
+    ath_tensor qks, qi, src, dst, qi_rows, qn, qn3, qrot, comp, ps, qrs, os, idx, last;
+    ATH_CHECK(ath_tensor_slice(qk, 0, i0, Ts, &qks));
+    ATH_CHECK(ath_tensor_slice(&f->pos, 0, i0, Ts, &ps));
+    ATH_CHECK(tmp(f, &qi, act, 2, Ts * ixh, D, 0));
+    ATH_CHECK(view(&qks, &src, 2, Ts, (ixh + c->ix_kv_heads) * D, 0));
+    ATH_CHECK(view(&qi, &dst, 2, Ts, ixh * D, 0));
     ATH_CHECK(copy_cols(f, &src, 0, &dst));
-    ATH_CHECK(view(&qi, &qi_rows, 2, T * ixh, D, 0));
-    ATH_CHECK(tmp(f, &qn, act, 2, T * ixh, D, 0));
+    ATH_CHECK(view(&qi, &qi_rows, 2, Ts * ixh, D, 0));
+    ATH_CHECK(tmp(f, &qn, act, 2, Ts * ixh, D, 0));
     ATH_CHECK(ath_rmsnorm(f->dev, &qi_rows, W(f, L->ix_q_norm), NOFF, f->eps, &qn));
-    ATH_CHECK(view(&qn, &qn3, 3, T, ixh, D));
-    ATH_CHECK(tmp(f, &qrot, act, 3, T, ixh, D));
-    ATH_CHECK(ath_rope(f->dev, &qn3, &f->pos, c->rope_dim, (float)c->rope_theta, &qrot));
+    ATH_CHECK(view(&qn, &qn3, 3, Ts, ixh, D));
+    ATH_CHECK(tmp(f, &qrot, act, 3, Ts, ixh, D));
+    ATH_CHECK(ath_rope(f->dev, &qn3, &ps, c->rope_dim, (float)c->rope_theta, &qrot));
     ATH_CHECK(wrap(f, &comp, act, f->s->buf[L->ix_tail], 2, f->s->capacity / R, D, 0));
-    const int64_t max_groups = (P + T) / R;
-    int32_t *groups = ath_arena_alloc(f->a, (size_t)(GB + 1) * sizeof *groups, 64);
-    float *scores = ath_arena_alloc(f->a, (size_t)(2 * max_groups + 1) * sizeof *scores, 64);
-    int64_t *tokens = ath_arena_alloc(f->a, (size_t)(GB * R + R) * sizeof *tokens, 64);
-    if (!groups || !scores || !tokens)
-        return ATH_ERR_NOMEM;
-    const size_t rb = (size_t)(nkv * hd) * ath_dtype_size(act);
-    for (int64_t i = i0; i < T; i++) {
-        const int64_t p = P + i, cg = (p + 1) / R;
-        ath_tensor q1, k1;
-        ATH_CHECK(ath_tensor_slice(&qrot, 0, i, 1, &q1));
-        ATH_CHECK(view(&q1, &k1, 2, ixh, D, 0));
-        int64_t ng = 0;
-        ATH_CHECK(ath_index_topk_ref(&k1, &comp, cg, GB, groups, &ng, scores));
-        int64_t n = 0;
-        for (int64_t g = 0; g < ng; g++)
-            for (int64_t r = 0; r < R; r++)
-                tokens[n++] = (int64_t)groups[g] * R + r;
-        for (int64_t t = cg * R; t <= p; t++)   /* the unfinished group up to the query */
-            tokens[n++] = t;
-        const ath_arena_pos mark = ath_arena_mark(f->a);
-        ath_tensor kg, vg, qrow, orow, last;
-        ATH_CHECK(tmp(f, &kg, act, 3, n, nkv, hd));
-        ATH_CHECK(tmp(f, &vg, act, 3, n, nkv, hd));
-        ATH_CHECK(tmp(f, &last, ATH_DTYPE_I32, 1, 1, 0, 0));
-        ((int32_t *)last.data)[0] = (int32_t)(n - 1);   /* every gathered key is visible */
-        for (int64_t j = 0; j < n; j++) {
-            memcpy((char *)kg.data + (size_t)j * rb, (const char *)kc->data + (size_t)tokens[j] * rb, rb);
-            memcpy((char *)vg.data + (size_t)j * rb, (const char *)vc->data + (size_t)tokens[j] * rb, rb);
-        }
-        ATH_CHECK(ath_tensor_slice(qr, 0, i, 1, &qrow));
-        ATH_CHECK(ath_tensor_slice(o, 0, i, 1, &orow));
-        ATH_CHECK(ath_attn(NULL, &qrow, &kg, &vg, &last, scale, NULL, &orow));
-        ath_arena_reset(f->a, mark);
-    }
-    return ATH_OK;
+    /* the keys of each query, then attention over them */
+    ATH_CHECK(tmp(f, &idx, ATH_DTYPE_I32, 2, Ts, rs, 0));
+    ATH_CHECK(tmp(f, &last, ATH_DTYPE_I32, 1, Ts, 0, 0));
+    ATH_CHECK(ath_index_select(f->dev, &qrot, &comp, &ps, R, GB, f->a, f->da, &idx, &last));
+    ATH_CHECK(ath_tensor_slice(qr, 0, i0, Ts, &qrs));
+    ATH_CHECK(ath_tensor_slice(o, 0, i0, Ts, &os));
+    return ath_attn_idx(f->dev, &qrs, kc, vc, &idx, &last, scale, f->da, &os);
 }
 
 /* Full attention as Qwen3.5's (query and output gate interleaved per head,
@@ -303,11 +278,6 @@ static ath_status attention(fwd *f, const ath_qwen4_layer *L, const ath_tensor *
     int64_t Td = 0;   /* the dense queries: at most ix_budget / ix_ratio complete groups up to them */
     while (Td < T && (P + Td + 1) / R <= c->ix_budget / R)
         Td++;
-    if (f->dev && Td < T) {
-        ath_log(ATH_LOG_ERROR, "qwen4: sparse attention on a GPU (a context past %lld tokens) comes with step 17",
-                (long long)(c->ix_budget + R - 1));
-        return ATH_ERR_UNSUPPORTED;
-    }
 
     /* projections: query and gate, keys, values, the indexer's queries and key */
     char *kv = f->s->buf[L->kv];
