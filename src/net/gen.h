@@ -47,6 +47,7 @@ typedef struct {
     ath_sampler         sampler;            /* its presence penalty included          */
     int32_t             max_tokens;         /* 0: as many as fit                     */
     bool                think;              /* the model thinks before it answers    */
+    uint32_t            effort;             /* ATH_CHAT_EFFORT_LOW or _MAX, or 0   */
     const char         *stop[ATH_GEN_MAX_STOP];
     int32_t             n_stop;
 } ath_gen_request;

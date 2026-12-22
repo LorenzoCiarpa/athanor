@@ -27,11 +27,20 @@ ath_status ath_model_tokenizer(const ath_model *m, const char *dir, ath_tokenize
     return ath_tokenizer_load(t, a, path, m->family->pretokenize, m->family->pretokenize_regex);
 }
 
+void ath_model_stop_tokens(const ath_model *m, const ath_tokenizer *t, int32_t eos[2])
+{
+    static const char *const chatml[] = {"<|im_end|>", "<|endoftext|>", NULL};
+    const char *const *names = m->family->stop_tokens ? m->family->stop_tokens : chatml;
+    eos[0] = eos[1] = -1;
+    for (int i = 0; i < 2 && names[i]; i++)
+        eos[i] = ath_tokenizer_added(t, names[i]);
+}
+
 ath_status ath_model_chat(const ath_model *m, const ath_msg *msgs, int32_t n_msgs, const ath_tool_def *tools,
                           int32_t n_tools, uint32_t opts, ath_buf *out)
 {
     if (!m || !m->family || !out || n_msgs < 0 || n_tools < 0 || (n_msgs && !msgs) || (n_tools && !tools) ||
-        (opts & ~(ATH_CHAT_GENERATE | ATH_CHAT_THINKING)))
+        (opts & ~(ATH_CHAT_GENERATE | ATH_CHAT_THINKING | ATH_CHAT_EFFORT_LOW | ATH_CHAT_EFFORT_MAX)))
         return ATH_ERR_INVALID_ARG;
     if (!m->family->chat)
         return ATH_ERR_UNSUPPORTED;
@@ -50,8 +59,8 @@ ath_status ath_model_chat(const ath_model *m, const ath_msg *msgs, int32_t n_msg
 }
 
 size_t ath_model_chat_shared(const ath_model *m, const ath_tokenizer *tok, const ath_msg *msgs, int32_t n_msgs,
-                             const ath_tool_def *tools, int32_t n_tools, const int32_t *ids, size_t n,
-                             ath_arena *scratch)
+                             const ath_tool_def *tools, int32_t n_tools, uint32_t opts, const int32_t *ids,
+                             size_t n, ath_arena *scratch)
 {
     int32_t n_sys = 0;
     while (n_sys < n_msgs && msgs[n_sys].role == ATH_MSG_SYSTEM)
@@ -70,7 +79,7 @@ size_t ath_model_chat_shared(const ath_model *m, const ath_tokenizer *tok, const
         two[n_sys] = (ath_msg){.role = ATH_MSG_USER, .content = k ? "b" : "a"};
         ath_buf_init(&b[k], scratch);
         ath_tokens_init(&t[k], scratch);
-        ok = ath_model_chat(m, two, n_sys + 1, tools, n_tools, 0, &b[k]) == ATH_OK &&
+        ok = ath_model_chat(m, two, n_sys + 1, tools, n_tools, opts & ~ATH_CHAT_GENERATE, &b[k]) == ATH_OK &&
              ath_tokenizer_encode(tok, b[k].data, b[k].len, &t[k], &tk) == ATH_OK;
     }
     size_t c = 0;

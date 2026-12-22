@@ -365,7 +365,8 @@ static ath_status turn(session *s, history *h, ath_arena *tmp)
      * a prefix of the prompt's. A single prompt (-p) keeps no copy, unless
      * snapshots go to disk (step 14: the system prompt, for the next run). */
     size_t stable_n = 0;
-    if ((!o->prompt || o->snap_dir) && ath_model_chat(&s->m, h->msgs, h->n, s->tools, s->n_tools, 0, &stable) == ATH_OK &&
+    if ((!o->prompt || o->snap_dir) &&
+        ath_model_chat(&s->m, h->msgs, h->n, s->tools, s->n_tools, opts & ~ATH_CHAT_GENERATE, &stable) == ATH_OK &&
         ath_tokenizer_encode(&s->tok, stable.data, stable.len, &stable_ids, s->scratch) == ATH_OK &&
         stable_ids.n <= ids.n && !memcmp(stable_ids.ids, ids.ids, stable_ids.n * sizeof *ids.ids))
         stable_n = stable_ids.n;
@@ -377,7 +378,7 @@ static ath_status turn(session *s, history *h, ath_arena *tmp)
 
     /* the shared part: the leading system messages and the tools, which the
      * next run begins with too (step 14) */
-    size_t shared_n = ath_model_chat_shared(&s->m, &s->tok, h->msgs, h->n, s->tools, s->n_tools, ids.ids, ids.n,
+    size_t shared_n = ath_model_chat_shared(&s->m, &s->tok, h->msgs, h->n, s->tools, s->n_tools, opts, ids.ids, ids.n,
                                             s->scratch);
     if (shared_n < ATH_PREFIX_SHARED_MIN)
         shared_n = 0;
@@ -717,8 +718,7 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
     if (st == ATH_OK) {
         ath_tokens_init(&s->seen, a);
         ath_tokens_init(&s->snap_ids, a);
-        s->eos[0] = ath_tokenizer_added(&s->tok, "<|im_end|>");
-        s->eos[1] = ath_tokenizer_added(&s->tok, "<|endoftext|>");
+        ath_model_stop_tokens(&s->m, &s->tok, s->eos);
         rc = run(s, a);
         ath_pool_free(&s->pool);
     } else {

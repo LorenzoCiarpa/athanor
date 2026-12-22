@@ -176,7 +176,21 @@ A token costs about 5.3 KB over the 8 attention blocks: 1M tokens are 5.4 GB.
 
 ## Text
 
-`tekken.json`: byte-level BPE as tiktoken (the pair whose result has the lowest rank merges first; no merge list), 1000 special ids first (id = rank + 1000), special text never recognized inside a message. The pre-tokenization pattern is `config.pattern` of the file. Prompts and tool calls: `tests/golden/text_mistral5.py`.
+`tekken.json`: byte-level BPE as tiktoken (the pair whose result has the lowest rank merges first; no merge list; a piece that is a token is that token), 1000 special ids first (id = rank + 1000), special text never recognized inside a message. The pre-tokenization pattern is `config.pattern` of the file.
+
+The prompt is `mistral_common`'s v15 (1.13.1); `[NAME]` is one id:
+
+```
+<s>
+[SYSTEM_PROMPT]…[/SYSTEM_PROMPT]                               each system message
+[AVAILABLE_TOOLS][{"type": "function", "function": {"name", "description", "parameters"}}, …][/AVAILABLE_TOOLS]
+[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]  low, high (default) or max
+[INST]…[/INST]                                                 user messages in a row joined by \n\n
+[THINK]…[/THINK]…[TOOL_CALLS]name[ARGS]{…}…</s>                assistant: thinking, text, calls
+[TOOL_RESULTS]…[/TOOL_RESULTS]                                 one per result, in the order of the calls
+```
+
+Tools and settings come once, before the first user message. JSON is Python's `json.dumps` without ASCII escapes. Assistant messages in a row are one turn; a turn without thinking loses the spaces at its end. The model writes after `[/INST]` or `[/TOOL_RESULTS]`, with its own `[THINK]`. Checked: 28 million tokens and 21 conversations identical (`tests/test_mistral5.c`).
 
 ## Not in scope
 

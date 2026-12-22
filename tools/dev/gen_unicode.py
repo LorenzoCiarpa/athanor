@@ -12,6 +12,8 @@ Tables (all sorted, searched by binary search in src/text/unicode.c):
   classes        ranges of code points in the classes pre-tokenization needs:
                  L (letters), M (marks), N (numbers), S (white space as
                  Oniguruma's \\s: U+0009..U+000D, U+0085, Zs, Zl, Zp)
+  case           ranges of cased letters: 1 upper or title case (Lu, Lt),
+                 2 lower case (Ll); other letters (Lm, Lo) are in none
   ccc            ranges with a non-zero canonical combining class
   decomp         full canonical decomposition of every code point that has
                  one (Hangul syllables excluded: they are algorithmic)
@@ -52,6 +54,10 @@ def cls(c):
     if c in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x85) or cat in ("Zs", "Zl", "Zp"):
         return 4
     return 0
+
+
+def case(c):
+    return {"Lu": 1, "Lt": 1, "Ll": 2}.get(unicodedata.category(chr(c)), 0)
 
 
 def ranges(value):
@@ -104,7 +110,7 @@ def main():
         k = unicodedata.combining(chr(c))
         return k if k and reference_knows_ccc(c) else 0
 
-    for name, table in (("uc_classes", ranges(class_of)), ("uc_ccc", ranges(ccc_of))):
+    for name, table in (("uc_classes", ranges(class_of)), ("uc_case", ranges(case)), ("uc_ccc", ranges(ccc_of))):
         o.write(f"static const uc_range {name}[{len(table)}] = {{\n")
         for i in range(0, len(table), 4):
             o.write("    " + " ".join("{0x%X, 0x%X, %d}," % r for r in table[i:i + 4]) + "\n")

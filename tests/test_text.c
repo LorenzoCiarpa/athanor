@@ -357,7 +357,7 @@ ATH_TEST(chat_errors)
     const ath_tool_call bad_args = {.name = "f", .arguments = "[1, 2]"};
     const ath_msg with_call[] = {user, {.role = ATH_MSG_ASSISTANT, .tool_calls = &bad_args, .n_tool_calls = 1}};
     ATH_EXPECT_STATUS(ath_model_chat(&m, with_call, 2, NULL, 0, 0, &b), ATH_ERR_INVALID_ARG);
-    ATH_EXPECT_STATUS(ath_model_chat(&m, &user, 1, NULL, 0, 4u, &b), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_model_chat(&m, &user, 1, NULL, 0, 16u, &b), ATH_ERR_INVALID_ARG);
     ath_buf_clear(&b);
     ATH_EXPECT_OK(ath_model_chat(&m, &user, 1, NULL, 0, ATH_CHAT_GENERATE, &b));
     ATH_EXPECT_STR_EQ(ath_buf_str(&b), "<|im_start|>user\nu<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");

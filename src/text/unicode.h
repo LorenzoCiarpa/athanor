@@ -41,6 +41,16 @@ size_t ath_utf8_encode(uint32_t cp, char out[4]);
 
 ath_uc_class ath_unicode_class(uint32_t cp);
 
+/* The case of a letter, for pre-tokenizers that split words where the case
+ * changes (step 19). */
+typedef enum {
+    ATH_UC_UNCASED,   /* no letter, or one without case (Lm, Lo) */
+    ATH_UC_UPPER,     /* Lu, Lt                                  */
+    ATH_UC_LOWER,     /* Ll                                      */
+} ath_uc_case;
+
+ath_uc_case ath_unicode_case(uint32_t cp);
+
 /* Canonical combining class (0 for starters and for ATH_UTF8_INVALID). */
 uint8_t ath_unicode_ccc(uint32_t cp);
 

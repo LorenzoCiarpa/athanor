@@ -11,7 +11,7 @@
 #   make hip        the HIP build (arrives in step 11)
 #   make clean
 
-FAMILIES ?= qwen35 qwen4
+FAMILIES ?= qwen35 qwen4 mistral5
 # Checkpoint and golden data used by the tests that need them (skipped if absent).
 ATH_MODEL_DIR  ?= models/Qwen3.5-0.8B
 ATH_GOLDEN_DIR ?= tests/golden/data/qwen35-0.8b
@@ -105,7 +105,8 @@ TOOL_OBJ := $(TOOL_SRC:%.c=$(BUILD)/obj/%.o)
 TESTS    := $(BUILD)/test_core $(BUILD)/test_model $(BUILD)/test_ops $(BUILD)/test_golden \
             $(BUILD)/test_forward $(BUILD)/test_text $(BUILD)/test_backend $(BUILD)/test_gpu_ops \
             $(BUILD)/test_engine $(BUILD)/test_net $(BUILD)/test_spec $(BUILD)/test_prefix $(BUILD)/test_long \
-            $(if $(filter qwen4,$(FAMILIES)),$(BUILD)/test_qwen4)
+            $(if $(filter qwen4,$(FAMILIES)),$(BUILD)/test_qwen4) \
+            $(if $(filter mistral5,$(FAMILIES)),$(BUILD)/test_mistral5)
 
 .PHONY: all cpu cuda cuda-check hip test check-alloc golden golden-generate clean FORCE
 .SECONDARY:

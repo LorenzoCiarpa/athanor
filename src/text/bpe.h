@@ -23,6 +23,17 @@
  * prefix space or its own regex; decoder ByteLevel. The loader checks that
  * the Split pattern is exactly the one the family's split implements.
  * Anything else is ATH_ERR_UNSUPPORTED.
+ *
+ * The other file format is Mistral's tekken.json (step 19): the vocabulary
+ * as tiktoken keeps it, byte strings in the order of their ranks and no list
+ * of merges. Two adjacent parts merge when their bytes together are a token,
+ * the token of the lowest rank first; a piece that is a token is that token.
+ * The first ids are the special tokens', then id = rank + their number.
+ * There no text spells a special token: the reference builds prompts from
+ * ids. athanor renders a prompt as one string, so a special token is written
+ * ATH_CONTROL_BYTE and then its name ("\xFF[INST]"), which valid UTF-8 cannot
+ * contain: its bytes in ath_tokenizer.token and in decoded text too, so that
+ * a parser tells the token from the same characters written by the model.
  */
 #ifndef ATH_BPE_H
 #define ATH_BPE_H
@@ -65,6 +76,9 @@ typedef struct {
     bool        special;   /* tokenizer.json "special": control tokens (<|im_end|>) */
 } ath_added_token;
 
+/* Starts the text of a special token of a tekken.json. */
+#define ATH_CONTROL_BYTE '\xFF'
+
 typedef struct ath_bpe_merge ath_bpe_merge;
 
 typedef struct {
@@ -84,10 +98,12 @@ typedef struct {
      * NULL without ignore_merges. */
     int32_t            *vocab_slot;
     uint64_t            vocab_mask;
+    bool                by_rank;      /* tekken.json: merges is NULL, vocab_slot gives them
+                                       * and an id's order is its rank (step 19) */
     ath_pretokenize_fn  split;
 } ath_tokenizer;
 
-/* Load the tokenizer.json at path. split is the family's pre-tokenization
+/* Load the tokenizer.json, or tekken.json, at path. split is the family's pre-tokenization
  * and split_regex the pattern it implements, which must equal the Split
  * pattern in the file. Everything is allocated in a. ATH_ERR_UNSUPPORTED for
  * a tokenizer this engine does not handle, ATH_ERR_FORMAT for an
@@ -109,7 +125,8 @@ ath_status ath_tokenizer_decode(const ath_tokenizer *t, const int32_t *ids, size
 /* The bytes of id, NULL if it has none. */
 const char *ath_tokenizer_token(const ath_tokenizer *t, int32_t id, size_t *len);
 
-/* The id of an added token by its text ("<|im_end|>"), -1 if none. */
+/* The id of an added token by its text ("<|im_end|>"; a tekken.json's
+ * special token by its name, with or without ATH_CONTROL_BYTE), -1 if none. */
 int32_t ath_tokenizer_added(const ath_tokenizer *t, const char *text);
 
 #endif /* ATH_BPE_H */

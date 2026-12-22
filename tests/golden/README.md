@@ -68,3 +68,14 @@ Per prompt, `fwd.<name>.tokens` (the prompt and the 8 decoded tokens), `.residua
 
 - **Eager attention.** The default `sdpa` fuses the softmax and both matmuls; the contract was written from `eager_attention_forward`, which is the readable path. The eager path rounds `q·kᵀ` to bf16 before the softmax; `dump.py` checks that keeping those scores in fp32 brings its output within 2 bf16 ulps of the fp32 rerun, which is why the native tolerance of `attn` is loose and its exact one is not (`tests/README.md`).
 - **f32 tensors as stored.** `from_pretrained` rounds the 36 f32 tensors of the checkpoint (`linear_attn.A_log`, `linear_attn.norm.weight`) to bf16, with `dtype="auto"` as well as `dtype=torch.bfloat16`: the model has no `_keep_in_fp32_modules`. `dump.py` puts the stored f32 values back after loading; the forward code is unchanged (it upcasts `A_log` and promotes the norm weight). athanor uses the stored values, so both sides compute with the same weights. Measured on the prompt: against an fp32 run of the whole model, the bf16 reference with restored tensors has a mean KL of 5.4e-4 (max 1.4e-3); with the default rounding, 5.7e-4 (max 2.9e-3).
+
+## Mistral 5 text (step 19)
+
+`text_mistral5.py` runs in an environment of its own, since `mistral_common` pins other versions (used here: Python 3.12.14, mistral_common 1.13.1):
+
+```
+uv venv --python 3.12 <venv> && uv pip install --python <venv>/bin/python mistral-common==1.13.1 numpy
+<venv>/bin/python -I tests/golden/text_mistral5.py models/Mistral5-Nano-95B-A7B
+```
+
+It writes `data/mistral5-nano/text.{json,safetensors}`: the ids of the texts of `text.py` and of whole conversations.

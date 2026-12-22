@@ -117,6 +117,13 @@ ath_uc_class ath_unicode_class(uint32_t cp)
     return (ath_uc_class)range_value(uc_classes, ATH_ARRAY_LEN(uc_classes), cp);
 }
 
+ath_uc_case ath_unicode_case(uint32_t cp)
+{
+    if (cp < 0x80)
+        return cp >= 'a' && cp <= 'z' ? ATH_UC_LOWER : cp >= 'A' && cp <= 'Z' ? ATH_UC_UPPER : ATH_UC_UNCASED;
+    return (ath_uc_case)range_value(uc_case, ATH_ARRAY_LEN(uc_case), cp);
+}
+
 uint8_t ath_unicode_ccc(uint32_t cp)
 {
     return cp < 0x300 || cp > 0x10FFFF ? 0 : range_value(uc_ccc, ATH_ARRAY_LEN(uc_ccc), cp);

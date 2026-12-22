@@ -190,6 +190,9 @@ typedef struct {
 
 #define ATH_CHAT_GENERATE 1u   /* end with the assistant's header: the model writes next */
 #define ATH_CHAT_THINKING 2u   /* the model thinks before it answers                       */
+#define ATH_CHAT_EFFORT_LOW 4u /* with THINKING, for a family whose prompt states an effort */
+#define ATH_CHAT_EFFORT_MAX 8u /* (step 19): briefly, or as long as it takes; others ignore
+                                * both. Without THINKING such a family states its lowest   */
 
 typedef enum {
     ATH_OUT_TEXT,              /* answer text                                              */
@@ -389,6 +392,9 @@ struct ath_family {
     /* The tokenizer's file within the model's directory; NULL: tokenizer.json
      * (step 16: Qwen4's compatible one is tokenizer-compat/tokenizer.json). */
     const char *tokenizer_json;
+    /* The added tokens that end the model's turn, up to two (step 19); NULL:
+     * <|im_end|> and <|endoftext|>. ath_model_stop_tokens looks them up. */
+    const char *const *stop_tokens;
     /* Split text into the pieces BPE merges within (src/text/bpe.h). */
     ath_status (*pretokenize)(const char *text, size_t n, ath_spans *out);
     /* Append the prompt for msgs (and the tool definitions, if n_tools > 0)
@@ -408,7 +414,8 @@ struct ath_family {
                         int32_t *n_events);
 };
 
-/* Open the checkpoint in dir: parse config.json, pick the first compiled-in
+/* Open the checkpoint in dir: parse config.json (params.json without one,
+ * Mistral's layout), pick the first compiled-in
  * family whose match accepts it, map the weights (safetensors or one GGUF
  * file: core/ckpt.h), load, and check
  * coverage: every checkpoint tensor is viewed by at least one param; the
@@ -515,6 +522,10 @@ ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *
  * family's pre-tokenization. ATH_ERR_UNSUPPORTED if the family has none. */
 ath_status ath_model_tokenizer(const ath_model *m, const char *dir, ath_tokenizer *t, ath_arena *a);
 
+/* The ids that end the model's turn (ath_family.stop_tokens); -1 for one the
+ * tokenizer does not have. */
+void ath_model_stop_tokens(const ath_model *m, const ath_tokenizer *t, int32_t eos[2]);
+
 /* The family's chat and parse (ath_family), after checking the arguments;
  * ATH_ERR_UNSUPPORTED if the family has none. */
 ath_status ath_model_chat(const ath_model *m, const ath_msg *msgs, int32_t n_msgs, const ath_tool_def *tools,
@@ -528,10 +539,10 @@ ath_status ath_model_parse(const ath_model *m, ath_parse_state *st, const char *
  * different user messages have in common. 0 if there are no system
  * messages nor tools, if a system message is the last one, or if that
  * prefix does not begin ids[0, n). Working memory in scratch (reset to
- * where it was). */
+ * where it was). opts: the prompt's, since the family may state them in it. */
 size_t ath_model_chat_shared(const ath_model *m, const ath_tokenizer *tok, const ath_msg *msgs, int32_t n_msgs,
-                             const ath_tool_def *tools, int32_t n_tools, const int32_t *ids, size_t n,
-                             ath_arena *scratch);
+                             const ath_tool_def *tools, int32_t n_tools, uint32_t opts, const int32_t *ids,
+                             size_t n, ath_arena *scratch);
 
 /* Families compiled into this binary (Makefile FAMILIES), in order. */
 size_t            ath_family_count(void);

@@ -126,6 +126,8 @@ typedef struct {
 } ath_msg;
 #define ATH_CHAT_GENERATE 1u   /* end with the assistant's header */
 #define ATH_CHAT_THINKING 2u
+#define ATH_CHAT_EFFORT_LOW 4u    /* step 19: for a family whose prompt states an effort */
+#define ATH_CHAT_EFFORT_MAX 8u
 typedef enum {
     ATH_OUT_TEXT, ATH_OUT_THINKING,
     ATH_OUT_TOOL_CALL_BEGIN, ATH_OUT_TOOL_CALL_ARGS, ATH_OUT_TOOL_CALL_END

@@ -1,4 +1,5 @@
-/* bpe.c: byte-level BPE, read from a Hugging Face tokenizer.json. See bpe.h.
+/* bpe.c: byte-level BPE, read from a Hugging Face tokenizer.json or a
+ * Mistral tekken.json. See bpe.h.
  *
  * The file (12 MB for the first model, with 248,044 tokens and 247,587 merges) is
  * parsed into a temporary arena; only the token bytes, the added tokens and
@@ -416,6 +417,117 @@ static ath_status load_vocab_map(ath_tokenizer *t, ath_arena *a, ath_arena *tmp)
     return ATH_OK;
 }
 
+/* ---- tekken.json (step 19) ----------------------------------------------------- */
+
+static ath_status bad_tekken(const char *path, const char *what)
+{
+    ath_log(ATH_LOG_ERROR, "%s: %s", path, what);
+    return ATH_ERR_FORMAT;
+}
+
+/* Base64 with padding (RFC 4648) into out, which holds 3 bytes per 4
+ * characters; false if s is not that. */
+static bool base64_decode(const char *s, size_t n, char *out, uint32_t *out_len)
+{
+    if (n % 4)
+        return false;
+    uint32_t k = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        uint32_t v = 0;
+        int pad = 0;
+        for (int j = 0; j < 4; j++) {
+            const char c = s[i + (size_t)j];
+            int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26
+                  : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+            if (c == '=' && i + 4 == n && j >= 2)
+                pad++, d = 0;
+            else if (d < 0 || pad)
+                return false;
+            v = v << 6 | (uint32_t)d;
+        }
+        for (int j = 0; j < 3 - pad; j++)
+            out[k++] = (char)(v >> (16 - 8 * j) & 0xFF);
+    }
+    *out_len = k;
+    return true;
+}
+
+static ath_status load_tekken_specials(ath_tokenizer *t, const ath_json *specials, ath_arena *a, const char *path)
+{
+    int32_t k = 0;
+    for (const ath_json *v = ath_json_first(specials); v; v = v->next, k++) {
+        int64_t rank;
+        const char *str;
+        size_t len;
+        if (ath_json_to_int(ath_json_get(v, "rank"), &rank) != ATH_OK || rank != k ||
+            ath_json_to_str(ath_json_get(v, "token_str"), &str, &len) != ATH_OK || !len)
+            return bad_tekken(path, "special_tokens must be named and in the order of their ranks");
+        char *text = ath_arena_alloc(a, len + 2, 1);
+        if (!text)
+            return ATH_ERR_NOMEM;
+        text[0] = ATH_CONTROL_BYTE;
+        memcpy(text + 1, str, len);
+        text[len + 1] = '\0';
+        t->added[k] = (ath_added_token){.text = text, .len = len + 1, .id = k, .special = true};
+        t->token[k] = text;
+        t->token_len[k] = (uint32_t)len + 1;
+    }
+    return ATH_OK;
+}
+
+static ath_status load_tekken(ath_tokenizer *t, const ath_json *root, ath_arena *a, ath_arena *tmp, const char *path,
+                              const char *split_regex)
+{
+    const ath_json *vocab = ath_json_get(root, "vocab"), *specials = ath_json_get(root, "special_tokens");
+    if (!str_is(ath_json_path(root, "config.pattern"), split_regex)) {
+        ath_log(ATH_LOG_ERROR, "%s: config.pattern is not the one the family implements", path);
+        return ATH_ERR_UNSUPPORTED;
+    }
+    int64_t size, n_special;
+    if (ath_json_to_int(ath_json_path(root, "config.default_vocab_size"), &size) != ATH_OK ||
+        ath_json_to_int(ath_json_path(root, "config.default_num_special_tokens"), &n_special) != ATH_OK ||
+        n_special < 0 || size < n_special + 256 || size >= INT32_MAX)
+        return bad_tekken(path, "config has no valid vocabulary size");
+    if (!specials || specials->type != ATH_JSON_ARRAY || ath_json_count(specials) != (size_t)n_special)
+        return bad_tekken(path, "special_tokens does not list default_num_special_tokens tokens");
+    t->n_tokens = (int32_t)size;
+    t->n_added = (int32_t)n_special;
+    t->token = ath_arena_zalloc(a, (size_t)size * sizeof *t->token, _Alignof(const char *));
+    t->token_len = ath_arena_zalloc(a, (size_t)size * sizeof *t->token_len, _Alignof(uint32_t));
+    t->added = ath_arena_zalloc(a, (size_t)(n_special + 1) * sizeof *t->added, _Alignof(ath_added_token));
+    if (!t->token || !t->token_len || !t->added)
+        return ATH_ERR_NOMEM;
+    ATH_CHECK(load_tekken_specials(t, specials, a, path));
+
+    /* The file may list more tokens than the vocabulary uses: the reference
+     * keeps the first ones. */
+    int64_t id = n_special;
+    for (const ath_json *v = ath_json_first(vocab); v && id < size; v = v->next, id++) {
+        int64_t rank;
+        const char *b64;
+        size_t n;
+        if (ath_json_to_int(ath_json_get(v, "rank"), &rank) != ATH_OK || rank != id - n_special ||
+            ath_json_to_str(ath_json_get(v, "token_bytes"), &b64, &n) != ATH_OK)
+            return bad_tekken(path, "vocab must hold token_bytes in the order of their ranks");
+        char *bytes = ath_arena_alloc(a, n / 4 * 3 + 1, 1);
+        if (!bytes)
+            return ATH_ERR_NOMEM;
+        if (!base64_decode(b64, n, bytes, &t->token_len[id]) || !t->token_len[id])
+            return bad_tekken(path, "a token_bytes is not base64");
+        bytes[t->token_len[id]] = '\0';
+        t->token[id] = bytes;
+        if (rank < 256) {   /* the reference requires the single bytes first */
+            if (t->token_len[id] != 1 || (unsigned char)bytes[0] != rank)
+                return bad_tekken(path, "the first 256 tokens are not the 256 bytes");
+            t->byte_token[rank] = (int32_t)id;
+        }
+    }
+    if (id != size)
+        return bad_tekken(path, "vocab is shorter than the vocabulary");
+    t->by_rank = true;
+    return load_vocab_map(t, a, tmp);
+}
+
 ath_status ath_tokenizer_load(ath_tokenizer *t, ath_arena *a, const char *path, ath_pretokenize_fn split,
                               const char *split_regex)
 {
@@ -432,11 +544,15 @@ ath_status ath_tokenizer_load(ath_tokenizer *t, ath_arena *a, const char *path, 
     if (s == ATH_ERR_PARSE)
         ath_log(ATH_LOG_ERROR, "%s: line %zu column %zu: %s", path, err.line, err.col, err.msg);
     bool ignore_merges = false;
-    if (s == ATH_OK)
+    const ath_json *vocab = s == ATH_OK ? ath_json_get(root, "vocab") : NULL;
+    const bool tekken = vocab && vocab->type == ATH_JSON_ARRAY;
+    if (tekken)
+        s = load_tekken(t, root, a, &tmp, path, split_regex);
+    if (s == ATH_OK && !tekken)
         s = check_pipeline(root, path, split_regex, &t->nfc, &ignore_merges);
-    if (s == ATH_OK)
+    if (s == ATH_OK && !tekken)
         s = load_tokens(t, root, a, path);
-    if (s == ATH_OK)
+    if (s == ATH_OK && !tekken)
         s = load_merges(t, root, a, &tmp, path);
     if (s == ATH_OK && ignore_merges)
         s = load_vocab_map(t, a, &tmp);
@@ -452,15 +568,69 @@ ath_status ath_tokenizer_load(ath_tokenizer *t, ath_arena *a, const char *path, 
 
 /* ---- encoding ----------------------------------------------------------------- */
 
-/* BPE on the bytes of one piece. sym has room for n ids. */
+/* The token whose bytes are s[0 .. n), by vocab_slot; -1 if none. */
+static int32_t token_of(const ath_tokenizer *t, const char *s, size_t n)
+{
+    for (uint64_t h = hash_bytes(s, n) & t->vocab_mask; t->vocab_slot[h] >= 0; h = (h + 1) & t->vocab_mask) {
+        const int32_t id = t->vocab_slot[h];
+        if (t->token_len[id] == n && memcmp(t->token[id], s, n) == 0)
+            return id;
+    }
+    return -1;
+}
+
+/* The same without a merge list (tekken.json). Part j is the token sym[j],
+ * len[j] bytes long, and join[j] the token that parts j and j + 1 make
+ * together, INT32_MAX if none: the lowest is the next merge. */
+static ath_status rank_piece(const ath_tokenizer *t, const char *s, size_t n, int32_t *sym, ath_tokens *out)
+{
+    int32_t *len = sym + n, *join = len + n;
+    for (size_t i = 0; i < n; i++)
+        sym[i] = t->byte_token[(unsigned char)s[i]], len[i] = 1;
+    for (size_t i = 0; i + 1 < n; i++) {
+        const int32_t id = token_of(t, s + i, 2);
+        join[i] = id < 0 ? INT32_MAX : id;
+    }
+    while (n > 1) {
+        size_t best = 0, at = 0;
+        for (size_t j = 1; j + 1 < n; j++)
+            if (join[j] < join[best])
+                best = j;
+        if (join[best] == INT32_MAX)
+            break;
+        sym[best] = join[best];
+        len[best] += len[best + 1];
+        const size_t tail = n - best - 2;
+        memmove(sym + best + 1, sym + best + 2, tail * sizeof *sym);
+        memmove(len + best + 1, len + best + 2, tail * sizeof *len);
+        if (tail)
+            memmove(join + best + 1, join + best + 2, (tail - 1) * sizeof *join);
+        n--;
+        for (size_t j = 0; j < best; j++)
+            at += (size_t)len[j];
+        if (best + 1 < n) {
+            const int32_t id = token_of(t, s + at, (size_t)len[best] + (size_t)len[best + 1]);
+            join[best] = id < 0 ? INT32_MAX : id;
+        }
+        if (best) {
+            const size_t l = (size_t)len[best - 1];
+            const int32_t id = token_of(t, s + at - l, l + (size_t)len[best]);
+            join[best - 1] = id < 0 ? INT32_MAX : id;
+        }
+    }
+    for (size_t i = 0; i < n; i++)
+        ATH_CHECK(ath_tokens_push(out, sym[i]));
+    return ATH_OK;
+}
+
+/* BPE on the bytes of one piece. sym has room for 3 n values. */
 static ath_status bpe_piece(const ath_tokenizer *t, const char *s, size_t n, int32_t *sym, ath_tokens *out)
 {
-    if (t->vocab_slot)   /* ignore_merges: a piece that is a token is that token */
-        for (uint64_t h = hash_bytes(s, n) & t->vocab_mask; t->vocab_slot[h] >= 0; h = (h + 1) & t->vocab_mask) {
-            const int32_t id = t->vocab_slot[h];
-            if (t->token_len[id] == n && memcmp(t->token[id], s, n) == 0)
-                return ath_tokens_push(out, id);
-        }
+    const int32_t whole = t->vocab_slot ? token_of(t, s, n) : -1;
+    if (whole >= 0)   /* ignore_merges, tekken.json: a piece that is a token is that token */
+        return ath_tokens_push(out, whole);
+    if (t->by_rank)
+        return rank_piece(t, s, n, sym, out);
     for (size_t i = 0; i < n; i++)
         sym[i] = t->byte_token[(unsigned char)s[i]];
     while (n > 1) {
@@ -502,7 +672,7 @@ static ath_status encode_segment(const ath_tokenizer *t, const char *s, size_t n
     }
     if (start != n)
         return ATH_ERR_RANGE;
-    int32_t *sym = ath_arena_alloc(scratch, (longest ? longest : 1) * sizeof *sym, _Alignof(int32_t));
+    int32_t *sym = ath_arena_alloc(scratch, (longest ? 3 * longest : 1) * sizeof *sym, _Alignof(int32_t));
     if (!sym)
         return ATH_ERR_NOMEM;
     start = 0;
@@ -582,7 +752,8 @@ ath_status ath_tokenizer_decode(const ath_tokenizer *t, const int32_t *ids, size
 int32_t ath_tokenizer_added(const ath_tokenizer *t, const char *text)
 {
     for (int32_t i = 0; i < t->n_added; i++)
-        if (strcmp(t->added[i].text, text) == 0)
+        if (strcmp(t->added[i].text, text) == 0 ||
+            (t->added[i].text[0] == ATH_CONTROL_BYTE && strcmp(t->added[i].text + 1, text) == 0))
             return t->added[i].id;
     return -1;
 }

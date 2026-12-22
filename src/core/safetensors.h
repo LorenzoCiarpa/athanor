@@ -57,8 +57,13 @@ typedef struct {
     int64_t                index_total_size;  /* index metadata.total_size, -1 if absent */
 } ath_safetensors;
 
-/* Open the checkpoint in dir: model.safetensors.index.json and its shards if
- * the index exists, otherwise model.safetensors. Names, headers and tables
+/* The checkpoint file of dir: model.safetensors.index.json (*index true) or
+ * model.safetensors, else the same as consolidated.safetensors, Mistral's
+ * name (step 19). ATH_ERR_NOT_FOUND without any. */
+ath_status ath_safetensors_locate(const char *dir, char *path, size_t cap, bool *index);
+
+/* Open the checkpoint in dir: the index ath_safetensors_locate finds and its
+ * shards, or the one file. Names, headers and tables
  * are allocated in a, which must outlive st. On failure everything opened so
  * far is closed. ATH_ERR_PARSE for a malformed header, ATH_ERR_FORMAT for an
  * inconsistent one, ATH_ERR_UNSUPPORTED for an unknown dtype. */

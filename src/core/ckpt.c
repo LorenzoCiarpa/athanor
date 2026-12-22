@@ -89,17 +89,16 @@ ath_status ath_ckpt_open(ath_ckpt *c, ath_arena *a, const char *dir)
     c->path = ath_arena_strndup(a, dir, strlen(dir));
     if (!c->path)
         return ATH_ERR_NOMEM;
-    char p1[ATH_PATH_MAX], p2[ATH_PATH_MAX];
-    ATH_CHECK(ath_path_join(p1, sizeof p1, dir, "model.safetensors.index.json"));
-    ATH_CHECK(ath_path_join(p2, sizeof p2, dir, "model.safetensors"));
-    ath_status s;
-    if (ath_file_exists(p1) || ath_file_exists(p2)) {
+    char path[ATH_PATH_MAX];
+    bool index;
+    ath_status s = ath_safetensors_locate(dir, path, sizeof path, &index);
+    if (s == ATH_OK) {
         s = open_safetensors(c, a, dir);
-    } else {
+    } else if (s == ATH_ERR_NOT_FOUND) {
         const char *g = NULL;
         s = find_gguf(a, dir, &g);
         if (s == ATH_ERR_NOT_FOUND)
-            ath_log(ATH_LOG_ERROR, "%s: no model.safetensors, model.safetensors.index.json or .gguf file", dir);
+            ath_log(ATH_LOG_ERROR, "%s: no model.safetensors, consolidated.safetensors (or their .index.json) or .gguf file", dir);
         if (s == ATH_OK)
             s = open_gguf(c, a, g);
     }

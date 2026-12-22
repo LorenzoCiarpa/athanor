@@ -99,8 +99,7 @@ ath_status ath_gen_open(ath_gen *g, const char *dir, const ath_gen_opts *o, ath_
     if (st == ATH_OK) {
         ath_tokens_init(&g->seen, a);
         ath_tokens_init(&g->snap_ids, a);
-        g->eos[0] = ath_tokenizer_added(&g->tok, "<|im_end|>");
-        g->eos[1] = ath_tokenizer_added(&g->tok, "<|endoftext|>");
+        ath_model_stop_tokens(&g->m, &g->tok, g->eos);
     }
     if (st != ATH_OK)
         ath_gen_close(g);
@@ -133,7 +132,7 @@ void ath_gen_close(ath_gen *g)
 
 static uint32_t chat_opts(const ath_gen_request *r, bool generate)
 {
-    return (generate ? ATH_CHAT_GENERATE : 0) | (r->think ? ATH_CHAT_THINKING : 0);
+    return (generate ? ATH_CHAT_GENERATE : 0) | (r->think ? ATH_CHAT_THINKING : 0) | r->effort;
 }
 
 ath_status ath_gen_tokens(ath_gen *g, const ath_gen_request *r, ath_tokens *out, ath_arena *a)
@@ -452,8 +451,8 @@ ath_status ath_gen_run(ath_gen *g, const ath_gen_request *r, const ath_gen_sink 
     }
     /* the shared part (the system prompt and tools), when long enough for a
      * snapshot of its own (step 14) */
-    size_t shared_n = ath_model_chat_shared(&g->m, &g->tok, r->msgs, r->n_msgs, r->tools, r->n_tools, ids.ids, ids.n,
-                                            &g->scratch);
+    size_t shared_n = ath_model_chat_shared(&g->m, &g->tok, r->msgs, r->n_msgs, r->tools, r->n_tools, chat_opts(r, false),
+                                            ids.ids, ids.n, &g->scratch);
     ath_log(ATH_LOG_DEBUG, "serve: the shared part is %zu tokens of %zu", shared_n, ids.n);
     if (shared_n < ATH_PREFIX_SHARED_MIN)
         shared_n = 0;

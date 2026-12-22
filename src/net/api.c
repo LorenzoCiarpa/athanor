@@ -49,6 +49,14 @@ static bool is(const char *s, const char *t)
     return s && !strcmp(s, t);
 }
 
+/* The ATH_CHAT_EFFORT_* option of a reasoning effort: none for the medium ones. */
+static uint32_t effort_opts(const char *effort)
+{
+    if (is(effort, "low") || is(effort, "minimal"))
+        return ATH_CHAT_EFFORT_LOW;
+    return is(effort, "max") || is(effort, "xhigh") ? ATH_CHAT_EFFORT_MAX : 0;
+}
+
 static const char *IMAGE_NOTE = "[an image was here; this server runs the model on text only]";
 
 /* The text of a content value: a string, or an array of parts whose texts
@@ -423,6 +431,7 @@ static ath_status parse_chat(const ath_api *api, const ath_json *body, ath_api_r
         r->g.think = !is(effort, "none");
     else
         r->g.think = api->d.think;
+    r->g.effort = effort_opts(effort);
     max_tokens(api, body, "max_completion_tokens", "max_tokens", &r->g);
     ATH_CHECK(stops(ath_json_get(body, "stop"), &r->g, err));
     r->stream = flag(body, "stream");
@@ -567,6 +576,7 @@ static ath_status parse_responses(const ath_api *api, const ath_json *body, ath_
         }
     const char *effort = jstr(ath_json_get(body, "reasoning"), "effort");
     r->g.think = effort ? !(is(effort, "none") || is(effort, "minimal")) : api->d.think;
+    r->g.effort = effort_opts(effort);
     max_tokens(api, body, "max_output_tokens", NULL, &r->g);
     r->stream = flag(body, "stream");
     return sampling(api, body, &r->g, err);

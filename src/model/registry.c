@@ -46,8 +46,10 @@ static ath_status load_config(ath_arena *a, const char *dir, const ath_json **cf
 {
     char path[ATH_PATH_MAX];
     ATH_CHECK(ath_path_join(path, sizeof path, dir, "config.json"));
+    if (!ath_file_exists(path))   /* Mistral's own layout (step 19) */
+        ATH_CHECK(ath_path_join(path, sizeof path, dir, "params.json"));
     if (!ath_file_exists(path)) {
-        ath_log(ATH_LOG_ERROR, "%s: not found", path);
+        ath_log(ATH_LOG_ERROR, "%s: no config.json or params.json", dir);
         return ATH_ERR_NOT_FOUND;
     }
     ath_file f;

@@ -440,18 +440,29 @@ ath_status ath_safetensors_open_file(ath_safetensors *st, ath_arena *a, const ch
     return s;
 }
 
+ath_status ath_safetensors_locate(const char *dir, char *path, size_t cap, bool *index)
+{
+    static const char *const names[] = {
+        "model.safetensors.index.json", "model.safetensors",
+        "consolidated.safetensors.index.json", "consolidated.safetensors",   /* Mistral's (step 19) */
+    };
+    for (size_t i = 0; i < ATH_ARRAY_LEN(names); i++) {
+        ATH_CHECK(ath_path_join(path, cap, dir, names[i]));
+        if (ath_file_exists(path)) {
+            *index = i % 2 == 0;
+            return ATH_OK;
+        }
+    }
+    return ATH_ERR_NOT_FOUND;
+}
+
 ath_status ath_safetensors_open(ath_safetensors *st, ath_arena *a, const char *dir)
 {
     reset(st);
     char path[ATH_PATH_MAX];
-    ATH_CHECK(ath_path_join(path, sizeof path, dir, "model.safetensors.index.json"));
-    ath_status s;
-    if (ath_file_exists(path)) {
-        s = open_index(st, a, dir, path);
-    } else {
-        ATH_CHECK(ath_path_join(path, sizeof path, dir, "model.safetensors"));
-        s = open_single(st, a, path);
-    }
+    bool index;
+    ATH_CHECK(ath_safetensors_locate(dir, path, sizeof path, &index));
+    ath_status s = index ? open_index(st, a, dir, path) : open_single(st, a, path);
     if (s != ATH_OK)
         ath_safetensors_close(st);
     return s;
