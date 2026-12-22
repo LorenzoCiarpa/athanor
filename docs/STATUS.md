@@ -6,6 +6,18 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
+**Step 19: Mistral 5 Nano** (branch `mistral5` from `gpu-only` at `8ada35a`, `docs/PLAN.md` §13). Started 2026-12-22 at the maintainer's request, as an unattended night of work; only local commits. Steps 16 and 17 below stay as they are.
+
+#### Step 19 tasks
+
+- [ ] **19.0 Reference and golden data.** *2026-12-22: the reference (Mistral's vLLM fork, commit `16916ca8`) read, the contract written (`docs/contract/mistral5-nano.md`); tensor names and shapes checked against the index and the shards' headers.*
+- [ ] **19.1 Format and text.** `params.json`, `consolidated-*.safetensors`, tekken, the chat template.
+- [ ] **19.2 MXFP4**: the type, the canonical product on the CPU and the GPU.
+- [ ] **19.3 New ops.**
+- [ ] **19.4 Forward pass.**
+- [ ] **19.5 Experts' tier and streamed prompts.**
+- [ ] **19.6 Decode.**
+
 **Steps 16 and 17: Qwen4-35B-A3B, on the CPU and then on the GPU** (the gpu-only line, `docs/PLAN.md` §12). Started 2026-12-22 at the maintainer's request, after the optimization of Qwen3.5-0.8B's decode against llama.cpp (Log, 2026-12-22: −0.9%, −1.5% and −3.4% at depths 0, 4096 and 32,768, judged enough). Step 15's last items (15.3's night runs, 15.4) stay open beside it.
 
 The request: implement the architecture, optimize it for the RTX 5080 with the tensor cores, weights in Q8_0, the kernels; the experts do not fit in the device's memory, so a cache of the most used ones stays on the device for decoding, as Strata does.
@@ -968,3 +980,4 @@ From step 14 (Qwen3.5-9B at 128k on the RTX 5080; `docs/results/2026-11-26-step1
   - Dropped: the prompt's choices in the counts. A streamed pass added its per-expert counts to a device array beside its sort (`sort_count`), and the next update moved in as many experts as they asked for. Decoding got worse: settled after 4096 75.5 (2.07 experts on the CPU against 0.56); fresh with 2 moves 61.0 against 62.4 without them. Prompts choose other experts than the tokens decoded after them. At 1/64 weight the counts changed nothing beyond noise (73.2 against 71.3). The code was removed; the finding is noted in `src/infer/tier.h`.
   - Side fix: a fresh 4096-token prompt took 13.1 s (94,074 major page faults): Qwen4's n-gram rows came out of the 20 GB tables one page fault after another. The cpu-only line's `ath_file_prefetch` (C11) is ported (`src/core/file.c`, `ath_ckpt_prefetch`): `ngram_fill` asks for every row of a call (`MADV_WILLNEED`) before the gather. TTFT on a fresh engine 13.1 s to 1.6 s; with the pages cached it does not change (pp4096 3,650 settled).
   - `make cuda` suites as before (test_model 12, test_ops 30, test_forward 8, test_engine 7 + 2 skipped, test_prefix 4, test_spec 3, test_gpu_ops 27, test_qwen4 tiny 5); golden_gpu KL ratio 0.84, streamed 0.68, unchanged.
+- 2026-12-22: step 19 opened on the branch `mistral5` (Mistral 5 Nano, `docs/PLAN.md` §13). The contract `docs/contract/mistral5-nano.md` was written from the reference's code. Against the first reading of the model card: a MoE's tensors carry the index of its mixer; the shared expert has 4096 hidden values, not 12,288, and is MXFP8, as the dense FFN; GDP and the latent projections are bf16; the wide residual is not Qwen4's residual of four branches (scalar gates per stream, a retention). Canonical order of an MXFP4 product decided: exact int32 sums per block of 32 over e4m3 activations, then Q8_0's 16 lanes and tree.

@@ -206,3 +206,34 @@ Smaller items, any time:
 Per the order of competitors (step 15, Decisions), llama.cpp `de66854b` on the same GGUF is the next quick check on Qwen4. vLLM comes after.
 
 Note of 2026-12-22, after items A and B (`docs/STATUS.md`). A is done: decode after 4096 tokens 89.3 to 107.6, after 16,384 85.2 to 103.0, after 38 tokens 77.8 to 93.2. B is done in part: moves no longer stop the device (a fresh engine decodes after 4096 tokens at 67.6 instead of 56.9); the prompt's choices made the slots worse and are not counted. B's promotion from the ring was not tried: it would place the experts the prompt chose, which is what made decoding worse. What is left for a fresh engine is the counts: decoded tokens learn the slots in about 128 tokens. Two ways, for later: keep the counts across runs (a profile beside G's cache, as Strata's pack has one), and counts that age without losing small values and moves that need a margin (sixteenths alone moved more and decoded slower). After 38 tokens the CPU still computes 1.19 experts per layer and token: C (the bus as a second path) is the item for that.
+
+## 13. Mistral 5 Nano (branch `mistral5`)
+
+*Added 2026-12-22, at the maintainer's request.* A second large MoE on the same machine: Mistral 5 Nano, 95B parameters with 6.7B active, experts published in MXFP4 ([contract](contract/mistral5-nano.md)). The branch starts from `gpu-only` at `8ada35a`. The machine holds it only in its own format: 14,336 experts of 3.34 MB are 47.9 GB of the 59 GB of memory; in Q8_0 they would be 96.
+
+| Step | What | Main files | Gate |
+| --- | --- | --- | --- |
+| 19.0 | Reference and golden data | `docs/contract/mistral5-nano.md`, `tests/golden/dump_mistral5.py`, `tests/golden/tiny_mistral5.py` | the contract from the reference's code; golden data block by block in f32, one tensor in memory at a time; a tiny model with random weights |
+| 19.1 | Format and text | `src/core/`, `src/model/`, `src/text/`, `src/models/mistral5/` | all 60,861 tensors bound; token ids equal to `mistral_common`'s; prompts and tool calls too |
+| 19.2 | MXFP4 | `src/core/tensor.h`, `src/ops/mxfp4.h`, `src/ops/`, `src/ops/cuda/` | reference, AVX-512 and GPU with the same bits; the tensor-core path within tolerance |
+| 19.3 | New ops | `src/ops/` | GDP, sigmoid router, latent MoE, sparse attention with one KV head and e4m3 cache, wide residual: reference, kernel, test each |
+| 19.4 | Forward pass | `src/models/mistral5/forward.c` | KL against the golden data as `test_qwen4 golden_gpu` |
+| 19.5 | Experts' tier and streamed prompts | `src/infer/tier.c`, `src/ops/moe*.c` | invariant 7 (`engine_moe_placement`); pp4096 1,500 to 2,500 tokens/s expected |
+| 19.6 | Decode | `src/infer/` | the graph, the CPU's share, missing experts over the bus, MTP; 50 to 70 tokens/s expected without drafts; against llama.cpp, vLLM, Strata |
+
+Decisions, 2026-12-22:
+
+- **Quantized activations are part of the model.** It was trained with e4m3 activations in blocks of 32 before every quantized linear, so athanor computes them as the reference does, and does not replace them by bf16 (as Qwen4's Q8_0 path keeps them) or by int8.
+- **The canonical order of an MXFP4 product** (invariant 7 for these experts). In a block of 32, every activation is an integer multiple of `2^-9 · s_a` (below 2^18) and every weight an integer multiple of `0.5 · s_w` (0, 1, 2, 3, 4, 6, 8, 12), so the block's sum is an integer below 2^27, exact in int32 in any order:
+
+  ```
+  S_b    = Σ a_i w_i                              int32, exact, any order
+  d_b    = s_a · s_w · 2^-10                      a power of two, exact
+  P[j]   = 0, j = 0 … 15;   P[b mod 16] = fma((float)S_b, d_b, P[b mod 16]),  b = 0, 1, …
+  result = Q8_0's tree over the 16 values
+  ```
+
+  Only the conversion of `S_b` and the sums between blocks round, both in an order all devices share. The handoff proposed int8 activations; e4m3 gives the model's own function and costs the CPU three `vpdpbusd` per 64 weights instead of one (the bytes of the magnitudes, the signs moved onto the weights), while its limit is the memory's bandwidth (120 G weights/s at half a byte each).
+- **Experts stay in MXFP4 everywhere**: files, pinned memory, device slots.
+- **The dense weights.** Those with scales (MXFP8) go to the device as e4m3 with their scales; the bf16 ones (GDP, latent projections, embeddings) stay bf16 until measured.
+- **Text only** at first: the vision tensors are bound as an ignored group, the MTP head too until 19.6.
