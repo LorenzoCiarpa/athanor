@@ -1,6 +1,6 @@
 # Contract: Mistral 5 Nano (NemoChonk 95B A7B)
 
-Step 19 of the plan (`docs/PLAN.md` §13). A hybrid text model: 40 blocks, 32 mixers of them linear (Gated DeltaProduct, GDP: Qwen's Gated DeltaNet with three updates per token), 8 sparse attention with one KV head; 28 blocks have a mixture of 512 experts that works in a latent space of 768 values. The experts are published in MXFP4. Everything below was read from the reference's code, `params.json` and the headers of the shards (2026-12-22); items marked **verify** wait for the shards or for golden data.
+Step 19 of the plan (`docs/PLAN.md` §13). A hybrid text model: 40 blocks, 32 mixers of them linear (Gated DeltaProduct, GDP: Qwen's Gated DeltaNet with three updates per token), 8 sparse attention with one KV head; 28 blocks have a mixture of 512 experts that works in a latent space of 768 values. The experts are published in MXFP4. Everything below was read from the reference's code, `params.json` and the headers of the shards (2026-12-22).
 
 ## Checkpoint and reference
 
@@ -75,9 +75,9 @@ Outside the layers: `tok_embeddings.weight` and `output.weight` [262144, 3072], 
 
 ## Number formats
 
-**e4m3 scales.** For a block with largest magnitude `a`: `s = 2^ceil(log2(a / 448))` (the smallest power of two that does not overflow), 0 for a block of zeros; `q = e4m3(clamp(x / s, ±448))`, to nearest, ties to even; the value is `q · s`, exact in bf16 and f32.
+**e4m3 scales.** For a block with largest magnitude `a`: `s = 2^ceil(log2(a / 448))` (the smallest power of two that does not overflow), 0 for a block of zeros; `q = e4m3(clamp(x / s, ±448))`, to nearest, ties to even; the value is `q · s`, exact in bf16 and f32. (The reference puts a floor of 1e-10 under `a` in the KV cache and the indexer: no real block is that small.)
 
-**MXFP8 weights.** Stored as BF16 with one scale per row and 32 columns; the weight is `e4m3(clamp(w / s, ±448)) · s`. Whether the BF16 values are already on that grid: **verify** (if so a weight is its BF16 value).
+**MXFP8 weights.** Stored as BF16 with one scale per row and 32 columns; the weight is `e4m3(clamp(w / s, ±448)) · s`, exact in bf16. The BF16 values are not on that grid (about 94% change when quantized), so a reader must quantize them. The stored scale is the one the formula above gives for the BF16 block (checked on 15 weights of the partial shards, every block, 2026-12-23): quantizing a weight like an activation gives the same values.
 
 **MXFP8 activations.** The input of every linear with a `qscale_weight`, and both inputs inside an expert, is quantized as above in blocks of 32 along the last dimension.
 

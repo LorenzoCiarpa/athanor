@@ -79,3 +79,14 @@ uv venv --python 3.12 <venv> && uv pip install --python <venv>/bin/python mistra
 ```
 
 It writes `data/mistral5-nano/text.{json,safetensors}`: the ids of the texts of `text.py` and of whole conversations.
+
+## Mistral 5 forward (step 19)
+
+`dump_mistral5.py` is a second implementation of the model, in torch, from the contract: the published reference needs a GPU larger than this machine's and kernels without source. It reads the weights from the mapped shards one at a time. Three prompts run in f32, in bf16 (every op's output rounded: the noise scale of the KL gate) and in f32 without quantized activations (its KL only, in the manifest).
+
+```
+tests/golden/.venv/bin/python -I tests/golden/dump_mistral5.py models/Mistral5-Nano-95B-A7B
+tests/golden/.venv/bin/python -I tests/golden/dump_mistral5.py --tiny
+```
+
+`--tiny` makes `data/tiny-mistral5/`: a model of 7 blocks with every kind of block and random weights, and its records. Its indexer keeps 8 rows, so its attention is sparse from the ninth token on; the real records are too short for that. It needs the real model's `params.json` only.
