@@ -71,10 +71,40 @@ ath_status ath_attn_mma_launch(const ath_device *d, const ath_tensor *q, const a
 }
 
 ath_status ath_conv_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *state,
-                           ath_act act, ath_tensor *out)
+                           int64_t dilation, ath_act act, ath_tensor *out)
 {
-    (void)d, (void)x, (void)w, (void)state, (void)act, (void)out;
+    (void)d, (void)x, (void)w, (void)state, (void)dilation, (void)act, (void)out;
     return none("conv");
+}
+
+ath_status ath_norm_groups_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w, int64_t groups,
+                                  float w_offset, float eps, ath_tensor *out)
+{
+    (void)d, (void)x, (void)w, (void)groups, (void)w_offset, (void)eps, (void)out;
+    return none("rmsnorm_groups");
+}
+
+ath_status ath_act_launch(const ath_device *d, const ath_tensor *x, ath_act act, float scale, float mult,
+                          ath_tensor *out)
+{
+    (void)d, (void)x, (void)act, (void)scale, (void)mult, (void)out;
+    return none("act");
+}
+
+ath_status ath_ix_compress_launch(const ath_device *d, const ath_tensor *keys, const ath_tensor *pos, int64_t ratio,
+                                  const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, const float *freq,
+                                  int32_t rope_off, ath_tensor *comp)
+{
+    (void)d, (void)keys, (void)pos, (void)ratio, (void)w, (void)w_offset, (void)eps, (void)rope_dim, (void)freq,
+        (void)rope_off, (void)comp;
+    return none("ix_compress");
+}
+
+ath_status ath_hc_launch(const ath_device *d, ath_hc_kind kind, const ath_tensor *a, const ath_tensor *b,
+                         const ath_tensor *c, int64_t groups, ath_tensor *out)
+{
+    (void)d, (void)kind, (void)a, (void)b, (void)c, (void)groups, (void)out;
+    return none("hc");
 }
 
 ath_status ath_gdn_gates_launch(const ath_device *d, const ath_tensor *a, const ath_tensor *b,

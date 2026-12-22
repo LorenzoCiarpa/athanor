@@ -31,6 +31,9 @@ tests/test_ops.c      ref vs golden data; GPU vs ref; fast vs ref
 | `gdn.c` | `ath_gdn_gates_ref` (decay and write strength), `ath_gdn_ref` (gated delta rule, recurrent form, state `[nv, dk, dv]` in f32; from step 10 it L2-normalizes q and k itself, with `ath_l2norm_ref`'s expression, and takes q, k, v as rows any stride apart) |
 | `sample.c` (step 5) | `ath_sample_ref`: the next token from the logits, below |
 | `dispatch.c` (step 8) | `ath_<op>(d, ...)`: the op on device d, or on the CPU without one |
+| `quant.c` (step 16) | `ath_q8_0_quantize` (GGML's Q8_0 bytes), `ath_fp8_dequant_ref` (an FP8 weight times its block scales, as the reference loads it), `ath_q8_0_from_fp8` (the two in one pass) |
+| `hc.c` (step 16) | Qwen4's residual of four branches: `ath_act_scaled_ref` (act(s · x) · m), `ath_hc_mix_ref`, `ath_hc_inject_ref`, `ath_ple_gate_ref` (the n-gram gate); `norm.c` adds `ath_rmsnorm_groups_ref` and `ath_rmsnorm_gated_act_ref` (sigmoid gate), `conv.c` `ath_conv_dilated_ref` |
+| `index.c` (step 16) | `ath_index_topk_ref`: the indexer of the sparse attention, the best groups of one query; `ath_ix_compress_ref`: the compressed key of every group the call's tokens complete (mean, norm, RoPE) |
 
 Conventions, stated once in `ops.h`:
 
@@ -84,6 +87,11 @@ The kernels, simple and correct first (steps 9 and 10 make them fast):
 | `conv` | one thread per output, reading `[state; x]`; then a second kernel, one thread per channel, writes the new state (in place, ascending, as the reference) |
 | `gdn_gates` | one thread per token and value head |
 | `gdn` | one warp per column of a head's state: the column stays in registers (lane l holds rows l, l + 32, ...) for all the tokens of the call, two warp sums per token; dk up to `ATH_GDN_MAX_DK` (256). The chunked form for long prompts is step 10 |
+| `act_scaled`, `hc_mix`, `hc_inject` (step 16) | one thread per output element, the products `__fmul_rn` (no fused multiply-add) and rounded as the reference: the host's bits |
+| `ple_gate` (step 16) | one warp per row and group: a warp sum of the products, then the gate on every lane |
+| `rmsnorm_groups` (step 16) | the block-per-row norm kernel over rows of one group, each row its group's slice of the weights |
+| `ix_compress` (step 16) | one block per token, which returns at once unless the token ends its group (no decision on the host: a captured decode step compresses a group when its last key arrives); the mean per thread, a block sum of squares, RoPE on the pairs |
+| `conv_dilated` (step 16) | the one-thread-per-output kernel with the taps dilation apart, then the state kernel over (K − 1) · dilation rows |
 
 Each kernel is compared with its `_ref` on random inputs (`tests/test_gpu_ops.c`) and on the real inputs of every golden record (`tests/test_golden.c`); `tests/README.md`, GPU kernels, has the tolerances and the measured errors. The results are not the reference's bits: other summation orders, fused multiply-adds, and the device's `expf`, `log1pf`, `cosf`, `sinf`. Copies, the conv state and the residual add are exact, and every kernel sums in an order fixed by the launch shape, so it gives the same bits every time and feeding tokens in pieces gives the bits of feeding them at once (conv, gdn, attention; cuBLASLt's matmul chooses its algorithm by shape, so not there).
 

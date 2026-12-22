@@ -166,6 +166,27 @@ static inline void ath_store_f32(void *data, ath_dtype dt, int64_t i, float v)
         ((float *)data)[i] = v;
 }
 
+/* An F8_E4M3 value (OCP e4m3fn: bias 7, no infinities, 0x7F and 0xFF NaN)
+ * as a float, exactly: e4m3's 4 significant bits fit any wider format
+ * (step 16: Qwen4's checkpoint keeps its routed experts and n-gram tables
+ * so). */
+static inline float ath_f8e4m3_to_f32(uint8_t b)
+{
+    const int e = (b >> 3) & 15, m = b & 7;
+    float v;
+    if (e == 15 && m == 7) {
+        const uint32_t nan = 0x7fc00000u;
+        memcpy(&v, &nan, sizeof v);
+    } else if (e == 0) {
+        v = (float)m * 0x1p-9f;                       /* subnormal: m · 2^−9 */
+    } else {
+        v = (float)(8 + m) * 0x1p-10f;                /* (1 + m/8) · 2^(e − 7) */
+        for (int i = 0; i < e; i++)
+            v *= 2.0f;
+    }
+    return (b & 0x80) ? -v : v;
+}
+
 /* The value v takes once stored as dt (f32 or bf16). */
 static inline float ath_round_to(ath_dtype dt, float v)
 {

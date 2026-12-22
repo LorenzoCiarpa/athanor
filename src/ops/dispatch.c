@@ -104,6 +104,57 @@ ath_status ath_conv(const ath_device *d, const ath_tensor *x, const ath_tensor *
     return d ? ath_conv_gpu(d, x, w, state, act, out) : ath_conv_ref(x, w, state, act, out);
 }
 
+ath_status ath_conv_dilated(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *state,
+                            int64_t dilation, ath_act act, ath_tensor *out)
+{
+    return d ? ath_conv_dilated_gpu(d, x, w, state, dilation, act, out)
+             : ath_conv_dilated_ref(x, w, state, dilation, act, out);
+}
+
+ath_status ath_rmsnorm_gated_act(const ath_device *d, const ath_tensor *x, const ath_tensor *z, const ath_tensor *w,
+                                 ath_act act, float eps, ath_tensor *out)
+{
+    return d ? ath_rmsnorm_gated_act_gpu(d, x, z, w, act, eps, out) : ath_rmsnorm_gated_act_ref(x, z, w, act, eps, out);
+}
+
+ath_status ath_rmsnorm_groups(const ath_device *d, const ath_tensor *x, const ath_tensor *w, int64_t groups,
+                              float w_offset, float eps, ath_tensor *out)
+{
+    return d ? ath_rmsnorm_groups_gpu(d, x, w, groups, w_offset, eps, out)
+             : ath_rmsnorm_groups_ref(x, w, groups, w_offset, eps, out);
+}
+
+ath_status ath_act_scaled(const ath_device *d, const ath_tensor *x, ath_act act, float scale, float mult,
+                          ath_tensor *out)
+{
+    return d ? ath_act_scaled_gpu(d, x, act, scale, mult, out) : ath_act_scaled_ref(x, act, scale, mult, out);
+}
+
+ath_status ath_hc_mix(const ath_device *d, const ath_tensor *m, const ath_tensor *n, int64_t groups, ath_tensor *out)
+{
+    return d ? ath_hc_mix_gpu(d, m, n, groups, out) : ath_hc_mix_ref(m, n, groups, out);
+}
+
+ath_status ath_hc_inject(const ath_device *d, const ath_tensor *x, const ath_tensor *y, const ath_tensor *w,
+                         int64_t groups, ath_tensor *out)
+{
+    return d ? ath_hc_inject_gpu(d, x, y, w, groups, out) : ath_hc_inject_ref(x, y, w, groups, out);
+}
+
+ath_status ath_ple_gate(const ath_device *d, const ath_tensor *k, const ath_tensor *q, const ath_tensor *v,
+                        int64_t groups, ath_tensor *out)
+{
+    return d ? ath_ple_gate_gpu(d, k, q, v, groups, out) : ath_ple_gate_ref(k, q, v, groups, out);
+}
+
+ath_status ath_ix_compress(const ath_device *d, const ath_tensor *keys, const ath_tensor *pos, int64_t ratio,
+                           const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, float theta,
+                           int32_t rope_off, ath_tensor *comp)
+{
+    return d ? ath_ix_compress_gpu(d, keys, pos, ratio, w, w_offset, eps, rope_dim, theta, rope_off, comp)
+             : ath_ix_compress_ref(keys, pos, ratio, w, w_offset, eps, rope_dim, theta, rope_off, comp);
+}
+
 ath_status ath_gdn_gates(const ath_device *d, const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
                          bool a_given, const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta)
 {

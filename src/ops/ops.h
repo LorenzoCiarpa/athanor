@@ -65,7 +65,8 @@ extern "C" {
 /* Activation fused into an op. */
 typedef enum {
     ATH_ACT_NONE,
-    ATH_ACT_SILU      /* x * sigmoid(x) */
+    ATH_ACT_SILU,     /* x * sigmoid(x)                   */
+    ATH_ACT_SIGMOID   /* 1 / (1 + e^−x) (step 16: Qwen4)  */
 } ath_act;
 
 /* ---- embed.c --------------------------------------------------------------- */
@@ -158,6 +159,22 @@ ath_status ath_rmsnorm_gated_ref(const ath_tensor *x, const ath_tensor *z, const
                                  float eps, ath_tensor *out);
 ath_status ath_rmsnorm_gated_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *z,
                                  const ath_tensor *w, float eps, ath_tensor *out);
+
+/* The gated RMSNorm with the gate act(z): ATH_ACT_SILU (as above) or
+ * ATH_ACT_SIGMOID (step 16: Qwen4's Gated DeltaNet). */
+ath_status ath_rmsnorm_gated_act_ref(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w, ath_act act,
+                                     float eps, ath_tensor *out);
+ath_status ath_rmsnorm_gated_act_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *z,
+                                     const ath_tensor *w, ath_act act, float eps, ath_tensor *out);
+
+/* RMSNorm over groups of the last dimension (step 16: Qwen4's residual of
+ * groups branches): x [..., groups D] is normalized per group of D, group g
+ * weighted by (w_offset + w[g D … (g + 1) D)); w [groups D]. groups 1 is
+ * ath_rmsnorm_ref. */
+ath_status ath_rmsnorm_groups_ref(const ath_tensor *x, const ath_tensor *w, int64_t groups, float w_offset,
+                                  float eps, ath_tensor *out);
+ath_status ath_rmsnorm_groups_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *w, int64_t groups,
+                                  float w_offset, float eps, ath_tensor *out);
 
 /* L2 normalization over the last dimension: out = x / sqrt(Σ x² + eps).
  * x, out [..., D]. */
@@ -289,6 +306,78 @@ ath_status ath_conv_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *st
 ath_status ath_conv_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *state,
                         ath_act act, ath_tensor *out);
 
+/* The convolution with its taps dilation inputs apart (step 16: Qwen4's
+ * n-gram layer): out[t, c] = act(Σ_{j<K} w[c, j] xx[t + j · dilation, c]),
+ * state [(K − 1) · dilation, C]. dilation 1 is ath_conv_ref. */
+ath_status ath_conv_dilated_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *state, int64_t dilation,
+                                ath_act act, ath_tensor *out);
+ath_status ath_conv_dilated_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *state,
+                                int64_t dilation, ath_act act, ath_tensor *out);
+
+/* ---- hc.c: Qwen4's residual of several branches (step 16) --------------------- */
+
+/* out = act(scale · x) · mult elementwise, act NONE, SILU or SIGMOID, in
+ * fp32, rounded once to out's dtype. With scale and mult powers of two this
+ * is the reference's act(x / s) · m on bf16 tensors (both exact scalings).
+ * out may be x. */
+ath_status ath_act_scaled_ref(const ath_tensor *x, ath_act act, float scale, float mult, ath_tensor *out);
+ath_status ath_act_scaled_gpu(const ath_device *d, const ath_tensor *x, ath_act act, float scale, float mult, ath_tensor *out);
+
+/* The mix of a gated residual: out[r, i] = mean over g < groups of
+ * round(m[r, g, i] · n[r, g, i]), the products rounded to bf16 when an
+ * input is bf16, the mean in fp32, rounded once. m, n [..., groups D];
+ * out [..., D]. */
+ath_status ath_hc_mix_ref(const ath_tensor *m, const ath_tensor *n, int64_t groups, ath_tensor *out);
+ath_status ath_hc_mix_gpu(const ath_device *d, const ath_tensor *m, const ath_tensor *n, int64_t groups,
+                          ath_tensor *out);
+
+/* A block's output into every branch: out[r, g, i] = x[r, g, i] +
+ * round(y[r, i] · w[r, g]), the product rounded to bf16 when y or w is
+ * bf16, the sum rounded to out's dtype. x, out [..., groups D] (out may be
+ * x); y [..., D]; w [..., groups]. */
+ath_status ath_hc_inject_ref(const ath_tensor *x, const ath_tensor *y, const ath_tensor *w, int64_t groups,
+                             ath_tensor *out);
+ath_status ath_hc_inject_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *y, const ath_tensor *w,
+                             int64_t groups, ath_tensor *out);
+
+/* The gate of Qwen4's n-gram embeddings, per row and group g (contract,
+ * N-gram embeddings): s = Σ_i round(k_gi · q_gi) in fp32, rounded, divided
+ * by √D, rounded; s = sign(s) · round(√max(|s|, 1e-6)); out_g = round(
+ * round(sigmoid(s)) · v). k, q, out [..., groups D]; v [..., D]. The GPU
+ * adds the products in another order (a warp's), within a tolerance. */
+ath_status ath_ple_gate_ref(const ath_tensor *k, const ath_tensor *q, const ath_tensor *v, int64_t groups,
+                            ath_tensor *out);
+ath_status ath_ple_gate_gpu(const ath_device *d, const ath_tensor *k, const ath_tensor *q, const ath_tensor *v,
+                            int64_t groups, ath_tensor *out);
+
+/* ---- index.c: the indexer of Qwen4's sparse attention (step 16) ---------------- */
+
+/* For one query: scores[g] = Σ_h relu(q_h · k_g) / √D in fp32 for the
+ * n_groups complete groups (q [heads, D], k [groups, D]), then the budget
+ * groups of the highest scores (all if fewer; the lowest id first among
+ * equal scores), their ids into out in ascending order, their count into
+ * *n_out. scores holds 2 n_groups floats (the second half is work space).
+ * Host memory. */
+ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t n_groups, int64_t budget,
+                              int32_t *out, int64_t *n_out, float *scores);
+
+/* The compressed key of every group the tokens at pos complete (a token at
+ * position p completes group g = (p + 1) / ratio − 1 when ratio divides
+ * p + 1; the others are skipped, on the device too, so a decode step needs
+ * no host decision): m = mean of the group's ratio keys (fp32 in order,
+ * rounded to the keys' dtype), n = RMSNorm(m) with weight (w_offset + w),
+ * rounded, then RoPE (ath_rope_ref's arithmetic) at position g · ratio +
+ * rope_off into comp[g]. keys [cap, D] (the indexer's key of every token),
+ * pos i32 [T], w [D], comp [cap / ratio or more, D] of the keys' dtype;
+ * D <= ATH_IX_MAX_D. */
+#define ATH_IX_MAX_D 512
+ath_status ath_ix_compress_ref(const ath_tensor *keys, const ath_tensor *pos, int64_t ratio, const ath_tensor *w,
+                               float w_offset, float eps, int32_t rope_dim, float theta, int32_t rope_off,
+                               ath_tensor *comp);
+ath_status ath_ix_compress_gpu(const ath_device *d, const ath_tensor *keys, const ath_tensor *pos, int64_t ratio,
+                               const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, float theta,
+                               int32_t rope_off, ath_tensor *comp);
+
 /* ---- gdn.c ----------------------------------------------------------------- */
 
 /* Gated DeltaNet gates, per token and value head:
@@ -403,6 +492,26 @@ typedef struct {
  * 512; host memory. */
 ath_status ath_q8_0_repack(const ath_tensor *src, ath_tensor *dst);
 
+/* ---- quantizing (step 16: quant.c) ------------------------------------------- */
+
+/* src (f32 or bf16 [M, K]) in Q8_0 as GGML quantizes it, block by block of
+ * 32: d = max |x| / 127 rounded to f16, q = roundf(x / d) with the f32 d
+ * (GGML's quantize_row_q8_0_ref: the bytes llama.cpp writes for the same
+ * values). dst Q8_0 [M, K], K a multiple of 32; host memory; rows spread
+ * over the threads of pool, which never changes a byte. */
+ath_status ath_q8_0_quantize(const ath_tensor *src, ath_tensor *dst, ath_pool *pool);
+
+/* An FP8 weight as the reference dequantizes it: out[r, c] = w8[r, c] ·
+ * scale[r / block, c / block], the product in f32, then stored in out's
+ * dtype (f32 or bf16). w8 F8_E4M3 [M, K], scale f32 or bf16 [ceil(M /
+ * block), ceil(K / block)] (a checkpoint's weight_scale_inv); host memory. */
+ath_status ath_fp8_dequant_ref(const ath_tensor *w8, const ath_tensor *scale, int64_t block, ath_tensor *out);
+
+/* An FP8 weight in Q8_0: ath_fp8_dequant_ref into bf16, then
+ * ath_q8_0_quantize, the same bytes, without the bf16 copy. */
+ath_status ath_q8_0_from_fp8(const ath_tensor *w8, const ath_tensor *scale, int64_t block, ath_tensor *dst,
+                             ath_pool *pool);
+
 /* The routed experts of one layer that are not on the device (on_dev 0),
  * on the CPU: y[t, c] for every token t and choice c whose expert ids[t, c]
  * has on_dev 0, with ath_moe_expert_ref's bits (the canonical order: the
@@ -477,6 +586,23 @@ ath_status ath_attn_q8(const ath_device *d, const ath_tensor *q, const ath_tenso
                        ath_dev_arena *scratch, ath_tensor *out);
 ath_status ath_conv(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *state, ath_act act,
                     ath_tensor *out);
+/* step 16: Qwen4's ops */
+ath_status ath_conv_dilated(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *state,
+                            int64_t dilation, ath_act act, ath_tensor *out);
+ath_status ath_rmsnorm_gated_act(const ath_device *d, const ath_tensor *x, const ath_tensor *z, const ath_tensor *w,
+                                 ath_act act, float eps, ath_tensor *out);
+ath_status ath_rmsnorm_groups(const ath_device *d, const ath_tensor *x, const ath_tensor *w, int64_t groups,
+                              float w_offset, float eps, ath_tensor *out);
+ath_status ath_act_scaled(const ath_device *d, const ath_tensor *x, ath_act act, float scale, float mult,
+                          ath_tensor *out);
+ath_status ath_hc_mix(const ath_device *d, const ath_tensor *m, const ath_tensor *n, int64_t groups, ath_tensor *out);
+ath_status ath_hc_inject(const ath_device *d, const ath_tensor *x, const ath_tensor *y, const ath_tensor *w,
+                         int64_t groups, ath_tensor *out);
+ath_status ath_ple_gate(const ath_device *d, const ath_tensor *k, const ath_tensor *q, const ath_tensor *v,
+                        int64_t groups, ath_tensor *out);
+ath_status ath_ix_compress(const ath_device *d, const ath_tensor *keys, const ath_tensor *pos, int64_t ratio,
+                           const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, float theta,
+                           int32_t rope_off, ath_tensor *comp);
 ath_status ath_scatter_rows(const ath_device *d, const ath_tensor *src, const ath_tensor *idx, ath_tensor *dst);
 ath_status ath_gdn_gates(const ath_device *d, const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
                          bool a_given, const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta);

@@ -70,6 +70,38 @@ static inline ATH_HD float ath_f16_to_f32(uint16_t h)
     return f;
 }
 
+/* f32 to f16 bits, rounded to nearest, ties to even, as F16C's VCVTPS2PH
+ * (GGML's GGML_FP32_TO_FP16, which writes the scales of the Q8_0 blocks it
+ * quantizes): overflow gives infinity, below 2^-14 a subnormal, every NaN
+ * the quiet NaN 0x7e00 (step 16). */
+static inline ATH_HD uint16_t ath_f32_to_f16(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    const uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
+    u &= 0x7fffffffu;
+    if (u > 0x7f800000u)
+        return sign | 0x7e00u;                                /* NaN */
+    if (u >= 0x477ff000u)
+        return sign | 0x7c00u;                                /* rounds to 2^16 or more: inf */
+    if (u >= 0x38800000u) {                                   /* a normal f16: rebias 127 → 15 */
+        uint32_t r = u - 0x38000000u;
+        r += 0xfffu + ((r >> 13) & 1u);                       /* round half to even */
+        return sign | (uint16_t)(r >> 13);
+    }
+    /* below 2^-14: a multiple of 2^-24, the nearest (ties to even); 2^-14
+     * itself comes out as the smallest normal. Exact in f32: f · 2^24 is f
+     * with its exponent moved. */
+    float a;
+    memcpy(&a, &u, sizeof a);
+    a *= 0x1p24f;
+    uint32_t n = (uint32_t)a;
+    const float rest = a - (float)n;
+    if (rest > 0.5f || (rest == 0.5f && (n & 1u)))
+        n++;
+    return sign | (uint16_t)n;
+}
+
 /* The scale of a block (its first two bytes). */
 static inline ATH_HD float ath_q8_0_scale(const uint8_t *block)
 {

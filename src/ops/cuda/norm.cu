@@ -26,9 +26,10 @@ static __device__ __forceinline__ float norm_one(int kind, float v, float inv, c
 {
     if (kind == ATH_NORM_RMS)
         return v * inv * (w_offset + k_ld(w, wdt, i));
-    if (kind == ATH_NORM_RMS_GATED) {
+    if (kind == ATH_NORM_RMS_GATED || kind == ATH_NORM_RMS_GATED_SIG) {
         const float n = k_round(xdt, v * inv);                      /* the reference's rounding */
-        return k_ld(w, wdt, i) * n * k_silu(k_ld(z, zdt, row_base + i));
+        const float g = k_ld(z, zdt, row_base + i);
+        return k_ld(w, wdt, i) * n * (kind == ATH_NORM_RMS_GATED ? k_silu(g) : 1.0f / (1.0f + expf(-g)));
     }
     return v * inv;
 }
@@ -69,7 +70,7 @@ static __device__ __forceinline__ void norm_warp_body(int kind, int pmax, const 
             }
             if (kind != ATH_NORM_L2)
                 k_ld8(w, wdt, c, wv[j]);
-            if (kind == ATH_NORM_RMS_GATED)
+            if (kind == ATH_NORM_RMS_GATED || kind == ATH_NORM_RMS_GATED_SIG)
                 k_ld8(z, zdt, base / 8 + c, zv[j]);
         }
     }
@@ -96,6 +97,8 @@ static __device__ __forceinline__ void norm_warp_body(int kind, int pmax, const 
                 y = v[j][i] * inv * (w_offset + wv[j][i]);
             else if (kind == ATH_NORM_RMS_GATED)
                 y = wv[j][i] * k_round(xdt, v[j][i] * inv) * k_silu(zv[j][i]);   /* as norm_one */
+            else if (kind == ATH_NORM_RMS_GATED_SIG)
+                y = wv[j][i] * k_round(xdt, v[j][i] * inv) * (1.0f / (1.0f + expf(-zv[j][i])));
             else
                 y = v[j][i] * inv;
             k_st(out, odt, base + 8 * c + i, y);
@@ -124,6 +127,13 @@ static __global__ void norm_warp_gated(const void *x, int xdt, const void *z, in
                    ATH_DTYPE_F32, NULL);
 }
 
+static __global__ void norm_warp_gated_sig(const void *x, int xdt, const void *z, int zdt, const void *w, int wdt,
+                                           float eps, void *out, int odt, int64_t rows, int64_t D, int lsub)
+{
+    norm_warp_body(ATH_NORM_RMS_GATED_SIG, 1, x, xdt, z, zdt, w, wdt, 0.0f, eps, out, odt, rows, D, lsub, NULL,
+                   ATH_DTYPE_F32, NULL);
+}
+
 static __global__ void norm_warp_l2(const void *x, int xdt, float eps, void *out, int odt, int64_t rows, int64_t D,
                                     int lsub)
 {
@@ -131,8 +141,11 @@ static __global__ void norm_warp_l2(const void *x, int xdt, float eps, void *out
                    NULL, ATH_DTYPE_F32, NULL);
 }
 
+/* wgroups (step 16): row r takes the weights from element (r mod wgroups) D
+ * on, the groups of ath_rmsnorm_groups; 1 for the other norms. */
 static __global__ void norm_kernel(int kind, const void *x, int xdt, const void *z, int zdt, const void *w, int wdt,
-                                   float w_offset, float eps, void *out, int odt, int64_t rows, int64_t D)
+                                   float w_offset, float eps, void *out, int odt, int64_t rows, int64_t D,
+                                   int64_t wgroups)
 {
     __shared__ float scratch[32];
     const float div = kind == ATH_NORM_L2 ? 1.0f : (float)D;
@@ -147,7 +160,8 @@ static __global__ void norm_kernel(int kind, const void *x, int xdt, const void 
         const float inv = 1.0f / sqrtf(ss / div + eps);
         for (int64_t i = threadIdx.x; i < D; i += blockDim.x) {
             const float v = k_ld(x, xdt, base + i);
-            k_st(out, odt, base + i, norm_one(kind, v, inv, z, zdt, w, wdt, w_offset, xdt, base, i));
+            k_st(out, odt, base + i,
+                 norm_one(kind, v, inv, z, zdt, w, wdt, w_offset, xdt, base, (r % wgroups) * D + i));
         }
     }
 }
@@ -181,6 +195,10 @@ static ath_status norm_warp_launch(const ath_device *d, ath_norm_kind kind, ath_
     else if (kind == ATH_NORM_RMS_GATED)
         norm_warp_gated<<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x->data, x->dtype, z->data, z->dtype, w->data,
                                                                   w->dtype, eps, out->data, out->dtype, rows, D, lsub);
+    else if (kind == ATH_NORM_RMS_GATED_SIG)
+        norm_warp_gated_sig<<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x->data, x->dtype, z->data, z->dtype, w->data,
+                                                                      w->dtype, eps, out->data, out->dtype, rows, D,
+                                                                      lsub);
     else
         norm_warp_l2<<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x->data, x->dtype, eps, out->data, out->dtype, rows, D,
                                                                lsub);
@@ -216,6 +234,20 @@ extern "C" ath_status ath_norm_launch(const ath_device *d, ath_norm_kind kind, c
     norm_kernel<<<blocks, NORM_THREADS, 0, k_stream(d)>>>((int)kind, x->data, x->dtype, z ? z->data : NULL,
                                                           z ? z->dtype : ATH_DTYPE_F32, w ? w->data : NULL,
                                                           w ? w->dtype : ATH_DTYPE_F32, w_offset, eps, out->data,
-                                                          out->dtype, rows, D);
+                                                          out->dtype, rows, D, 1);
+    return ath_gpu_launched("norm_kernel");
+}
+
+extern "C" ath_status ath_norm_groups_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w,
+                                             int64_t groups, float w_offset, float eps, ath_tensor *out)
+{
+    const int64_t D = x->shape[x->ndim - 1] / groups, rows = ath_tensor_numel(x) / D;
+    if (rows == 0)
+        return ATH_OK;
+    ATH_CHECK(ath_gpu_use(d));
+    const unsigned blocks = (unsigned)(rows < ((int64_t)1 << 20) ? rows : (int64_t)1 << 20);
+    norm_kernel<<<blocks, NORM_THREADS, 0, k_stream(d)>>>((int)ATH_NORM_RMS, x->data, x->dtype, NULL, ATH_DTYPE_F32,
+                                                          w->data, w->dtype, w_offset, eps, out->data, out->dtype,
+                                                          rows, D, groups);
     return ath_gpu_launched("norm_kernel");
 }

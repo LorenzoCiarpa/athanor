@@ -1433,11 +1433,120 @@ ATH_TEST(gpu_gdn_chunk)
     gpu_close(&g);
 }
 
+/* ---- Qwen4's ops (step 16) -------------------------------------------------------- */
+
+ATH_TEST(gpu_qwen4_ops)
+{
+    gpu g;
+    GPU_OR_SKIP(g);
+    const ath_dtype cfg[][2] = {{ATH_DTYPE_F32, ATH_DTYPE_F32}, {ATH_DTYPE_BF16, ATH_DTYPE_BF16},
+                                {ATH_DTYPE_BF16, ATH_DTYPE_F32}};
+    char what[96];
+    for (int c = 0; c < 3; c++) {
+        const ath_dtype in = cfg[c][0], ot = cfg[c][1];
+        {   /* grouped RMSNorm: 4 groups of 2048 (Qwen4's residual) and of 48 */
+            static const int64_t D[] = {2048, 48};
+            for (int k = 0; k < 2; k++) {
+                ath_tensor x = rand_t(&g, in, -2, 2, SHAPE(3, 4 * D[k])), w = rand_t(&g, ATH_DTYPE_BF16, -1, 1, SHAPE(4 * D[k]));
+                ath_tensor want = host(&g, ot, SHAPE(3, 4 * D[k]));
+                ATH_REQUIRE_OK(ath_rmsnorm_groups_ref(&x, &w, 4, 1.0f, 1e-6f, &want));
+                ath_tensor xd = up(&g, &x), wd = up(&g, &w), out = up(&g, &want);
+                ATH_EXPECT_OK(ath_rmsnorm_groups_gpu(&g.d, &xd, &wd, 4, 1.0f, 1e-6f, &out));
+                snprintf(what, sizeof what, "rmsnorm_groups D %lld, %s in", (long long)D[k], dt_name(in));
+                EXPECT_CLOSE(g, what, out, want, 5e-6, 1);
+            }
+        }
+        {   /* the gated norm with a sigmoid gate: value heads of 128 (the warp kernel) and 384 */
+            static const int64_t D[] = {128, 384};
+            for (int k = 0; k < 2; k++) {
+                ath_tensor x = rand_t(&g, in, -2, 2, SHAPE(17, D[k])), z = rand_t(&g, in, -4, 4, SHAPE(17, D[k]));
+                ath_tensor w = rand_t(&g, ATH_DTYPE_F32, 0.5f, 1.5f, SHAPE(D[k])), want = host(&g, ot, SHAPE(17, D[k]));
+                ATH_REQUIRE_OK(ath_rmsnorm_gated_act_ref(&x, &z, &w, ATH_ACT_SIGMOID, 1e-6f, &want));
+                ath_tensor xd = up(&g, &x), zd = up(&g, &z), wd = up(&g, &w), out = up(&g, &want);
+                ATH_EXPECT_OK(ath_rmsnorm_gated_act_gpu(&g.d, &xd, &zd, &wd, ATH_ACT_SIGMOID, 1e-6f, &out));
+                snprintf(what, sizeof what, "rmsnorm_gated sigmoid D %lld, %s in", (long long)D[k], dt_name(in));
+                EXPECT_CLOSE(g, what, out, want, in == ATH_DTYPE_BF16 ? 1.0 / 256 : 5e-6, 2);
+            }
+        }
+        {   /* the activations */
+            static const ath_act acts[] = {ATH_ACT_NONE, ATH_ACT_SILU, ATH_ACT_SIGMOID};
+            ath_tensor x = rand_t(&g, in, -8, 8, SHAPE(3, 1001)), want = host(&g, ot, SHAPE(3, 1001));
+            ath_tensor xd = up(&g, &x), out = up(&g, &want);
+            for (int a = 0; a < 3; a++) {
+                ATH_REQUIRE_OK(ath_act_scaled_ref(&x, acts[a], 0.25f, 2.0f, &want));
+                ATH_EXPECT_OK(ath_act_scaled_gpu(&g.d, &xd, acts[a], 0.25f, 2.0f, &out));
+                snprintf(what, sizeof what, "act %d, %s in", (int)acts[a], dt_name(in));
+                EXPECT_CLOSE(g, what, out, want, 1e-6, 1);
+            }
+        }
+        {   /* mix, inject (in place), ple gate */
+            const int64_t T = 5, G = 4, D = 2048;
+            ath_tensor m = rand_t(&g, in, -2, 2, SHAPE(T, G * D)), n = rand_t(&g, in, -2, 2, SHAPE(T, G * D));
+            ath_tensor y = rand_t(&g, in, -2, 2, SHAPE(T, D)), w = rand_t(&g, in, 0, 2, SHAPE(T, G));
+            ath_tensor want = host(&g, ot, SHAPE(T, D));
+            ath_tensor md = up(&g, &m), nd = up(&g, &n), yd = up(&g, &y), wd = up(&g, &w), out = up(&g, &want);
+            ATH_REQUIRE_OK(ath_hc_mix_ref(&m, &n, G, &want));
+            ATH_EXPECT_OK(ath_hc_mix_gpu(&g.d, &md, &nd, G, &out));
+            snprintf(what, sizeof what, "hc_mix, %s in", dt_name(in));
+            EXPECT_CLOSE(g, what, out, want, 0, 0);   /* the same sums in the same order */
+            ath_tensor xi = rand_t(&g, ot, -2, 2, SHAPE(T, G * D));
+            ath_tensor xid = up(&g, &xi);
+            ATH_REQUIRE_OK(ath_hc_inject_ref(&xi, &y, &w, G, &xi));
+            ATH_EXPECT_OK(ath_hc_inject_gpu(&g.d, &xid, &yd, &wd, G, &xid));
+            snprintf(what, sizeof what, "hc_inject in place, %s in", dt_name(in));
+            EXPECT_CLOSE(g, what, xid, xi, 0, 0);
+            const int64_t PG = 8, PD = 128;
+            ath_tensor k = rand_t(&g, in, -1, 1, SHAPE(T, PG * PD)), q = rand_t(&g, in, -1, 1, SHAPE(T, PG * PD));
+            ath_tensor v = rand_t(&g, in, -2, 2, SHAPE(T, PD)), pw = host(&g, ot, SHAPE(T, PG * PD));
+            ath_tensor kd = up(&g, &k), qd = up(&g, &q), vd = up(&g, &v), po = up(&g, &pw);
+            ATH_REQUIRE_OK(ath_ple_gate_ref(&k, &q, &v, PG, &pw));
+            ATH_EXPECT_OK(ath_ple_gate_gpu(&g.d, &kd, &qd, &vd, PG, &po));
+            snprintf(what, sizeof what, "ple_gate, %s in", dt_name(in));
+            /* the dot product in a warp's order: with bf16 outputs one flipped
+             * rounding of s moves the gate by a bf16 ulp */
+            EXPECT_CLOSE(g, what, po, pw, ot == ATH_DTYPE_BF16 ? 1.0 / 64 : 1e-5, 2);
+        }
+        {   /* the dilated convolution: a prompt, then one token */
+            const int64_t C = 256, K = 4, dil = 3;
+            for (int64_t T = 7; T >= 1; T -= 6) {
+                ath_tensor x = rand_t(&g, in, -2, 2, SHAPE(T, C)), w = rand_t(&g, in, -1, 1, SHAPE(C, K));
+                ath_tensor st = rand_t(&g, in, -2, 2, SHAPE((K - 1) * dil, C)), want = host(&g, in, SHAPE(T, C));
+                ath_tensor xd = up(&g, &x), wd = up(&g, &w), sd = up(&g, &st), out = up(&g, &want);
+                ATH_REQUIRE_OK(ath_conv_dilated_ref(&x, &w, &st, dil, ATH_ACT_SILU, &want));
+                ATH_EXPECT_OK(ath_conv_dilated_gpu(&g.d, &xd, &wd, &sd, dil, ATH_ACT_SILU, &out));
+                snprintf(what, sizeof what, "conv dilated T %lld, %s", (long long)T, dt_name(in));
+                EXPECT_CLOSE(g, what, out, want, 1e-6, 1);
+                EXPECT_CLOSE(g, "conv dilated state", sd, st, 0, 0);
+            }
+        }
+        if (in == ot) {   /* the indexer's compressed keys: a prompt of 37 tokens from 5, then one token */
+            const int64_t CAP = 64, D = 128, R = 4;
+            ath_tensor keys = rand_t(&g, in, -2, 2, SHAPE(CAP, D)), w = rand_t(&g, ATH_DTYPE_BF16, -1, 1, SHAPE(D));
+            ath_tensor want = rand_t(&g, in, -1, 1, SHAPE(CAP / R, D));
+            ath_tensor kd = up(&g, &keys), wd = up(&g, &w), out = up(&g, &want);
+            const int64_t T0[2] = {5, 43}, TN[2] = {37, 1};
+            for (int k = 0; k < 2; k++) {
+                ath_tensor pos = host(&g, ATH_DTYPE_I32, SHAPE(TN[k]));
+                for (int64_t i = 0; i < TN[k]; i++)
+                    ((int32_t *)pos.data)[i] = (int32_t)(T0[k] + i);
+                ath_tensor pd = up(&g, &pos);
+                ATH_REQUIRE_OK(ath_ix_compress_ref(&keys, &pos, R, &w, 1.0f, 1e-6f, 64, 1e7f, 0, &want));
+                ATH_EXPECT_OK(ath_ix_compress_gpu(&g.d, &kd, &pd, R, &wd, 1.0f, 1e-6f, 64, 1e7f, 0, &out));
+                snprintf(what, sizeof what, "ix_compress %lld tokens, %s", (long long)TN[k], dt_name(in));
+                /* the sum of squares in the block's order */
+                EXPECT_CLOSE(g, what, out, want, 1e-5, 1);
+            }
+        }
+    }
+    gpu_close(&g);
+}
+
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(gpu_argument_checks), ATH_TEST_ENTRY(gpu_embed),       ATH_TEST_ENTRY(gpu_matmul),      ATH_TEST_ENTRY(gpu_gemv), ATH_TEST_ENTRY(gpu_matmul_q8_0), ATH_TEST_ENTRY(gpu_moe), ATH_TEST_ENTRY(gpu_moe_split), ATH_TEST_ENTRY(gpu_matmul_n), ATH_TEST_ENTRY(gpu_matmul_swiglu), ATH_TEST_ENTRY(gpu_scatter_rows), ATH_TEST_ENTRY(gpu_sample), ATH_TEST_ENTRY(gpu_presence), ATH_TEST_ENTRY(gpu_kv_q8), ATH_TEST_ENTRY(gpu_attn_long),
     ATH_TEST_ENTRY(gpu_norms),           ATH_TEST_ENTRY(gpu_add_rmsnorm),           ATH_TEST_ENTRY(gpu_rope),        ATH_TEST_ENTRY(gpu_elementwise),
     ATH_TEST_ENTRY(gpu_attn),            ATH_TEST_ENTRY(gpu_attn_mma),    ATH_TEST_ENTRY(gpu_conv),        ATH_TEST_ENTRY(gpu_gdn_gates),
     ATH_TEST_ENTRY(gpu_gdn),             ATH_TEST_ENTRY(gpu_gdn_chunk),
+    ATH_TEST_ENTRY(gpu_qwen4_ops),
 };
 
 int main(int argc, char **argv)

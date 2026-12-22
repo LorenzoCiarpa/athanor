@@ -33,8 +33,12 @@ ath_status ath_matmul_add_launch(const ath_device *d, const ath_tensor *x, const
 ath_status ath_matmul_n_launch(const ath_device *d, const ath_tensor *x, int n, const ath_tensor *const *w,
                                ath_tensor *const *out);
 
-/* The three norms share one kernel (norm.cu). */
-typedef enum { ATH_NORM_RMS, ATH_NORM_RMS_GATED, ATH_NORM_L2 } ath_norm_kind;
+/* The norms share one kernel (norm.cu); RMS_GATED_SIG is the gated norm
+ * with a sigmoid gate (step 16). */
+typedef enum { ATH_NORM_RMS, ATH_NORM_RMS_GATED, ATH_NORM_L2, ATH_NORM_RMS_GATED_SIG } ath_norm_kind;
+/* RMSNorm over groups of the last dimension, each its slice of w (step 16). */
+ath_status ath_norm_groups_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w, int64_t groups,
+                                  float w_offset, float eps, ath_tensor *out);
 bool       ath_add_rmsnorm_fits(const ath_tensor *x, const ath_tensor *y, const ath_tensor *w);
 ath_status ath_add_rmsnorm_launch(const ath_device *d, ath_tensor *x, const ath_tensor *y, const ath_tensor *w,
                                   float w_offset, float eps, ath_tensor *out);
@@ -82,7 +86,18 @@ ath_status ath_presence_launch(const ath_device *d, ath_tensor *logits, uint8_t 
 ath_status ath_sample_launch(const ath_device *d, const ath_tensor *logits, const ath_sampler *p, int32_t k,
                              const double *u, void *work, int32_t *out);
 ath_status ath_conv_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *state,
-                           ath_act act, ath_tensor *out);
+                           int64_t dilation, ath_act act, ath_tensor *out);
+/* Qwen4's residual (hc.cu, step 16): the scaled activation, and the mix,
+ * the injection and the n-gram gate (a, b, c: m, n, -; x, y, w; k, q, v). */
+ath_status ath_act_launch(const ath_device *d, const ath_tensor *x, ath_act act, float scale, float mult,
+                          ath_tensor *out);
+typedef enum { ATH_HC_MIX, ATH_HC_INJECT, ATH_HC_PLE_GATE } ath_hc_kind;
+/* The indexer's compressed keys (index.cu, step 16); freq[i], i < rope_dim / 2. */
+ath_status ath_ix_compress_launch(const ath_device *d, const ath_tensor *keys, const ath_tensor *pos, int64_t ratio,
+                                  const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, const float *freq,
+                                  int32_t rope_off, ath_tensor *comp);
+ath_status ath_hc_launch(const ath_device *d, ath_hc_kind kind, const ath_tensor *a, const ath_tensor *b,
+                         const ath_tensor *c, int64_t groups, ath_tensor *out);
 ath_status ath_gdn_gates_launch(const ath_device *d, const ath_tensor *a, const ath_tensor *b,
                                 const ath_tensor *a_log, bool a_given, const ath_tensor *dt_bias, ath_tensor *g,
                                 ath_tensor *beta);

@@ -339,6 +339,357 @@ ATH_TEST(matmul_q8_0)
     ATH_EXPECT_STATUS(ath_matmul_ref(&xbad, &w, &out), ATH_ERR_TYPE);
 }
 
+/* ---- quantizing (step 16) ------------------------------------------------------- */
+
+static int q8_val(const ath_tensor *q, int64_t m, int64_t k)
+{
+    return (int8_t)((const uint8_t *)q->data)[(m * q->shape[1] + k) / 32 * 34 + 2 + k % 32];
+}
+
+static int q8_scale_bits(const ath_tensor *q, int64_t m, int64_t b)
+{
+    const uint8_t *blk = (const uint8_t *)q->data + (m * q->shape[1] / 32 + b) * 34;
+    return blk[0] | blk[1] << 8;
+}
+
+/* f16 rounding against the exact value in double; e4m3 codes against their
+ * definition; GGML's Q8_0 on hand cases; FP8 to Q8_0 = dequantize, then
+ * quantize, with any number of threads. */
+ATH_TEST(q8_0_quantize_and_fp8)
+{
+    /* f32 → f16: every f16 back to itself; halfway cases to even; overflow and subnormals */
+    bool round_trip = true;
+    for (uint32_t h = 0; h < 0x10000u; h++) {
+        const float f = ath_f16_to_f32((uint16_t)h);
+        if (f != f)
+            round_trip = round_trip && (ath_f32_to_f16(f) & 0x7fffu) == 0x7e00u;
+        else
+            round_trip = round_trip && ath_f32_to_f16(f) == h;
+    }
+    ATH_EXPECT(round_trip);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(1.0f + 0x1p-11f), 0x3c00);          /* tie: to even (1.0) */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(1.0f + 3 * 0x1p-11f), 0x3c02);      /* tie: to even (1 + 2^-9) */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(65519.0f), 0x7bff);
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(65520.0f), 0x7c00);                 /* tie past the largest: inf */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(0x1p-25f), 0x0000);                 /* tie: to even (0) */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(3 * 0x1p-25f), 0x0002);             /* tie: to even (2 · 2^-24) */
+    ATH_EXPECT_EQ_INT(ath_f32_to_f16(-0x1p-14f), 0x8400);
+    /* random values: the nearest f16, in double */
+    bool nearest = true;
+    for (int i = 0; i < 100000; i++) {
+        const float f = ldexpf(rnd(), (int)(rnd() * 14.0f));   /* |f| < 2^13 */
+        const double got = ath_f16_to_f32(ath_f32_to_f16(f));
+        const uint16_t h = ath_f32_to_f16(f);
+        const double lo = ath_f16_to_f32((uint16_t)(h - ((h & 0x7fff) ? 1 : 0))), hi = ath_f16_to_f32((uint16_t)(h + 1));
+        nearest = nearest && fabs(got - f) <= fabs(lo - f) && fabs(got - f) <= fabs(hi - f);
+    }
+    ATH_EXPECT(nearest);
+
+    /* every e4m3 code: sign, exponent bias 7, subnormals m · 2^-9; 0x7F and 0xFF NaN */
+    bool codes = true;
+    for (int b = 0; b < 256; b++) {
+        const int e = (b >> 3) & 15, m = b & 7;
+        const float v = ath_f8e4m3_to_f32((uint8_t)b);
+        if (e == 15 && m == 7) {
+            codes = codes && v != v;
+            continue;
+        }
+        const double want = e ? ldexp(1.0 + m / 8.0, e - 7) : ldexp(m, -9);
+        codes = codes && v == (float)((b & 0x80) ? -want : want);
+    }
+    ATH_EXPECT(codes);
+
+    /* row 0: (i − 16) / 4, amax 4: d = 4 / 127 → f16 0x2808; q = roundf(v · 31.75):
+     * −4 → −127, 0.25 → 8 (7.9375), 2 → 64 (63.5, away from zero), 3.75 → 119;
+     * row 1: zeros, d = 0 and q = 0 */
+    float v[64] = {0};
+    for (int i = 0; i < 32; i++)
+        v[i] = (float)(i - 16) / 4.0f;
+    ath_tensor w = F(SHAPE(2, 32), v), q = Z(ATH_DTYPE_Q8_0, SHAPE(2, 32));
+    ATH_REQUIRE_OK(ath_q8_0_quantize(&w, &q, NULL));
+    ATH_EXPECT_EQ_INT(q8_scale_bits(&q, 0, 0), 0x2808);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 0), -127);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 16), 0);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 17), 8);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 24), 64);
+    ATH_EXPECT_EQ_INT(q8_val(&q, 0, 31), 119);
+    ATH_EXPECT_EQ_INT(q8_scale_bits(&q, 1, 0), 0);
+    bool zeros = true;
+    for (int i = 0; i < 32; i++)
+        zeros = zeros && q8_val(&q, 1, i) == 0;
+    ATH_EXPECT(zeros);
+    /* amax 63.5: d = 0.5 exactly, every value back exactly */
+    for (int i = 0; i < 32; i++)
+        v[i] = 0.5f * (float)(i - 16);
+    v[0] = -63.5f;
+    ath_tensor w1 = F(SHAPE(1, 32), v), q1 = Z(ATH_DTYPE_Q8_0, SHAPE(1, 32));
+    ATH_REQUIRE_OK(ath_q8_0_quantize(&w1, &q1, NULL));
+    ATH_EXPECT_EQ_INT(q8_scale_bits(&q1, 0, 0), 0x3800);
+    bool exact = true;
+    for (int i = 0; i < 32; i++)
+        exact = exact && q8_0_at(&q1, 0, i) == v[i];
+    ATH_EXPECT(exact);
+
+    /* FP8: 0x38 = 1.0, 0x40 = 2.0, 0x3c = 1.5; scale 1 + 2^-10: f32 products, then bf16 */
+    ath_tensor w8 = mk(ATH_DTYPE_F8_E4M3, 2, (const int64_t[]){1, 3}, NULL);
+    memcpy(w8.data, (const uint8_t[]){0x38, 0x40, 0x3c}, 3);
+    ath_tensor sc = F(SHAPE(1, 1), VALS(1.0f + 0x1p-10f)), dq = B(SHAPE(1, 3), NULL), df = F(SHAPE(1, 3), NULL);
+    ATH_REQUIRE_OK(ath_fp8_dequant_ref(&w8, &sc, 128, &dq));
+    ATH_REQUIRE_OK(ath_fp8_dequant_ref(&w8, &sc, 128, &df));
+    ATH_EXPECT(at(&dq, 0) == 1.0f && at(&dq, 1) == 2.0f && at(&dq, 2) == 1.5f);   /* 1 + 2^-10 rounds to 1 */
+    ATH_EXPECT(at(&df, 0) == 1.0f + 0x1p-10f);
+    /* random FP8 weights, whole and partial blocks of 128: Q8_0 straight from
+     * FP8 = dequantized to bf16, then quantized; one thread or three */
+    for (int64_t K = 256; K <= 288; K += 32) {
+        const int64_t M = 160, blk = 128, SM = (M + blk - 1) / blk, SK = (K + blk - 1) / blk;
+        ath_tensor f8 = mk(ATH_DTYPE_F8_E4M3, 2, (const int64_t[]){M, K}, NULL);
+        for (int64_t i = 0; i < M * K; i++) {
+            const uint8_t b = (uint8_t)(rnd() * 127.0f + 128.0f);
+            ((uint8_t *)f8.data)[i] = (b & 0x7f) == 0x7f ? 0x7e : b;
+        }
+        memcpy(f8.data, (const uint8_t[]){0x00, 0x80, 0x7e, 0xfe, 0x01, 0x81, 0x08, 0x88}, 8);   /* the edges */
+        ath_tensor s8 = F(SHAPE(SM, SK), NULL);
+        for (int64_t i = 0; i < SM * SK; i++)
+            ath_store_f32(s8.data, ATH_DTYPE_F32, i, 0.001f + 0.01f * (rnd() + 1.0f));
+        ath_tensor wb = B(SHAPE(M, K), NULL), qa = Z(ATH_DTYPE_Q8_0, SHAPE(M, K));
+        ath_tensor qb = Z(ATH_DTYPE_Q8_0, SHAPE(M, K)), qc = Z(ATH_DTYPE_Q8_0, SHAPE(M, K));
+        ATH_EXPECT_OK(ath_fp8_dequant_ref(&f8, &s8, blk, &wb));
+        ATH_EXPECT_OK(ath_q8_0_quantize(&wb, &qa, &pool));
+        ATH_EXPECT_OK(ath_q8_0_from_fp8(&f8, &s8, blk, &qb, NULL));
+        ATH_EXPECT_OK(ath_q8_0_from_fp8(&f8, &s8, blk, &qc, &pool));
+        ATH_EXPECT(same_bits(&qa, &qb) && same_bits(&qa, &qc));
+        /* Q8_0's error: half a step of the f32 d, plus 127 times the f16
+         * rounding of d (at most d 2^-11): within (1/2 + 127 2^-11) d */
+        bool within = true;
+        for (int64_t m = 0; m < M; m++)
+            for (int64_t k = 0; k < K; k++) {
+                const double d = ath_f16_to_f32((uint16_t)q8_scale_bits(&qa, m, k / 32));
+                within = within && fabs(q8_0_at(&qa, m, k) - at(&wb, m * K + k)) <= (0.5 + 127 * 0x1p-11) * d * (1 + 1e-6);
+            }
+        ATH_EXPECT(within);
+    }
+    /* wrong arguments */
+    ath_tensor bad = Z(ATH_DTYPE_Q8_0, SHAPE(2, 64));
+    ATH_EXPECT_STATUS(ath_q8_0_quantize(&w, &bad, NULL), ATH_ERR_INVALID_ARG);
+    ATH_EXPECT_STATUS(ath_q8_0_quantize(&w, &w, NULL), ATH_ERR_TYPE);
+    ath_tensor bad_scale = F(SHAPE(2, 2), NULL);
+    ATH_EXPECT_STATUS(ath_fp8_dequant_ref(&w8, &bad_scale, 128, &dq), ATH_ERR_INVALID_ARG);
+}
+
+/* ---- Qwen4's ops (step 16) -------------------------------------------------------- */
+
+/* Grouped RMSNorm = RMSNorm of each group with its slice of the weight; the
+ * gated norm with a sigmoid gate by hand; SiLU = ath_rmsnorm_gated_ref. */
+ATH_TEST(qwen4_norms)
+{
+    for (int c = 0; c < 2; c++) {
+        const ath_dtype dt = c ? ATH_DTYPE_F32 : ATH_DTYPE_BF16;
+        ath_tensor x = random_tensor(dt, 2, (const int64_t[]){5, 4 * 48});
+        ath_tensor w = random_tensor(dt, 1, (const int64_t[]){4 * 48});
+        ath_tensor r = mk(dt, 2, (const int64_t[]){5, 4 * 48}, NULL);
+        ATH_EXPECT_OK(ath_rmsnorm_groups_ref(&x, &w, 4, 1.0f, 1e-6f, &r));
+        bool same = true;
+        for (int64_t t = 0; t < 5; t++)
+            for (int64_t g = 0; g < 4; g++) {
+                ath_tensor xr = mk(dt, 1, (const int64_t[]){48}, NULL), wr = mk(dt, 1, (const int64_t[]){48}, NULL);
+                ath_tensor o = mk(dt, 1, (const int64_t[]){48}, NULL);
+                for (int64_t i = 0; i < 48; i++) {
+                    ath_store_f32(xr.data, dt, i, at(&x, t * 192 + g * 48 + i));
+                    ath_store_f32(wr.data, dt, i, at(&w, g * 48 + i));
+                }
+                ATH_EXPECT_OK(ath_rmsnorm_ref(&xr, &wr, 1.0f, 1e-6f, &o));
+                for (int64_t i = 0; i < 48; i++)
+                    same = same && at(&o, i) == at(&r, t * 192 + g * 48 + i);
+            }
+        ATH_EXPECT(same);
+        ath_tensor bad = mk(dt, 1, (const int64_t[]){48}, NULL);
+        ATH_EXPECT_STATUS(ath_rmsnorm_groups_ref(&x, &bad, 4, 1.0f, 1e-6f, &r), ATH_ERR_INVALID_ARG);
+        ATH_EXPECT_STATUS(ath_rmsnorm_groups_ref(&x, &w, 5, 1.0f, 1e-6f, &r), ATH_ERR_INVALID_ARG);
+        ath_tensor z = random_tensor(dt, 2, (const int64_t[]){5, 4 * 48}), s = mk(dt, 2, (const int64_t[]){5, 4 * 48}, NULL);
+        ATH_EXPECT_OK(ath_rmsnorm_gated_act_ref(&x, &z, &w, ATH_ACT_SILU, 1e-6f, &r));
+        ATH_EXPECT_OK(ath_rmsnorm_gated_ref(&x, &z, &w, 1e-6f, &s));
+        ATH_EXPECT(same_bits(&r, &s));
+    }
+    /* x = [3, 4]: rms = sqrt(12.5); n = x / rms; w = 1, z = 0: out = n · 1/2 */
+    ath_tensor x = F(SHAPE(1, 2), VALS(3, 4)), z = F(SHAPE(1, 2), VALS(0, 0)), w = F(SHAPE(2), VALS(1, 1));
+    ath_tensor o = F(SHAPE(1, 2), NULL);
+    ATH_REQUIRE_OK(ath_rmsnorm_gated_act_ref(&x, &z, &w, ATH_ACT_SIGMOID, 0.0f, &o));
+    ATH_EXPECT_NEAR(at(&o, 0), 3.0 / sqrt(12.5) / 2, 1e-6);
+    ATH_EXPECT_NEAR(at(&o, 1), 4.0 / sqrt(12.5) / 2, 1e-6);
+    ATH_EXPECT_STATUS(ath_rmsnorm_gated_act_ref(&x, &z, &w, ATH_ACT_NONE, 0.0f, &o), ATH_ERR_INVALID_ARG);
+}
+
+/* The dilated convolution: against the formula on a hand case; fed in
+ * pieces = at once; dilation 1 = ath_conv_ref. */
+ATH_TEST(qwen4_conv_dilated)
+{
+    /* one channel, K 2, dilation 3: out[t] = w0 x[t − 3] + w1 x[t] */
+    ath_tensor x = F(SHAPE(5, 1), VALS(1, 2, 3, 4, 5)), w = F(SHAPE(1, 2), VALS(10, 1));
+    ath_tensor s = F(SHAPE(3, 1), VALS(-1, -2, -3)), o = F(SHAPE(5, 1), NULL);
+    ATH_REQUIRE_OK(ath_conv_dilated_ref(&x, &w, &s, 3, ATH_ACT_NONE, &o));
+    const float want[5] = {-10 + 1, -20 + 2, -30 + 3, 10 + 4, 20 + 5};
+    for (int i = 0; i < 5; i++)
+        ATH_EXPECT_NEAR(at(&o, i), want[i], 0);
+    ATH_EXPECT_NEAR(at(&s, 0), 3, 0);   /* the last 3 inputs */
+    ATH_EXPECT_NEAR(at(&s, 2), 5, 0);
+    for (int c = 0; c < 2; c++) {
+        const ath_dtype dt = c ? ATH_DTYPE_F32 : ATH_DTYPE_BF16;
+        const int64_t T = 11, C = 40, K = 4, d = 3;
+        ath_tensor xx = random_tensor(dt, 2, (const int64_t[]){T, C}), ww = random_tensor(dt, 2, (const int64_t[]){C, K});
+        ath_tensor s0 = random_tensor(dt, 2, (const int64_t[]){(K - 1) * d, C});
+        ath_tensor sa = mk(dt, 2, (const int64_t[]){(K - 1) * d, C}, NULL), sp = mk(dt, 2, (const int64_t[]){(K - 1) * d, C}, NULL);
+        memcpy(sa.data, s0.data, ath_tensor_nbytes(&s0));
+        memcpy(sp.data, s0.data, ath_tensor_nbytes(&s0));
+        ath_tensor oa = mk(dt, 2, (const int64_t[]){T, C}, NULL), op = mk(dt, 2, (const int64_t[]){T, C}, NULL);
+        ATH_EXPECT_OK(ath_conv_dilated_ref(&xx, &ww, &sa, d, ATH_ACT_SILU, &oa));
+        for (int64_t t0 = 0, n = 0; t0 < T; t0 += n) {   /* pieces of 1, 2, 4, 4 */
+            n = t0 == 0 ? 1 : t0 == 1 ? 2 : 4;
+            n = t0 + n > T ? T - t0 : n;
+            ath_tensor xp = rows(&xx, t0, n), opp = rows(&op, t0, n);
+            ATH_EXPECT_OK(ath_conv_dilated_ref(&xp, &ww, &sp, d, ATH_ACT_SILU, &opp));
+        }
+        ATH_EXPECT(same_bits(&oa, &op) && same_bits(&sa, &sp));
+        ath_tensor s1 = mk(dt, 2, (const int64_t[]){K - 1, C}, NULL), s2 = mk(dt, 2, (const int64_t[]){K - 1, C}, NULL);
+        ATH_EXPECT_OK(ath_conv_ref(&xx, &ww, &s1, ATH_ACT_SILU, &oa));
+        ATH_EXPECT_OK(ath_conv_dilated_ref(&xx, &ww, &s2, 1, ATH_ACT_SILU, &op));
+        ATH_EXPECT(same_bits(&oa, &op) && same_bits(&s1, &s2));
+        ATH_EXPECT_STATUS(ath_conv_dilated_ref(&xx, &ww, &s1, 2, ATH_ACT_SILU, &oa), ATH_ERR_INVALID_ARG);
+    }
+}
+
+/* The residual's elementwise ops on hand cases (with bf16 roundings). */
+ATH_TEST(qwen4_hc_ops)
+{
+    /* act: silu(x / 4), 2 · sigmoid(x / 4) */
+    ath_tensor x = F(SHAPE(3), VALS(4, -8, 0)), o = F(SHAPE(3), NULL);
+    ATH_REQUIRE_OK(ath_act_scaled_ref(&x, ATH_ACT_SILU, 0.25f, 1.0f, &o));
+    ATH_EXPECT_NEAR(at(&o, 0), 1.0 / (1.0 + exp(-1.0)), 1e-6);
+    ATH_EXPECT_NEAR(at(&o, 1), -2.0 / (1.0 + exp(2.0)), 1e-6);
+    ATH_REQUIRE_OK(ath_act_scaled_ref(&x, ATH_ACT_SIGMOID, 0.25f, 2.0f, &o));
+    ATH_EXPECT_NEAR(at(&o, 2), 1.0, 0);
+    ATH_EXPECT_NEAR(at(&o, 0), 2.0 / (1.0 + exp(-1.0)), 1e-6);
+    ATH_REQUIRE_OK(ath_act_scaled_ref(&x, ATH_ACT_NONE, 0.5f, 3.0f, &o));
+    ATH_EXPECT_NEAR(at(&o, 1), -12.0, 0);
+    /* mix of 2 branches of 2: mean of the products */
+    ath_tensor m = F(SHAPE(1, 4), VALS(1, 2, 3, 4)), n = F(SHAPE(1, 4), VALS(10, 20, 30, 40));
+    ath_tensor mx = F(SHAPE(1, 2), NULL);
+    ATH_REQUIRE_OK(ath_hc_mix_ref(&m, &n, 2, &mx));
+    ATH_EXPECT_NEAR(at(&mx, 0), (10 + 90) / 2.0, 0);
+    ATH_EXPECT_NEAR(at(&mx, 1), (40 + 160) / 2.0, 0);
+    /* bf16: the products round before the mean: 1.0078125 · 1.0078125 = 1.01568... → 1.015625 */
+    ath_tensor mb = B(SHAPE(1, 2), VALS(1.0078125f, 1.0078125f)), nb = B(SHAPE(1, 2), VALS(1.0078125f, 1.0078125f));
+    ath_tensor ob = B(SHAPE(1, 1), NULL);
+    ATH_REQUIRE_OK(ath_hc_mix_ref(&mb, &nb, 2, &ob));
+    ATH_EXPECT_NEAR(at(&ob, 0), 1.015625, 0);
+    /* inject: x + y · w per branch */
+    ath_tensor hx = F(SHAPE(1, 4), VALS(1, 1, 1, 1)), y = F(SHAPE(1, 2), VALS(2, 3)), w = F(SHAPE(1, 2), VALS(10, 100));
+    ATH_REQUIRE_OK(ath_hc_inject_ref(&hx, &y, &w, 2, &hx));
+    ATH_EXPECT_NEAR(at(&hx, 0), 21, 0);
+    ATH_EXPECT_NEAR(at(&hx, 1), 31, 0);
+    ATH_EXPECT_NEAR(at(&hx, 2), 201, 0);
+    ATH_EXPECT_NEAR(at(&hx, 3), 301, 0);
+    ATH_EXPECT_STATUS(ath_hc_mix_ref(&m, &n, 3, &mx), ATH_ERR_INVALID_ARG);
+    /* ple gate, f32, one group of 2: k · q = 8, / √2: 5.657, √ → 2.378; sigmoid → 0.9151 */
+    ath_tensor pk = F(SHAPE(1, 2), VALS(2, 2)), pq = F(SHAPE(1, 2), VALS(2, 2)), pv = F(SHAPE(1, 2), VALS(1, -2));
+    ath_tensor po = F(SHAPE(1, 2), NULL);
+    ATH_REQUIRE_OK(ath_ple_gate_ref(&pk, &pq, &pv, 1, &po));
+    const double sg = 1.0 / (1.0 + exp(-sqrt(8.0 / sqrt(2.0))));
+    ATH_EXPECT_NEAR(at(&po, 0), sg, 1e-6);
+    ATH_EXPECT_NEAR(at(&po, 1), -2 * sg, 1e-6);
+    /* a negative dot: the gate is −√|s| */
+    ath_tensor nq = F(SHAPE(1, 2), VALS(-2, -2));
+    ATH_REQUIRE_OK(ath_ple_gate_ref(&pk, &nq, &pv, 1, &po));
+    ATH_EXPECT_NEAR(at(&po, 0), 1.0 - sg, 1e-6);
+}
+
+/* The indexer on hand cases and against a full sort. */
+ATH_TEST(qwen4_index_topk)
+{
+    /* scores relu(q · k) / √2 = 0.71, 1.41, 0, 1.41; the best 2 are groups 1 and 3 */
+    ath_tensor iq = F(SHAPE(1, 2), VALS(1, 0)), ik = F(SHAPE(4, 2), VALS(1, 5, 2, 5, -1, 5, 2, 5));
+    int32_t sel[4];
+    int64_t ns = 0;
+    float isc[8];
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 4, 2, sel, &ns, isc));
+    ATH_EXPECT(ns == 2 && sel[0] == 1 && sel[1] == 3);
+    ATH_EXPECT_NEAR(isc[0], 1.0 / sqrt(2.0), 1e-6);
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 4, 3, sel, &ns, isc));
+    ATH_EXPECT(ns == 3 && sel[0] == 0 && sel[1] == 1 && sel[2] == 3);
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 2, 3, sel, &ns, isc));   /* fewer groups than the budget: all */
+    ATH_EXPECT(ns == 2 && sel[0] == 0 && sel[1] == 1);
+    /* ties: the lowest ids among equals */
+    ath_tensor tk = F(SHAPE(4, 2), VALS(1, 0, 1, 0, 1, 0, 1, 0));
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &tk, 4, 2, sel, &ns, isc));
+    ATH_EXPECT(ns == 2 && sel[0] == 0 && sel[1] == 1);
+    /* random: against a full sort */
+    enum { RG = 300, RB = 37 };
+    ath_tensor rq = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){4, 16});
+    ath_tensor rk = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){RG, 16});
+    int32_t rsel[RB];
+    float rsc[2 * RG];
+    ATH_REQUIRE_OK(ath_index_topk_ref(&rq, &rk, RG, RB, rsel, &ns, rsc));
+    ATH_EXPECT_EQ_INT(ns, RB);
+    bool ok = true;
+    for (int64_t g = 0; g < RG; g++) {   /* a group is chosen iff fewer than RB groups beat it (no ties here) */
+        int64_t better = 0;
+        for (int64_t h = 0; h < RG; h++)
+            better += rsc[h] > rsc[g];
+        bool chosen = false;
+        for (int64_t i = 0; i < ns; i++)
+            chosen = chosen || rsel[i] == g;
+        ok = ok && chosen == (better < RB);
+    }
+    for (int64_t i = 1; i < ns; i++)
+        ok = ok && rsel[i] > rsel[i - 1];
+    ATH_EXPECT(ok);
+}
+
+/* The indexer's compressed keys: the groups completed by the call's tokens,
+ * each the mean of its keys, normalized (ath_rmsnorm_ref), then rotated
+ * (ath_rope_ref) at its first position; the other rows untouched. */
+ATH_TEST(qwen4_ix_compress)
+{
+    enum { CAP = 16, D = 16, R = 4 };
+    ath_tensor keys = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){CAP, D});
+    ath_tensor w = random_tensor(ATH_DTYPE_BF16, 1, (const int64_t[]){D});
+    ath_tensor comp = Z(ATH_DTYPE_BF16, SHAPE(CAP / R, D));
+    ath_tensor pos = Z(ATH_DTYPE_I32, SHAPE(6));
+    for (int i = 0; i < 6; i++)
+        ((int32_t *)pos.data)[i] = 2 + i;                 /* 2..7: completes groups 0 and 1 */
+    for (int64_t i = 0; i < CAP / R * D; i++)
+        ath_store_f32(comp.data, ATH_DTYPE_BF16, i, 7.0f);   /* a sentinel */
+    const float eps = 1e-6f, theta = 10000.0f;
+    ATH_REQUIRE_OK(ath_ix_compress_ref(&keys, &pos, R, &w, 1.0f, eps, 8, theta, 1, &comp));
+    bool same = true;
+    for (int64_t g = 0; g < 2; g++) {
+        ath_tensor m = Z(ATH_DTYPE_BF16, SHAPE(1, D)), n = Z(ATH_DTYPE_BF16, SHAPE(1, D));
+        ath_tensor n3, r3 = Z(ATH_DTYPE_BF16, SHAPE(1, 1, D)), p1 = Z(ATH_DTYPE_I32, SHAPE(1));
+        for (int64_t i = 0; i < D; i++) {
+            float s = 0.0f;
+            for (int64_t r = 0; r < R; r++)
+                s += ath_load_f32(keys.data, ATH_DTYPE_BF16, (g * R + r) * D + i);
+            ath_store_f32(m.data, ATH_DTYPE_BF16, i, s / (float)R);
+        }
+        ATH_REQUIRE_OK(ath_rmsnorm_ref(&m, &w, 1.0f, eps, &n));
+        ATH_REQUIRE_OK(ath_tensor_reshape(&n, 3, (const int64_t[]){1, 1, D}, &n3));
+        ((int32_t *)p1.data)[0] = (int32_t)(g * R + 1);
+        ATH_REQUIRE_OK(ath_rope_ref(&n3, &p1, 8, theta, &r3));
+        for (int64_t i = 0; i < D; i++)
+            same = same && ath_load_f32(comp.data, ATH_DTYPE_BF16, g * D + i) == ath_load_f32(r3.data, ATH_DTYPE_BF16, i);
+    }
+    ATH_EXPECT(same);
+    bool untouched = true;
+    for (int64_t i = 2 * D; i < CAP / R * D; i++)
+        untouched = untouched && ath_load_f32(comp.data, ATH_DTYPE_BF16, i) == 7.0f;
+    ATH_EXPECT(untouched);
+    /* arguments: odd rope_dim, comp of another dtype, a position past the cache */
+    ATH_EXPECT_EQ_INT(ath_ix_compress_ref(&keys, &pos, R, &w, 1.0f, eps, 7, theta, 0, &comp), ATH_ERR_INVALID_ARG);
+    ath_tensor cf = Z(ATH_DTYPE_F32, SHAPE(CAP / R, D));
+    ATH_EXPECT_EQ_INT(ath_ix_compress_ref(&keys, &pos, R, &w, 1.0f, eps, 8, theta, 0, &cf), ATH_ERR_INVALID_ARG);
+    ((int32_t *)pos.data)[5] = CAP + 3;
+    ATH_EXPECT_EQ_INT(ath_ix_compress_ref(&keys, &pos, R, &w, 1.0f, eps, 8, theta, 0, &comp), ATH_ERR_RANGE);
+}
+
 /* ---- MoE (step 12) -------------------------------------------------------------- */
 
 ATH_TEST(moe_route_hand)
@@ -929,6 +1280,12 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(matmul_fast_same_bits),
     ATH_TEST_ENTRY(q8_0_f16_and_exp),
     ATH_TEST_ENTRY(matmul_q8_0),
+    ATH_TEST_ENTRY(q8_0_quantize_and_fp8),
+    ATH_TEST_ENTRY(qwen4_norms),
+    ATH_TEST_ENTRY(qwen4_conv_dilated),
+    ATH_TEST_ENTRY(qwen4_hc_ops),
+    ATH_TEST_ENTRY(qwen4_index_topk),
+    ATH_TEST_ENTRY(qwen4_ix_compress),
     ATH_TEST_ENTRY(moe_route_hand),
     ATH_TEST_ENTRY(moe_expert_and_combine),
     ATH_TEST_ENTRY(moe_experts_cpu),
