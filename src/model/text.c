@@ -18,7 +18,8 @@ ath_status ath_model_tokenizer(const ath_model *m, const char *dir, ath_tokenize
         return ATH_ERR_UNSUPPORTED;
     }
     char path[ATH_PATH_MAX];
-    ATH_CHECK(ath_path_join(path, sizeof path, dir, "tokenizer.json"));
+    ATH_CHECK(ath_path_join(path, sizeof path, dir,
+                            m->family->tokenizer_json ? m->family->tokenizer_json : "tokenizer.json"));
     if (!ath_file_exists(path)) {
         ath_log(ATH_LOG_ERROR, "%s: not found", path);
         return ATH_ERR_NOT_FOUND;

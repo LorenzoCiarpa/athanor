@@ -9,28 +9,82 @@
  *
  * When every expert fits in the slots there are no host copies: the tables
  * have no host side, and the passes never call the CPU.
+ *
+ * FP8 experts (step 16: Qwen4's checkpoint, F8_E4M3 with a scale per block
+ * of 128 x 128, each bound before its scales, ATH_P_SCALE) are quantized to
+ * Q8_0 on the way, as the reference dequantizes them (ath_q8_0_from_fp8),
+ * then regrouped: from then on they are Q8_0 experts like any other. FP8
+ * experts too small for Q8_0_R16's groups of 512 (the tiny test models) are
+ * dequantized to bf16 instead (ath_fp8_dequant_ref, the CPU forward pass's
+ * values) and, as bf16 experts, must all fit in device memory.
  */
 #include "infer/tier.h"
 
 #include <string.h>
+#include <time.h>
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
 
 typedef struct {
     ath_placement          *t;
     const ath_param  **p;        /* [n_layers][3][n]: the experts' params, NULL for dense layers */
-    ath_dtype          dt;       /* the experts' dtype in the checkpoint                          */
+    ath_dtype          lay;      /* the experts' dtype in host memory and in the slots           */
     size_t             mb;       /* one matrix in the host and slot layout, padded               */
+    void              *q8;       /* FP8: per task, one matrix in Q8_0 before it is regrouped     */
+    size_t             q8b;
     ath_status         status;
 } fill_job;
 
-static ath_status copy_matrix(const ath_param *p, ath_dtype dt, void *dst)
+/* The scales of an FP8 weight: the param bound right after it (model.h,
+ * ATH_P_SCALE), and the side of their square blocks. */
+static ath_status fp8_scale(const ath_model *m, const ath_param *p, const ath_tensor **scale, int64_t *block)
 {
-    if (dt != ATH_DTYPE_Q8_0) {
+    const ath_param *s = p + 1;
+    if (s >= m->params + m->n_params || !(s->flags & ATH_P_SCALE) || s->layer != p->layer || s->expert != p->expert ||
+        s->t.ndim != 2 || s->t.shape[0] < 1 || s->t.shape[1] < 1) {
+        ath_log(ATH_LOG_ERROR, "tier: the FP8 weight %s is not followed by its scales", p->name);
+        return ATH_ERR_FORMAT;
+    }
+    const int64_t M = p->t.shape[0], K = p->t.shape[1], B = (M + s->t.shape[0] - 1) / s->t.shape[0];
+    if ((K + B - 1) / B != s->t.shape[1] || (M + B - 1) / B != s->t.shape[0]) {
+        ath_log(ATH_LOG_ERROR, "tier: the scales of %s are not square blocks", p->name);
+        return ATH_ERR_FORMAT;
+    }
+    *scale = &s->t;
+    *block = B;
+    return ATH_OK;
+}
+
+/* One matrix in the layout lay of the host and the slots: Q8_0 regrouped
+ * (an FP8 one quantized first, in q8), FP8 in bf16, other dtypes as they
+ * are. */
+static ath_status copy_matrix(const ath_model *m, const ath_param *p, ath_dtype lay, void *q8, void *dst)
+{
+    const ath_dtype dt = p->t.dtype;
+    if (dt != ATH_DTYPE_Q8_0 && dt != ATH_DTYPE_F8_E4M3) {
         memcpy(dst, p->t.data, ath_tensor_nbytes(&p->t));
         return ATH_OK;
     }
-    ath_tensor out;
+    ath_tensor out, src = p->t;
+    const ath_tensor *scale = NULL;
+    int64_t block = 0;
+    if (dt == ATH_DTYPE_F8_E4M3)
+        ATH_CHECK(fp8_scale(m, p, &scale, &block));
+    if (lay == ATH_DTYPE_BF16) {
+        ATH_CHECK(ath_tensor_init(&out, ATH_DTYPE_BF16, 2, p->t.shape, dst, ATH_TIER_PINNED));
+        return ath_fp8_dequant_ref(&p->t, scale, block, &out);
+    }
+    if (dt == ATH_DTYPE_F8_E4M3) {
+        ATH_CHECK(ath_tensor_init(&src, ATH_DTYPE_Q8_0, 2, p->t.shape, q8, ATH_TIER_RAM));
+        ATH_CHECK(ath_q8_0_from_fp8(&p->t, scale, block, &src, NULL));
+    }
     ATH_CHECK(ath_tensor_init(&out, ATH_DTYPE_Q8_0_R16, 2, p->t.shape, dst, ATH_TIER_PINNED));
-    return ath_q8_0_repack(&p->t, &out);
+    return ath_q8_0_repack(&src, &out);
 }
 
 /* Task k of n: the host copies of a share of the layers. */
@@ -44,7 +98,8 @@ static void fill_task(void *ctx, int32_t k, int32_t n)
             continue;
         for (int64_t i = 0; i < 3 * E; i++) {
             void *dst = (char *)t->host_mem + ((size_t)l * 3 * E + i) * j->mb;
-            ath_status s = copy_matrix(j->p[(size_t)l * 3 * E + i], j->dt, dst);
+            void *q8 = j->q8 ? (char *)j->q8 + (size_t)k * j->q8b : NULL;
+            ath_status s = copy_matrix(t->m, j->p[(size_t)l * 3 * E + i], j->lay, q8, dst);
             if (s != ATH_OK)
                 j->status = s;
             t->host_tab[(size_t)l * 3 * E + i] = dst;
@@ -123,9 +178,14 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     }
     if (moe_layers == 0 || dt == ATH_DTYPE_COUNT)
         return ATH_ERR_UNSUPPORTED;
-    /* the host and slot layout: Q8_0 regrouped, other dtypes as they are */
-    const ath_dtype lay = dt == ATH_DTYPE_Q8_0 ? ATH_DTYPE_Q8_0_R16 : dt;
-    if (lay == ATH_DTYPE_Q8_0_R16 && (t->inter % ATH_Q8_0_R16_BLOCK || t->hidden % ATH_Q8_0_R16_BLOCK)) {
+    /* the host and slot layout: Q8_0 regrouped (FP8 quantized to Q8_0 first,
+     * or to bf16 when its matrices are not whole groups of 512), other dtypes
+     * as they are */
+    const bool whole = t->inter % ATH_Q8_0_R16_BLOCK == 0 && t->hidden % ATH_Q8_0_R16_BLOCK == 0;
+    const bool q8 = dt == ATH_DTYPE_Q8_0 || (dt == ATH_DTYPE_F8_E4M3 && whole);
+    const ath_dtype lay = q8 ? ATH_DTYPE_Q8_0_R16 : dt == ATH_DTYPE_F8_E4M3 ? ATH_DTYPE_BF16 : dt;
+    const size_t xb = ath_dtype_bytes(lay, t->inter * t->hidden);   /* one matrix, unpadded */
+    if (dt == ATH_DTYPE_Q8_0 && !whole) {
         ath_log(ATH_LOG_ERROR, "tier: Q8_0 experts of %lld x %lld are not whole groups of 512", (long long)t->inter,
                 (long long)t->hidden);
         return ATH_ERR_UNSUPPORTED;
@@ -144,7 +204,7 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     /* Only Q8_0 experts have one arithmetic order on the CPU and the GPU
      * (src/ops/q8_0.h): experts in another dtype go to the device whole,
      * or not at all, so that placement never changes a result (invariant 7) */
-    if (slots < E && dt != ATH_DTYPE_Q8_0) {
+    if (slots < E && !q8) {
         ath_log(ATH_LOG_ERROR, "tier: %s experts must all be in device memory (%lld of %lld per layer fit); only "
                 "Q8_0 experts can be split between the GPU and the CPU", ath_dtype_name(dt), (long long)slots,
                 (long long)E);
@@ -169,14 +229,22 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         t->in_slot[i] = -1;
 
     ath_status st = ath_pool_init(&t->pool, ath_pool_default_threads(), a);
+    /* FP8 to Q8_0: one matrix in Q8_0 per task, before it is regrouped */
+    const size_t q8b = dt == ATH_DTYPE_F8_E4M3 && q8 ? ath_dtype_bytes(ATH_DTYPE_Q8_0, t->inter * t->hidden) : 0;
+    void *q8buf = NULL;
+    if (st == ATH_OK && q8b && !(q8buf = ath_arena_alloc(a, q8b * (size_t)ath_pool_threads(&t->pool), 64)))
+        st = ATH_ERR_NOMEM;
     /* host copies, unless every expert has a slot */
     if (st == ATH_OK && !all) {
         t->host_bytes = (size_t)(L * 3 * E) * mb;
         st = ath_pinned_alloc(d, t->host_bytes, &t->host_mem);
         if (st == ATH_OK) {
-            fill_job j = {.t = t, .p = p, .dt = dt, .mb = mb};
+            const double t0 = now_s();
+            fill_job j = {.t = t, .p = p, .lay = lay, .mb = mb, .q8 = q8buf, .q8b = q8b};
             ath_pool_run(&t->pool, ath_pool_threads(&t->pool), fill_task, &j);
             st = j.status;
+            ath_log(ATH_LOG_INFO, "tier: %.2f GiB of %s experts in host memory as Q8_0_R16 in %.1f s",
+                    (double)t->host_bytes / 1073741824.0, ath_dtype_name(dt), now_s() - t0);
         }
     }
     /* slots, filled with the first experts of each layer */
@@ -194,21 +262,21 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
                 const size_t i = ((size_t)l * 3 + (size_t)mx) * E + (size_t)e;
                 if (all) {
                     /* no host copies: from the checkpoint, regrouped on the way when Q8_0 */
-                    if (dt == ATH_DTYPE_Q8_0) {
+                    if (lay != dt) {
                         if (!t->staging)
                             st = ath_pinned_alloc(d, mb, &t->staging);
                         if (st == ATH_OK)
-                            st = copy_matrix(p[i], dt, t->staging);
+                            st = copy_matrix(m, p[i], lay, q8buf, t->staging);
                         if (st == ATH_OK)
-                            st = ath_copy(d, dst, t->staging, ath_tensor_nbytes(&p[i]->t), ATH_STREAM_H2D);
+                            st = ath_copy(d, dst, t->staging, xb, ATH_STREAM_H2D);
                         if (st == ATH_OK)
                             st = ath_stream_sync(d, ATH_STREAM_H2D);
                     } else {
                         st = ath_copy(d, dst, p[i]->t.data, ath_tensor_nbytes(&p[i]->t), ATH_STREAM_H2D);
                     }
                 } else {
-                    st = ath_copy(d, dst, t->host_tab[((size_t)l * 3 * E) + (size_t)mx * E + (size_t)e],
-                                  ath_tensor_nbytes(&p[i]->t), ATH_STREAM_H2D);
+                    st = ath_copy(d, dst, t->host_tab[((size_t)l * 3 * E) + (size_t)mx * E + (size_t)e], xb,
+                                  ATH_STREAM_H2D);
                 }
                 t->dev_host[i] = dst;
             }

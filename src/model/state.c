@@ -16,7 +16,7 @@
 /* Buffers start on a cache line, which also satisfies every element type. */
 #define STATE_ALIGN 64
 
-static const char *const kind_names[] = {"kv", "conv", "recurrent", "hidden"};
+static const char *const kind_names[] = {"kv", "conv", "recurrent", "hidden", "rows", "ids"};
 _Static_assert(ATH_ARRAY_LEN(kind_names) == ATH_STATE_KIND_COUNT, "one name per state kind");
 
 const char *ath_state_kind_name(ath_state_kind k)
@@ -45,7 +45,7 @@ static ath_status spec_bytes(const ath_state_spec *sp, ath_dtype act, ath_dtype 
         *out = (size_t)(cap * (pt + 4 * rows));
         return ATH_OK;
     }
-    const ath_dtype dt = sp->kind == ATH_STATE_RECURRENT ? ATH_DTYPE_F32 : act;
+    const ath_dtype dt = sp->kind == ATH_STATE_RECURRENT ? ATH_DTYPE_F32 : sp->kind == ATH_STATE_IDS ? ATH_DTYPE_I32 : act;
     const uint64_t es = ath_dtype_size(dt), cap = (uint64_t)capacity;
     const uint64_t pt = (uint64_t)sp->per_token, fx = (uint64_t)sp->fixed;
     if (fx > SIZE_MAX / es || (pt && cap > (SIZE_MAX / es - fx) / pt))
@@ -87,6 +87,13 @@ ath_status ath_state_bytes_kv(const ath_model *m, ath_dtype act, ath_dtype kv, i
     }
     *bytes = total;
     return ATH_OK;
+}
+
+/* Whether buffer i is in host memory: every buffer of a host state, and
+ * the token ids of any (ATH_STATE_IDS: the CPU reads them). */
+static bool host_buf(const ath_state *s, const ath_model *m, uint32_t i)
+{
+    return !s->dev || m->states[i].kind == ATH_STATE_IDS;
 }
 
 /* The buffers of one sequence in host memory (mem NULL) or in device
@@ -135,7 +142,9 @@ static ath_status init(ath_state *s, const ath_model *m, ath_dtype act, ath_dtyp
                 return st;
             }
             b = b ? b : 1;
-            if (!mem) {
+            if (!mem || m->states[i].kind == ATH_STATE_IDS) {
+                if (pass == 0)
+                    continue;
                 if (!(s->buf[i] = ath_arena_alloc(a, b, STATE_ALIGN)))
                     return ATH_ERR_NOMEM;
                 continue;
@@ -187,11 +196,11 @@ ath_status ath_state_reset(ath_state *s, const ath_model *m)
     s->n_draft = 0;
     for (uint32_t i = 0; i < m->n_states; i++) {
         const ath_state_spec *sp = &m->states[i];
-        if (sp->kind == ATH_STATE_KV)
+        if (sp->kind == ATH_STATE_KV || sp->kind == ATH_STATE_ROWS)
             continue;
         size_t b = 0;
         ATH_CHECK(spec_bytes(sp, s->act, s->kv, s->capacity, &b));
-        if (s->dev)
+        if (!host_buf(s, m, i))
             ATH_CHECK(ath_memset(s->dev, s->buf[i], 0, b, ATH_STREAM_COMPUTE));
         else
             memset(s->buf[i], 0, b);
@@ -209,7 +218,7 @@ ath_status ath_state_copy(ath_state *dst, const ath_state *src, const ath_model 
     for (uint32_t i = 0; i < m->n_states; i++) {
         size_t b;
         ATH_CHECK(spec_bytes(&m->states[i], src->act, src->kv, src->capacity, &b));
-        if (src->dev)
+        if (!host_buf(src, m, i))
             ATH_CHECK(ath_copy(src->dev, dst->buf[i], src->buf[i], b, ATH_STREAM_COMPUTE));
         else
             memcpy(dst->buf[i], src->buf[i], b);
@@ -226,6 +235,13 @@ ath_status ath_state_copy(ath_state *dst, const ath_state *src, const ath_model 
  * their scales), the first rows of each. */
 static int snap_parts(const ath_state_spec *sp, const ath_state *s, uint64_t rows, size_t off[4], size_t len[4])
 {
+    if (sp->kind == ATH_STATE_ROWS) {   /* the first rows of one array */
+        size_t b = 0;
+        spec_bytes(sp, s->act, s->kv, (int32_t)rows, &b);
+        off[0] = 0;
+        len[0] = b;
+        return 1;
+    }
     if (sp->kind != ATH_STATE_KV) {
         size_t b = 0;
         spec_bytes(sp, s->act, s->kv, s->capacity, &b);
@@ -277,7 +293,7 @@ static ath_status snap_copy(ath_state *s, const ath_model *m, int32_t rows, char
     for (uint32_t i = 0; i < m->n_states; i++)
         for (int p = 0, np = snap_parts(&m->states[i], s, (uint64_t)rows, off, len); p < np; p++) {
             char *b = (char *)s->buf[i] + off[p];
-            if (s->dev)
+            if (!host_buf(s, m, i))
                 ATH_CHECK(ath_copy(s->dev, save ? snap + at : b, save ? b : snap + at, len[p], ATH_STREAM_COMPUTE));
             else
                 memcpy(save ? snap + at : b, save ? b : snap + at, len[p]);

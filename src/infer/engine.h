@@ -37,10 +37,18 @@ typedef struct {
     ath_tensor      *weights;        /* [n_params]: device copies; empty for ignored  */
     uint64_t         weight_bytes;   /* bytes copied to the device                    */
     uint32_t         n_copied;       /* params copied                                 */
+    uint32_t         n_q8;           /* of them, quantized to Q8_0 on the way (step 16) */
     ath_placement        *tier;           /* the routed experts of a MoE model (step 12)   */
     bool             draft;          /* the draft head is on the device (step 13)     */
     ath_exec         exec;           /* pass &exec to ath_model_forward               */
 } ath_engine;
+
+/* Whether the engine stores param p in Q8_0 when asked to (ath_place_opts
+ * .dense_q8, step 16): the matmuls a token reads whole (role mix_in, mix_out,
+ * mlp_in, mlp_out, gate or lm_head; not a param flagged ATH_P_SENSITIVE
+ * other than the output head), bf16 [M, K] with K a multiple of 512, the
+ * group of the fast Q8_0 kernels. Routed experts are the tier's. */
+bool ath_engine_dense_q8(const ath_param *p);
 
 /* Open device `device`, copy the model's params to it and prepare the
  * exec. Params flagged ATH_P_UNUSED (the vision encoder, the MTP head) stay

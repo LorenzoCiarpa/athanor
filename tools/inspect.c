@@ -394,6 +394,9 @@ static void fmt_flags(char *out, size_t cap, uint32_t flags)
         {ATH_P_SENSITIVE, "sensitive"},
         {ATH_P_SHARED_EXPERT, "shared"},
         {ATH_P_UNUSED, "unused"},
+        {ATH_P_DRAFT, "draft"},
+        {ATH_P_SCALE, "scale"},
+        {ATH_P_HOST, "host"},
     };
     size_t n = 0;
     out[0] = '\0';

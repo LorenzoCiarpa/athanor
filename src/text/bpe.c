@@ -194,7 +194,8 @@ static ath_status unsupported(const char *path, const char *what)
 }
 
 /* The parts of tokenizer.json this engine does not implement are refused. */
-static ath_status check_pipeline(const ath_json *root, const char *path, const char *split_regex, bool *nfc)
+static ath_status check_pipeline(const ath_json *root, const char *path, const char *split_regex, bool *nfc,
+                                 bool *ignore_merges)
 {
     const ath_json *model = ath_json_get(root, "model");
     if (!str_is(ath_json_get(model, "type"), "BPE"))
@@ -202,9 +203,12 @@ static ath_status check_pipeline(const ath_json *root, const char *path, const c
     if (!null_or_str(ath_json_get(model, "unk_token"), "") ||
         !null_or_str(ath_json_get(model, "continuing_subword_prefix"), "") ||
         !null_or_str(ath_json_get(model, "end_of_word_suffix"), "") ||
-        !false_or_absent(ath_json_get(model, "byte_fallback")) ||
-        !false_or_absent(ath_json_get(model, "ignore_merges")))
-        return unsupported(path, "BPE with unknown token, subword affixes, byte fallback or ignore_merges");
+        !false_or_absent(ath_json_get(model, "byte_fallback")))
+        return unsupported(path, "BPE with unknown token, subword affixes or byte fallback");
+    *ignore_merges = false;
+    const ath_json *im = ath_json_get(model, "ignore_merges");
+    if (im && im->type != ATH_JSON_NULL && ath_json_to_bool(im, ignore_merges) != ATH_OK)
+        return unsupported(path, "ignore_merges that is not a boolean");
     const ath_json *dropout = ath_json_get(model, "dropout");
     if (dropout && dropout->type != ATH_JSON_NULL)
         return unsupported(path, "BPE dropout");
@@ -384,6 +388,34 @@ static ath_status load_merges(ath_tokenizer *t, const ath_json *root, ath_arena 
     return ATH_OK;
 }
 
+/* ignore_merges: the map from the bytes of model.vocab's tokens (not the
+ * added ones, as tokenizers' BPE looks a word up in its vocab) to their ids. */
+static ath_status load_vocab_map(ath_tokenizer *t, ath_arena *a, ath_arena *tmp)
+{
+    bool *added = ath_arena_zalloc(tmp, (size_t)t->n_tokens, 1);
+    if (!added)
+        return ATH_ERR_NOMEM;
+    for (int32_t k = 0; k < t->n_added; k++)
+        added[t->added[k].id] = true;
+    uint64_t cap = 1;
+    while (cap < 2 * (uint64_t)t->n_tokens)
+        cap *= 2;
+    t->vocab_slot = ath_arena_alloc(a, cap * sizeof *t->vocab_slot, _Alignof(int32_t));
+    if (!t->vocab_slot)
+        return ATH_ERR_NOMEM;
+    memset(t->vocab_slot, 0xFF, cap * sizeof *t->vocab_slot);
+    t->vocab_mask = cap - 1;
+    for (int32_t id = 0; id < t->n_tokens; id++) {
+        if (!t->token[id] || added[id])
+            continue;
+        uint64_t h = hash_bytes(t->token[id], t->token_len[id]) & t->vocab_mask;
+        while (t->vocab_slot[h] >= 0)
+            h = (h + 1) & t->vocab_mask;
+        t->vocab_slot[h] = id;
+    }
+    return ATH_OK;
+}
+
 ath_status ath_tokenizer_load(ath_tokenizer *t, ath_arena *a, const char *path, ath_pretokenize_fn split,
                               const char *split_regex)
 {
@@ -399,12 +431,15 @@ ath_status ath_tokenizer_load(ath_tokenizer *t, ath_arena *a, const char *path, 
     ath_status s = ath_json_parse(&tmp, f.data, f.size, &root, &err);
     if (s == ATH_ERR_PARSE)
         ath_log(ATH_LOG_ERROR, "%s: line %zu column %zu: %s", path, err.line, err.col, err.msg);
+    bool ignore_merges = false;
     if (s == ATH_OK)
-        s = check_pipeline(root, path, split_regex, &t->nfc);
+        s = check_pipeline(root, path, split_regex, &t->nfc, &ignore_merges);
     if (s == ATH_OK)
         s = load_tokens(t, root, a, path);
     if (s == ATH_OK)
         s = load_merges(t, root, a, &tmp, path);
+    if (s == ATH_OK && ignore_merges)
+        s = load_vocab_map(t, a, &tmp);
     ath_arena_free(&tmp);
     ath_file_close(&f);
     if (s != ATH_OK) {
@@ -420,6 +455,12 @@ ath_status ath_tokenizer_load(ath_tokenizer *t, ath_arena *a, const char *path, 
 /* BPE on the bytes of one piece. sym has room for n ids. */
 static ath_status bpe_piece(const ath_tokenizer *t, const char *s, size_t n, int32_t *sym, ath_tokens *out)
 {
+    if (t->vocab_slot)   /* ignore_merges: a piece that is a token is that token */
+        for (uint64_t h = hash_bytes(s, n) & t->vocab_mask; t->vocab_slot[h] >= 0; h = (h + 1) & t->vocab_mask) {
+            const int32_t id = t->vocab_slot[h];
+            if (t->token_len[id] == n && memcmp(t->token[id], s, n) == 0)
+                return ath_tokens_push(out, id);
+        }
     for (size_t i = 0; i < n; i++)
         sym[i] = t->byte_token[(unsigned char)s[i]];
     while (n > 1) {

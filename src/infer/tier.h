@@ -40,6 +40,8 @@ typedef struct {
     int32_t  moves;          /* moves per layer and update at most; 0: 2                   */
     bool     draft;          /* the draft head too (step 13): the engine copies its params
                               * and places its layers' experts like the others             */
+    bool     dense_q8;       /* the dense matmul weights in Q8_0 on the device (step 16):
+                              * ath_engine_dense_q8 says which; the others as stored      */
 } ath_place_opts;
 
 #define ATH_PLACE_RESERVE ((uint64_t)2 << 30)   /* 2 GiB */

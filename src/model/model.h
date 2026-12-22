@@ -71,6 +71,13 @@ const char *ath_role_name(ath_role r);
 #define ATH_P_DRAFT          16u  /* part of the draft head (multi-token prediction, step 13):
                                    * read by ath_model_draft, never by the forward pass; its
                                    * layer params have layers n_layers and on               */
+#define ATH_P_SCALE          32u  /* the scales of an FP8 weight (step 16): bound right after
+                                   * that weight, with its layer and expert, role other; read
+                                   * with the weight, never alone                           */
+#define ATH_P_HOST           64u  /* read in host memory even when the pass runs on a GPU
+                                   * (step 16: Qwen4's n-gram tables, 20 GB, whose rows the
+                                   * CPU gathers, and the constants checked at load): the
+                                   * engine makes no device copy                            */
 
 typedef struct {
     ath_tensor  t;        /* contiguous view of checkpoint memory, possibly a slice of a
@@ -117,6 +124,13 @@ typedef enum {
     ATH_STATE_HIDDEN,      /* the draft head's input waiting for the next token: the
                             * main model's output, after the final norm, at the last
                             * position it ran (step 13); fixed size; activation dtype */
+    ATH_STATE_ROWS,        /* per_token elements per token in one array [capacity,
+                            * per_token] (the indexer's keys of a sparse attention, step
+                            * 16): grows with the sequence; activation dtype, also with
+                            * an int8 KV cache; like KV, not cleared by a reset         */
+    ATH_STATE_IDS,         /* token ids the CPU reads (the last ids of the n-gram
+                            * embeddings, step 16); fixed size; int32; in host memory
+                            * on every device                                          */
     ATH_STATE_KIND_COUNT
 } ath_state_kind;
 
@@ -358,6 +372,9 @@ struct ath_family {
     /* The Split regex of tokenizer.json that pretokenize implements; the
      * tokenizer refuses a file with another one. */
     const char *pretokenize_regex;
+    /* The tokenizer's file within the model's directory; NULL: tokenizer.json
+     * (step 16: Qwen4's compatible one is tokenizer-compat/tokenizer.json). */
+    const char *tokenizer_json;
     /* Split text into the pieces BPE merges within (src/text/bpe.h). */
     ath_status (*pretokenize)(const char *text, size_t n, ath_spans *out);
     /* Append the prompt for msgs (and the tool definitions, if n_tools > 0)

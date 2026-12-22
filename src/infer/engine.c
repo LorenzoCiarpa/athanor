@@ -14,6 +14,34 @@
 #include <stddef.h>
 #include <string.h>
 
+bool ath_engine_dense_q8(const ath_param *p)
+{
+    const ath_role r = p->role;
+    const bool dense = r == ATH_ROLE_MIX_IN || r == ATH_ROLE_MIX_OUT || r == ATH_ROLE_MLP_IN || r == ATH_ROLE_MLP_OUT ||
+                       r == ATH_ROLE_GATE || r == ATH_ROLE_LM_HEAD;
+    const ath_tensor *t = &p->t;
+    return dense && p->expert < 0 && !((p->flags & ATH_P_SENSITIVE) && r != ATH_ROLE_LM_HEAD) &&
+           !(p->flags & (ATH_P_UNUSED | ATH_P_SCALE | ATH_P_HOST)) && t->dtype == ATH_DTYPE_BF16 && t->ndim == 2 &&
+           ath_tensor_is_contiguous(t) && t->shape[1] % ATH_Q8_0_R16_BLOCK == 0;
+}
+
+/* Params the engine copies: not ignored, not read in host memory, not the
+ * draft head's unless asked, not a routed expert's (the tier's). */
+static bool copied(const ath_model *m, const ath_param *p, const ath_place_opts *tier)
+{
+    if ((p->flags & (ATH_P_UNUSED | ATH_P_HOST)) || ((p->flags & ATH_P_DRAFT) && !(tier && tier->draft)))
+        return false;
+    return !(m->n_experts > 0 && (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT || p->expert >= 0));
+}
+
+/* The bytes of p on the device: in Q8_0 when asked and it qualifies. */
+static size_t dev_bytes(const ath_param *p, const ath_place_opts *tier)
+{
+    if (tier && tier->dense_q8 && ath_engine_dense_q8(p))
+        return ath_dtype_bytes(ATH_DTYPE_Q8_0, ath_tensor_numel(&p->t));
+    return ath_tensor_nbytes(&p->t);
+}
+
 ath_status ath_engine_open(ath_engine *e, const ath_model *m, int32_t device, ath_arena *a)
 {
     return ath_engine_open_tier(e, m, device, NULL, a);
@@ -30,13 +58,15 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
     /* the weights in one allocation of their size: in blocks of 256 MiB the
      * end of each block went unused, 0.8 GiB for Qwen3.5-9B (step 14) */
     size_t total = 0;
+    size_t q8_max = 0;   /* the largest param quantized on the way */
     for (uint32_t i = 0; i < m->n_params; i++) {
         const ath_param *p = &m->params[i];
-        if ((p->flags & ATH_P_UNUSED) || ((p->flags & ATH_P_DRAFT) && !(tier && tier->draft)) ||
-            (m->n_experts > 0 && (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT)))
+        if (!copied(m, p, tier))
             continue;
-        const size_t b = ath_tensor_nbytes(&p->t);
+        const size_t b = dev_bytes(p, tier);
         total += (b ? b : 1) + ATH_DEV_ALIGN;
+        if (b != ath_tensor_nbytes(&p->t) && b > q8_max)
+            q8_max = b;
     }
     ath_dev_arena_init(&e->weights_mem, &e->dev, a, total ? total : 1);
     ath_dev_arena_init(&e->state_mem, &e->dev, a, 0);
@@ -45,20 +75,30 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
     e->weights = ath_arena_zalloc(a, (m->n_params ? m->n_params : 1) * sizeof *e->weights, _Alignof(ath_tensor));
     if (!e->weights)
         st = ATH_ERR_NOMEM;
+    /* the dense weights quantized on the way (step 16): each into one host
+     * buffer on the threads of a pool, then copied (a copy from ordinary
+     * memory consumes its source before it returns) */
+    ath_arena qa;
+    ath_arena_init(&qa, 0);
+    ath_pool qpool;
+    bool qpool_up = false;
+    void *qbuf = NULL;
+    if (st == ATH_OK && q8_max) {
+        qbuf = ath_arena_alloc(&qa, q8_max, 64);
+        st = qbuf ? ath_pool_init(&qpool, ath_pool_default_threads(), &qa) : ATH_ERR_NOMEM;
+        qpool_up = st == ATH_OK;
+    }
     for (uint32_t i = 0; st == ATH_OK && i < m->n_params; i++) {
         const ath_param *p = &m->params[i];
-        if (p->flags & ATH_P_UNUSED)
-            continue;
-        if ((p->flags & ATH_P_DRAFT) && !(tier && tier->draft))
-            continue;                  /* the draft head on request (step 13) */
-        if (m->n_experts > 0 && (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT))
-            continue;                  /* the tier places them, below */
+        if (!copied(m, p, tier))
+            continue;                  /* ignored, host, the draft head unless asked (step 13), experts (the tier) */
         if (!ath_tensor_is_contiguous(&p->t) || (p->t.tier != ATH_TIER_RAM && p->t.tier != ATH_TIER_PINNED)) {
             ath_log(ATH_LOG_ERROR, "engine: param %s is not a contiguous host tensor", p->name);
             st = ATH_ERR_UNSUPPORTED;
             break;
         }
-        const size_t bytes = ath_tensor_nbytes(&p->t);
+        const size_t bytes = dev_bytes(p, tier);
+        const bool q8 = bytes != ath_tensor_nbytes(&p->t);
         ath_tensor *t = &e->weights[i];
         *t = p->t;
         t->tier = ATH_TIER_VRAM;
@@ -69,12 +109,27 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
             st = ATH_ERR_NOMEM;
             break;
         }
-        st = ath_copy(&e->dev, t->data, p->t.data, bytes, ATH_STREAM_H2D);
+        const void *src = p->t.data;
+        if (q8) {
+            ath_tensor q;
+            st = ath_tensor_init(&q, ATH_DTYPE_Q8_0, 2, p->t.shape, qbuf, ATH_TIER_RAM);
+            if (st == ATH_OK)
+                st = ath_q8_0_quantize(&p->t, &q, &qpool);
+            if (st != ATH_OK)
+                break;
+            t->dtype = ATH_DTYPE_Q8_0;
+            src = qbuf;
+            e->n_q8++;
+        }
+        st = ath_copy(&e->dev, t->data, src, bytes, ATH_STREAM_H2D);
         e->weight_bytes += bytes;
         e->n_copied++;
     }
     if (st == ATH_OK)
         st = ath_stream_sync(&e->dev, ATH_STREAM_H2D);
+    if (qpool_up)
+        ath_pool_free(&qpool);
+    ath_arena_free(&qa);
     if (st == ATH_OK && m->n_experts > 0) {
         e->tier = ath_arena_zalloc(a, sizeof *e->tier, _Alignof(ath_placement));
         st = e->tier ? ath_place_open(e->tier, m, &e->dev, tier, a) : ATH_ERR_NOMEM;
@@ -91,8 +146,8 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
         e->exec.experts = e->tier->layers;
         e->exec.moe_ws = e->tier->ws;
     }
-    ath_log(ATH_LOG_INFO, "engine: %u params, %.2f GiB on %s", e->n_copied, (double)e->weight_bytes / 1073741824.0,
-            e->dev.name);
+    ath_log(ATH_LOG_INFO, "engine: %u params (%u in Q8_0), %.2f GiB on %s", e->n_copied, e->n_q8,
+            (double)e->weight_bytes / 1073741824.0, e->dev.name);
     return ATH_OK;
 }
 
