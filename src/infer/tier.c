@@ -38,6 +38,7 @@
 
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static double now_s(void)
 {
@@ -53,6 +54,7 @@ typedef struct {
     size_t             mb;       /* one matrix in the host and slot layout, padded               */
     void              *q8;       /* FP8: per task, one matrix in Q8_0 before it is regrouped     */
     size_t             q8b;
+    bool               release;  /* drop the file's pages once copied: no room for both          */
     ath_status         status;
 } fill_job;
 
@@ -118,15 +120,22 @@ static void fill_task(void *ctx, int32_t k, int32_t n)
     for (int32_t l = (int32_t)((int64_t)t->n_layers * k / n); l < (int32_t)((int64_t)t->n_layers * (k + 1) / n); l++) {
         if (!j->p[((size_t)l * 3 + 1) * E])
             continue;
-        for (int64_t i = t->first * E; i < 3 * E; i++) {
+        for (int64_t at = 0; at < (3 - t->first) * E; at++) {
             /* three matrices by kind; two (MXFP4) by expert, so that one is one copy */
-            const size_t at = t->first ? (size_t)(i % E) * 2 + (size_t)(i / E - 1) : (size_t)i;
-            void *dst = (char *)t->host_mem + ((size_t)t->nth[l] * (size_t)(3 - t->first) * E + at) * j->mb;
+            const int64_t i = t->first ? (at % 2 + 1) * E + at / 2 : at;
+            const ath_param *p = j->p[(size_t)l * 3 * E + i];
+            if (t->first && at + 4 < 2 * E) {   /* the file's bytes two experts ahead, on their way */
+                const ath_param *a = j->p[((size_t)l * 3 + (size_t)(at % 2) + 1) * E + (size_t)(at / 2 + 2)];
+                ath_ckpt_prefetch(&t->m->ckpt, a->t.data, ath_tensor_nbytes(&a->t));
+            }
+            void *dst = (char *)t->host_mem + ((size_t)t->nth[l] * (size_t)(3 - t->first) * E + (size_t)at) * j->mb;
             void *q8 = j->q8 ? (char *)j->q8 + (size_t)k * j->q8b : NULL;
-            ath_status s = copy_matrix(t->m, j->p[(size_t)l * 3 * E + i], j->lay, q8, dst);
+            ath_status s = copy_matrix(t->m, p, j->lay, q8, dst);
             if (s != ATH_OK)
                 j->status = s;
             t->host_tab[(size_t)l * 3 * E + i] = dst;
+            if (j->release)
+                ath_ckpt_release(&t->m->ckpt, p->t.data, ath_tensor_nbytes(&p->t));
         }
     }
 }
@@ -286,7 +295,8 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         st = ath_pinned_alloc(d, t->host_bytes, &t->host_mem);
         if (st == ATH_OK) {
             const double t0 = now_s();
-            fill_job j = {.t = t, .p = p, .lay = lay, .mb = mb, .q8 = q8buf, .q8b = q8b};
+            fill_job j = {.t = t, .p = p, .lay = lay, .mb = mb, .q8 = q8buf, .q8b = q8b,
+                          .release = t->host_bytes > (uint64_t)sysconf(_SC_PHYS_PAGES) / 2 * (uint64_t)sysconf(_SC_PAGESIZE)};
             ath_pool_run(&t->pool, ath_pool_threads(&t->pool), fill_task, &j);
             st = j.status;
             ath_log(ATH_LOG_INFO, "tier: %.2f GiB of %s experts in host memory as %s in %.1f s",

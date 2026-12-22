@@ -57,6 +57,8 @@ const ath_ckpt_tensor *ath_ckpt_find(const ath_ckpt *c, const char *name);
 /* Ask for the pages of [p, p + n) if they lie in c's files, without waiting
  * (ath_file_prefetch, 2026-12-22): for scattered rows read where they lie. */
 void ath_ckpt_prefetch(const ath_ckpt *c, const void *p, size_t n);
+/* Let the kernel drop them (ath_file_release): for bytes copied elsewhere. */
+void ath_ckpt_release(const ath_ckpt *c, const void *p, size_t n);
 
 /* Unmap. Tensor views become invalid. */
 void ath_ckpt_close(ath_ckpt *c);

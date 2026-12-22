@@ -81,6 +81,8 @@ void ath_safetensors_close(ath_safetensors *st);
 /* Ask for the pages of [p, p + n) if they lie in a shard of st
  * (ath_file_prefetch): for scattered rows read where they lie. */
 void ath_safetensors_prefetch(const ath_safetensors *st, const void *p, size_t n);
+/* Let the kernel drop them (ath_file_release). */
+void ath_safetensors_release(const ath_safetensors *st, const void *p, size_t n);
 
 /* Order used for st->tensors: byte order, except that runs of digits compare
  * as numbers, so "layers.2" sorts before "layers.10". */

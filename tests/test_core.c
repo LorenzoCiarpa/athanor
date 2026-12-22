@@ -216,6 +216,20 @@ ATH_TEST(file_mmap_and_pread)
     ATH_EXPECT(f.data == NULL);
     ath_file_close(&f);
 
+    /* pages asked for, dropped and read again: a file of several */
+    static unsigned char big[5 * 4096 + 100];
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (unsigned char)(i * 7 + i / 4096);
+    ATH_REQUIRE(tmpdir_write(&d, "big.bin", big, sizeof big));
+    ATH_REQUIRE_OK(ath_path_join(p, sizeof p, d.path, "big.bin"));
+    ATH_REQUIRE_OK(ath_file_open(&f, p));
+    ath_file_prefetch(&f, (const char *)f.data + 4096, 100);
+    ATH_EXPECT(memcmp(f.data, big, sizeof big) == 0);
+    ath_file_release(&f, (const char *)f.data + 10, sizeof big - 10);
+    ath_file_release(&f, big, 10);   /* outside the mapping: ignored */
+    ATH_EXPECT(memcmp(f.data, big, sizeof big) == 0);
+    ath_file_close(&f);
+
     ATH_REQUIRE_OK(ath_path_join(p, sizeof p, d.path, "missing.bin"));
     ATH_EXPECT(!ath_file_exists(p));
     ATH_EXPECT_STATUS(ath_file_open(&f, p), ATH_ERR_NOT_FOUND);

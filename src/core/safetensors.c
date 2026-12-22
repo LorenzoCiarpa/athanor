@@ -490,6 +490,12 @@ void ath_safetensors_prefetch(const ath_safetensors *st, const void *p, size_t n
         ath_file_prefetch(&st->shards[i].file, p, n);
 }
 
+void ath_safetensors_release(const ath_safetensors *st, const void *p, size_t n)
+{
+    for (uint32_t i = 0; st && i < st->n_shards; i++)
+        ath_file_release(&st->shards[i].file, p, n);
+}
+
 void ath_safetensors_close(ath_safetensors *st)
 {
     for (uint32_t s = 0; s < st->n_shards; s++)

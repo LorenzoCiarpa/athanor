@@ -590,6 +590,51 @@ ATH_TEST(mistral5_tiny_gpu)
     golden_close(&x);
 }
 
+/* The decoder's recorded graph against the same steps launched directly, the
+ * logits bit for bit: from before the first sparse position (graph_until: the
+ * step is recorded again there) to after it, the experts split. */
+ATH_TEST(mistral5_tiny_decoder)
+{
+    GPU_OR_SKIP();
+    fwd_golden x;
+    if (!tiny_open(&x))
+        ATH_SKIP("no tiny model (tests/golden/dump_mistral5.py --tiny)");
+    enum { NP = 4, NG = 20 };
+    const int64_t V = x.m.vocab_size;
+    prompt p;
+    ATH_REQUIRE(get_prompt(&x, "prose", &p) && p.N >= NP + NG);
+    ATH_REQUIRE(x.m.graph_until > NP + 2 && x.m.graph_until < NP + NG - 2);
+    const ath_sampler host = {0.8f, 0, 1, 0, 0};   /* sampling on the host: the logits come back */
+    for (int32_t slots = -1; slots <= 4; slots += 5) {
+        ath_engine e;
+        ATH_REQUIRE_OK(ath_engine_open_tier(&e, &x.m, 0, &(ath_place_opts){.slots = slots, .stream_tokens = -1}, &x.a));
+        ath_state s1, s2;
+        ATH_REQUIRE_OK(ath_engine_state(&e, &s1, ATH_DTYPE_BF16, NP + NG, &x.a));
+        ATH_REQUIRE_OK(ath_engine_state(&e, &s2, ATH_DTYPE_BF16, NP + NG, &x.a));
+        int32_t sizes[NG + 1] = {NP};
+        for (int i = 1; i <= NG; i++)
+            sizes[i] = 1;
+        float *want = floats(&x, (NP + NG) * V);
+        ATH_REQUIRE_OK(run(&x, &p, sizes, NG + 1, &s1, NULL, &e.exec, want, false));
+        ATH_REQUIRE_OK(ath_model_forward(&x.m, &(ath_batch){.tokens = p.ids, .n_tokens = NP}, &s2, NULL, &x.scratch,
+                                         &e.exec));
+        ath_decoder dc;
+        ATH_REQUIRE_OK(ath_decoder_open(&dc, &e, &s2, &host, &x.a));
+        int same = 0;
+        for (int i = 0; i < NG; i++) {
+            int32_t next;
+            ATH_REQUIRE_OK(ath_decoder_step(&dc, p.ids[NP + i], 0.5, &next));
+            same += memcmp(dc.hlogits.data, want + (NP + i) * V, (size_t)V * sizeof(float)) == 0;
+        }
+        printf("    %d of 16 experts on the device: %d of %d recorded steps as directly\n", e.tier->slots, same, NG);
+        ATH_EXPECT_EQ_INT(same, NG);
+        ATH_EXPECT(dc.g.exec != NULL && dc.g_pos >= x.m.graph_until);
+        ath_decoder_close(&dc);
+        ath_engine_close(&e);
+    }
+    golden_close(&x);
+}
+
 /* One prompt in f32 on the CPU, the streams entering every block: where a
  * difference from the reference begins. */
 ATH_TEST(mistral5_real_residual)
@@ -677,6 +722,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(mistral5_tiny_f32),
     ATH_TEST_ENTRY(mistral5_tiny_bf16),
     ATH_TEST_ENTRY(mistral5_tiny_gpu),
+    ATH_TEST_ENTRY(mistral5_tiny_decoder),
     ATH_TEST_ENTRY(mistral5_real_residual),
     ATH_TEST_ENTRY(mistral5_real_golden),
     ATH_TEST_ENTRY(mistral5_real_golden_gpu),

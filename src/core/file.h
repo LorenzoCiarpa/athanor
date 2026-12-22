@@ -39,6 +39,15 @@ ath_status ath_file_pread(const ath_file *f, void *dst, size_t n, uint64_t off);
  * token out of 20 GB). Ranges outside the mapping are ignored. */
 void ath_file_prefetch(const ath_file *f, const void *p, size_t n);
 
+/* Let the kernel drop the pages of f's mapping that lie wholly inside
+ * [p, p + n), from the page cache too (madvise and posix_fadvise DONTNEED;
+ * the cpu-only line's steps C4 and C11, ported 2026-12-23; a page another
+ * process maps stays). The mapping is read-only, so nothing is lost: a page
+ * touched again is read again from the file. For data copied elsewhere that
+ * will rarely be read here, when the copy needs the memory. Ranges outside
+ * the mapping are ignored. */
+void ath_file_release(const ath_file *f, const void *p, size_t n);
+
 /* Unmap and close. Safe on a closed or zero-initialized-then-failed file. */
 void ath_file_close(ath_file *f);
 

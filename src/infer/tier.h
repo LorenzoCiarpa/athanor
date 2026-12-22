@@ -29,6 +29,10 @@
  * two paths share one arithmetic order (src/ops/q8_0.h, mxfp4.h). Experts in another dtype
  * must all fit in device memory (ATH_ERR_UNSUPPORTED otherwise).
  *
+ * When the host copies take more than half of the machine's memory (Mistral
+ * 5: 48 of 59 GB), the checkpoint's pages are dropped as they are copied:
+ * the two do not fit together.
+ *
  * Pipeline code: devices, memory, copies through backend.h, computation
  * through ops.h (invariant 11). Which params are experts, and of which
  * layer, comes from the contract (roles, layer, expert), never from names.
