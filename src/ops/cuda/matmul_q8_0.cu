@@ -112,6 +112,104 @@ static __global__ void q8_any(const void *x, int xdt, const uint8_t *w, void *ou
     }
 }
 
+/* q8_split: a few rows of x and few output columns (decode, 2026-12-22).
+ * q8_gemv gives each column one half-warp, which walks the column's groups
+ * one after the other: with 256 columns that is 32 blocks on 84
+ * multiprocessors, each waiting 16 times on memory. Here HPC half-warps
+ * share a column: half-warp h computes the block chains s_b and scales d_b
+ * of groups h, h + HPC, ... at once and leaves them in shared memory; then
+ * one half-warp per column runs the canonical chain P[j] = fma(d_b, s_b,
+ * P[j]) over the blocks in order and the tree. The same operations in the
+ * same order as q8_gemv, so the same bits; only who computes s_b changes.
+ * A block has Q8S_HW half-warps and takes Q8S_HW / HPC columns. Shared
+ * memory: the staging regions, then d [cpb][nb], then s [ROWS][cpb][nb]. */
+#define Q8S_HW 16
+
+template <int ROWS>
+static __global__ void __launch_bounds__(Q8S_HW * 16)
+q8_split(const void *x, int xdt, const uint8_t *w, void *out, int odt, int N, int64_t M, int64_t K, int hpc)
+{
+    extern __shared__ __align__(16) unsigned char q8s_mem[];
+    const int j = threadIdx.x & 15, hw = threadIdx.x >> 4, cpb = Q8S_HW / hpc;
+    const int c = hw / hpc, h = hw % hpc;
+    const int64_t nb = K / ATH_Q8_0_BLOCK, groups = nb / 16, rounds = (groups + hpc - 1) / hpc;
+    unsigned char *region = q8s_mem + hw * Q8_REGION;
+    float *dv = (float *)(q8s_mem + Q8S_HW * Q8_REGION), *sv = dv + cpb * nb;
+    const int64_t m = (int64_t)blockIdx.x * cpb + c;
+    const bool live = m < M;
+    const uint4 *row = (const uint4 *)(w + (live ? m : 0) * nb * ATH_Q8_0_BYTES);
+
+    /* every half-warp runs the same number of rounds, so that the warp's
+     * barriers see both halves; a group past the end computes nothing */
+    q8_pieces next = k_q8_fetch(row + (int64_t)h * (Q8_GROUP_BYTES / 16), j, live && h < groups);
+    for (int64_t it = 0; it < rounds; it++) {
+        const int64_t g = h + it * hpc;
+        const bool on = live && g < groups;
+        __syncwarp();
+        k_q8_stage(region, j, next);
+        __syncwarp();
+        if (it + 1 < rounds)
+            next = k_q8_fetch(row + (g + hpc) * (Q8_GROUP_BYTES / 16), j, live && g + hpc < groups);
+        if (!on)
+            continue;
+        uint32_t nw[9];
+        k_q8_words(region, j, nw);
+        const int64_t b = g * 16 + j;
+        dv[c * nb + b] = k_q8_scale(nw);
+#pragma unroll
+        for (int r = 0; r < ROWS; r++)
+            if (r < N) {
+                float xf[32];
+                k_q8_x(x, xdt, (int64_t)r * K, b, xf);
+                sv[((int64_t)r * cpb + c) * nb + b] = k_q8_chain(nw, xf);
+            }
+    }
+    __syncthreads();
+
+    /* half-warp hw < cpb runs column hw's chains; a warp with no column
+     * leaves, a half past the last column computes zeros for the tree */
+    if (2 * (hw >> 1) >= cpb)
+        return;
+    const int64_t m2 = (int64_t)blockIdx.x * cpb + hw;
+    const bool live2 = hw < cpb && m2 < M;
+    float P[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; r++)
+        P[r] = 0.0f;
+    if (live2)
+        for (int64_t g = 0; g < groups; g++) {
+            const int64_t b = g * 16 + j;
+            const float d = dv[hw * nb + b];
+#pragma unroll
+            for (int r = 0; r < ROWS; r++)
+                if (r < N)
+                    P[r] = fmaf(d, sv[((int64_t)r * cpb + hw) * nb + b], P[r]);
+        }
+#pragma unroll
+    for (int r = 0; r < ROWS; r++)
+        if (r < N) {
+            const float v = k_q8_tree(P[r]);
+            if (live2 && j == 0)
+                k_st(out, odt, (int64_t)r * M + m2, v);
+        }
+}
+
+/* Half-warps per column for q8_split: the largest power of two up to 16
+ * that the groups fill. */
+static int q8s_hpc(int64_t groups)
+{
+    int hpc = 16;
+    while (hpc > 1 && hpc > groups)
+        hpc >>= 1;
+    return hpc;
+}
+
+static size_t q8s_smem(int64_t K, int hpc, int rows)
+{
+    const int64_t nb = K / ATH_Q8_0_BLOCK;
+    return (size_t)Q8S_HW * Q8_REGION + (size_t)(Q8S_HW / hpc) * (size_t)nb * (size_t)(1 + rows) * sizeof(float);
+}
+
 /* ---- prompts -------------------------------------------------------------------- */
 
 #define TM 32                          /* output columns per block               */
@@ -419,6 +517,27 @@ extern "C" ath_status ath_matmul_q8_0_launch(const ath_device *d, const ath_tens
     }
     const unsigned blocks = (unsigned)((M + 2 * Q8_WARPS - 1) / (2 * Q8_WARPS));
     const size_t xes = ath_dtype_size(x->dtype), oes = ath_dtype_size(out->dtype);
+    /* fewer blocks than multiprocessors and several groups per column:
+     * q8_split spreads the groups over more warps (the same bits) */
+    const int64_t groups = K / 512;
+    const int hpc = q8s_hpc(groups);
+    if ((int64_t)blocks < d->n_sm && groups >= 2 && q8s_smem(K, hpc, Q8_ROWS) <= 48 * 1024) {
+        const int cpb = Q8S_HW / hpc;
+        const unsigned sblocks = (unsigned)((M + cpb - 1) / cpb);
+        for (int64_t r0 = 0; r0 < N; r0 += Q8_ROWS) {
+            const int n = (int)(N - r0 < Q8_ROWS ? N - r0 : Q8_ROWS);
+            const void *xr = (const char *)x->data + (size_t)(r0 * K) * xes;
+            void *orow = (char *)out->data + (size_t)(r0 * M) * oes;
+            if (n == 1)
+                q8_split<1><<<sblocks, Q8S_HW * 16, q8s_smem(K, hpc, 1), k_stream(d)>>>(xr, x->dtype, wd, orow,
+                                                                                        out->dtype, 1, M, K, hpc);
+            else
+                q8_split<Q8_ROWS><<<sblocks, Q8S_HW * 16, q8s_smem(K, hpc, Q8_ROWS), k_stream(d)>>>(
+                    xr, x->dtype, wd, orow, out->dtype, n, M, K, hpc);
+            ATH_CHECK(ath_gpu_launched("q8_split"));
+        }
+        return ATH_OK;
+    }
     for (int64_t r0 = 0; r0 < N; r0 += Q8_ROWS) {
         const int n = (int)(N - r0 < Q8_ROWS ? N - r0 : Q8_ROWS);
         const void *xr = (const char *)x->data + (size_t)(r0 * K) * xes;

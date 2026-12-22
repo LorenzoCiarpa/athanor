@@ -350,6 +350,9 @@ ATH_TEST(gpu_matmul_q8_0)
     GPU_OR_SKIP(g);
     static const struct { int64_t N, K, M; } shapes[] = {
         {1, 2048, 512}, {1, 512, 2048}, {3, 4096, 77}, {8, 1024, 33}, {21, 2048, 64}, {1, 96, 5}, {5, 160, 9},
+        /* q8_split (few columns, several groups): 16, 8, 4 and 2 half-warps per column, groups that do not
+         * fill the last round, the last block short of columns */
+        {1, 8192, 4}, {1, 8192, 256}, {2, 8192, 260}, {8, 4096, 17}, {1, 2048, 40}, {3, 1024, 9}, {1, 9216, 3},
     };
     static const ath_dtype dts[] = {ATH_DTYPE_BF16, ATH_DTYPE_F32};
     const ath_dev_arena_pos mark = ath_dev_arena_mark(&g.dev);
@@ -438,6 +441,41 @@ ATH_TEST(gpu_matmul_q8_0_mma)
  * ath_moe_expert_ref bit for bit, with every other expert left out of the
  * table (its entries untouched, as the CPU will fill them), and the
  * combination within an ulp (the shared gate's exp is the device's). */
+/* The router with the experts in registers (route_reg: n a multiple of 32,
+ * at most 256): Qwen4's 256 experts and 8 choices, and 64 with ties,
+ * against the reference; and the same bits as the plain kernel, which takes
+ * one more expert whose logit is -inf (its exponential adds 0 and it is
+ * never chosen). */
+static void route_wide(ath_test *t_, gpu *g)
+{
+    static const struct { int64_t T, E, K; } cs[] = {{3, 256, 8}, {4, 64, 6}};
+    for (size_t c = 0; c < ATH_ARRAY_LEN(cs); c++) {
+        const int64_t T = cs[c].T, E = cs[c].E, K = cs[c].K;
+        ath_tensor logits = rand_t(g, ATH_DTYPE_F32, -3, 3, SHAPE(T, E));
+        float *lv = logits.data;
+        if (E == 64)
+            for (int64_t e = 0; e < E; e += 2)
+                lv[e + 1] = lv[e];   /* ties: the lower index first */
+        ath_tensor wide = host(g, ATH_DTYPE_F32, SHAPE(T, E + 1));
+        for (int64_t t = 0; t < T; t++) {
+            memcpy((float *)wide.data + t * (E + 1), lv + t * E, (size_t)E * sizeof(float));
+            ((float *)wide.data)[t * (E + 1) + E] = -INFINITY;
+        }
+        ath_tensor ids = host(g, ATH_DTYPE_I32, SHAPE(T, K)), w = host(g, ATH_DTYPE_F32, SHAPE(T, K));
+        ATH_REQUIRE_OK(ath_moe_route_ref(&logits, &ids, &w));
+        ath_tensor ld = up(g, &logits), idd = up(g, &ids), wd = up(g, &w);
+        ath_tensor ld2 = up(g, &wide), idd2 = up(g, &ids), wd2 = up(g, &w);
+        ATH_EXPECT_OK(ath_moe_route_gpu(&g->d, &ld, &idd, &wd));
+        ATH_EXPECT_OK(ath_moe_route_gpu(&g->d, &ld2, &idd2, &wd2));
+        ath_tensor ids_a = down(g, &idd), w_a = down(g, &wd), ids_b = down(g, &idd2), w_b = down(g, &wd2);
+        ATH_EXPECT(memcmp(ids_a.data, ids.data, ath_tensor_nbytes(&ids)) == 0);
+        for (int64_t i = 0; i < T * K; i++)
+            ATH_EXPECT(fabsf(((float *)w_a.data)[i] - ((float *)w.data)[i]) <= 1e-6f);
+        ATH_EXPECT(memcmp(ids_a.data, ids_b.data, ath_tensor_nbytes(&ids)) == 0);
+        ATH_EXPECT(memcmp(w_a.data, w_b.data, ath_tensor_nbytes(&w)) == 0);
+    }
+}
+
 ATH_TEST(gpu_moe)
 {
     gpu g;
@@ -455,6 +493,8 @@ ATH_TEST(gpu_moe)
         ATH_EXPECT(memcmp(ids2.data, ids.data, ath_tensor_nbytes(&ids)) == 0);
         for (int64_t i = 0; i < T * K; i++)
             ATH_EXPECT(fabsf(ath_load_f32(w2.data, w2.dtype, i) - ath_load_f32(w.data, w.dtype, i)) <= 4e-3f);
+        if (di == 0)
+            route_wide(t_, &g);
 
         /* experts: even ones on the device, odd ones absent */
         ath_tensor x = rand_t(&g, ATH_DTYPE_BF16, -1, 1, SHAPE(T, H));

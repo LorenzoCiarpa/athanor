@@ -166,6 +166,80 @@ static __global__ void norm_kernel(int kind, const void *x, int xdt, const void 
     }
 }
 
+/* norm_kernel for rows of at most NORM_REG_MAX elements (2026-12-22): the
+ * same sums in the same order (thread t adds the squares of elements t,
+ * t + 128, ... in turn, then k_block_sum) and the same expressions as
+ * norm_one, so the same bits. One kernel per kind, as the warp kernels
+ * (step 10): norm_kernel holds every kind's branches, 6,600 instructions
+ * with the calls of expf and the divisions, more than the instruction
+ * cache holds, and took 8.6 µs on decode's norms of Qwen4's four branches
+ * (4 rows of 2048) between the GEMV kernels. Each thread also loads its
+ * elements, weights and gate at once into registers before it writes. */
+#define NORM_REG_PER 16
+#define NORM_REG_MAX (NORM_REG_PER * NORM_THREADS)
+
+template <int kind>
+static __global__ void __launch_bounds__(NORM_THREADS)
+norm_reg(const void *x, int xdt, const void *z, int zdt, const void *w, int wdt, float w_offset, float eps, void *out,
+         int odt, int64_t rows, int64_t D, int64_t wgroups)
+{
+    __shared__ float scratch[32];
+    const float div = kind == ATH_NORM_L2 ? 1.0f : (float)D;
+    const bool gated = kind == ATH_NORM_RMS_GATED || kind == ATH_NORM_RMS_GATED_SIG;
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
+        const int64_t base = r * D, wbase = (r % wgroups) * D;
+        float v[NORM_REG_PER], wv[NORM_REG_PER], zv[NORM_REG_PER];
+#pragma unroll
+        for (int k = 0; k < NORM_REG_PER; k++) {
+            const int64_t i = threadIdx.x + (int64_t)k * NORM_THREADS;
+            const bool in = i < D;
+            v[k] = in ? k_ld(x, xdt, base + i) : 0.0f;
+            wv[k] = in && kind != ATH_NORM_L2 ? k_ld(w, wdt, wbase + i) : 0.0f;
+            zv[k] = in && gated ? k_ld(z, zdt, base + i) : 0.0f;
+        }
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < NORM_REG_PER; k++)
+            if (threadIdx.x + (int64_t)k * NORM_THREADS < D)
+                ss += v[k] * v[k];
+        ss = k_block_sum(ss, scratch);
+        const float inv = 1.0f / sqrtf(ss / div + eps);
+#pragma unroll
+        for (int k = 0; k < NORM_REG_PER; k++) {
+            const int64_t i = threadIdx.x + (int64_t)k * NORM_THREADS;
+            if (i >= D)
+                continue;
+            float y;
+            if (kind == ATH_NORM_RMS)
+                y = v[k] * inv * (w_offset + wv[k]);                             /* as norm_one */
+            else if (gated) {
+                const float n = k_round(xdt, v[k] * inv);
+                y = wv[k] * n * (kind == ATH_NORM_RMS_GATED ? k_silu(zv[k]) : 1.0f / (1.0f + expf(-zv[k])));
+            } else
+                y = v[k] * inv;
+            k_st(out, odt, base + i, y);
+        }
+    }
+}
+
+static void norm_reg_launch(const ath_device *d, int kind, unsigned blocks, const void *x, int xdt, const void *z,
+                            int zdt, const void *w, int wdt, float w_offset, float eps, void *out, int odt,
+                            int64_t rows, int64_t D, int64_t wgroups)
+{
+    if (kind == ATH_NORM_RMS)
+        norm_reg<ATH_NORM_RMS><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps, out,
+                                                                          odt, rows, D, wgroups);
+    else if (kind == ATH_NORM_RMS_GATED)
+        norm_reg<ATH_NORM_RMS_GATED><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps,
+                                                                                out, odt, rows, D, wgroups);
+    else if (kind == ATH_NORM_RMS_GATED_SIG)
+        norm_reg<ATH_NORM_RMS_GATED_SIG><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset,
+                                                                                    eps, out, odt, rows, D, wgroups);
+    else
+        norm_reg<ATH_NORM_L2><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps, out,
+                                                                         odt, rows, D, wgroups);
+}
+
 /* The warp kernel over rows of x, after x += y where y is given (the
  * fusion of step 10); false where it does not take the shapes. */
 static bool norm_warp_fits(const ath_tensor *x, const ath_tensor *z, const ath_tensor *w, const ath_tensor *y)
@@ -231,6 +305,12 @@ extern "C" ath_status ath_norm_launch(const ath_device *d, ath_norm_kind kind, c
     if (norm_warp_fits(x, z, w, NULL))
         return norm_warp_launch(d, kind, (ath_tensor *)x, z, w, w_offset, eps, out, NULL);   /* x only read */
     const unsigned blocks = (unsigned)(rows < ((int64_t)1 << 20) ? rows : (int64_t)1 << 20);
+    if (D <= NORM_REG_MAX) {
+        norm_reg_launch(d, (int)kind, blocks, x->data, x->dtype, z ? z->data : NULL, z ? z->dtype : ATH_DTYPE_F32,
+                        w ? w->data : NULL, w ? w->dtype : ATH_DTYPE_F32, w_offset, eps, out->data, out->dtype, rows,
+                        D, 1);
+        return ath_gpu_launched("norm_reg");
+    }
     norm_kernel<<<blocks, NORM_THREADS, 0, k_stream(d)>>>((int)kind, x->data, x->dtype, z ? z->data : NULL,
                                                           z ? z->dtype : ATH_DTYPE_F32, w ? w->data : NULL,
                                                           w ? w->dtype : ATH_DTYPE_F32, w_offset, eps, out->data,
@@ -246,6 +326,11 @@ extern "C" ath_status ath_norm_groups_launch(const ath_device *d, const ath_tens
         return ATH_OK;
     ATH_CHECK(ath_gpu_use(d));
     const unsigned blocks = (unsigned)(rows < ((int64_t)1 << 20) ? rows : (int64_t)1 << 20);
+    if (D <= NORM_REG_MAX) {
+        norm_reg_launch(d, ATH_NORM_RMS, blocks, x->data, x->dtype, NULL, ATH_DTYPE_F32, w->data, w->dtype, w_offset,
+                        eps, out->data, out->dtype, rows, D, groups);
+        return ath_gpu_launched("norm_reg");
+    }
     norm_kernel<<<blocks, NORM_THREADS, 0, k_stream(d)>>>((int)ATH_NORM_RMS, x->data, x->dtype, NULL, ATH_DTYPE_F32,
                                                           w->data, w->dtype, w_offset, eps, out->data, out->dtype,
                                                           rows, D, groups);

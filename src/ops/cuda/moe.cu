@@ -84,6 +84,83 @@ static __global__ void route_kernel(const float *logits, int32_t *ids, void *w, 
     }
 }
 
+/* route_kernel for n ≤ 32 PER experts, a multiple of 32 (2026-12-22): the
+ * same expressions and comparisons in the same order, so the same choices
+ * and weights, but lane l computes the probabilities of experts l, l + 32,
+ * ... once and keeps them in registers, with a bit per expert taken. The
+ * plain kernel recomputed every exponential and walked the choices so far
+ * in each of the k rounds: 13.7 µs per token and layer on Qwen4. */
+template <int PER>
+static __global__ void route_reg(const float *logits, int32_t *ids, void *w, int wdt, int64_t T, int64_t n, int k)
+{
+    const int lane = threadIdx.x % ATH_WARP;
+    const int64_t t = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / ATH_WARP;
+    if (t >= T)
+        return;
+    const float *l = logits + t * n;
+    float lv[PER];
+#pragma unroll
+    for (int q = 0; q < PER; q++)
+        lv[q] = q * ATH_WARP < n ? l[lane + q * ATH_WARP] : 0.0f;
+    float mx = -INFINITY;
+#pragma unroll
+    for (int q = 0; q < PER; q++)
+        if (q * ATH_WARP < n)
+            mx = fmaxf(mx, lv[q]);
+    for (int m = ATH_WARP / 2; m > 0; m >>= 1)
+        mx = fmaxf(mx, ath_shfl_xor(mx, m));
+    float sum = 0.0f;
+#pragma unroll
+    for (int q = 0; q < PER; q++)
+        if (q * ATH_WARP < n)
+            sum += expf(lv[q] - mx);
+    sum = k_warp_sum(sum);
+    float pe[PER];
+#pragma unroll
+    for (int q = 0; q < PER; q++)
+        pe[q] = expf(lv[q] - mx) / sum;
+
+    int32_t pick[ATH_MOE_MAX_K];
+    float p[ATH_MOE_MAX_K];
+    uint32_t taken = 0;
+    for (int j = 0; j < k; j++) {
+        float bv = -1.0f;
+        int32_t bi = INT32_MAX;
+#pragma unroll
+        for (int q = 0; q < PER; q++) {
+            const int32_t e = lane + q * ATH_WARP;
+            if (q * ATH_WARP < n && !(taken >> q & 1u) && (pe[q] > bv || (pe[q] == bv && e < bi))) {
+                bv = pe[q];
+                bi = e;
+            }
+        }
+        for (int m = ATH_WARP / 2; m > 0; m >>= 1) {
+            const float ov = ath_shfl_xor(bv, m);
+            const int32_t oi = ath_shfl_xor(bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        pick[j] = bi;
+        p[j] = bv;
+        if (bi != INT32_MAX && bi % ATH_WARP == lane)
+            taken |= 1u << (bi / ATH_WARP);
+    }
+    if (lane != 0)
+        return;
+    float ps = 0.0f;
+    for (int j = 0; j < k; j++)
+        ps += p[j];
+    for (int j = 0; j < k; j++) {
+        int r = 0;
+        for (int i = 0; i < k; i++)
+            r += pick[i] < pick[j];
+        ids[t * k + r] = pick[j];
+        k_st(w, wdt, t * k + r, p[j] / ps);
+    }
+}
+
 extern "C" ath_status ath_moe_route_launch(const ath_device *d, const ath_tensor *logits, ath_tensor *ids,
                                            ath_tensor *w)
 {
@@ -92,6 +169,12 @@ extern "C" ath_status ath_moe_route_launch(const ath_device *d, const ath_tensor
     if (T == 0)
         return ATH_OK;
     ATH_CHECK(ath_gpu_use(d));
+    if (n % ATH_WARP == 0 && n <= 8 * ATH_WARP) {
+        route_reg<8><<<k_blocks(T * ATH_WARP, 128), 128, 0, k_stream(d)>>>((const float *)logits->data,
+                                                                           (int32_t *)ids->data, w->data, w->dtype,
+                                                                           T, n, k);
+        return ath_gpu_launched("route_reg");
+    }
     route_kernel<<<k_blocks(T * ATH_WARP, 128), 128, 0, k_stream(d)>>>((const float *)logits->data,
                                                                        (int32_t *)ids->data, w->data, w->dtype, T, n,
                                                                        k);
