@@ -23,7 +23,12 @@ Within inference, the first five steps run on the CPU only. They produce a slow 
 | Step 12 weights | Q8_0, read from a GGUF file (Unsloth's `Qwen3.6-35B-A3B-Q8_0.gguf` with the MTP layer, the file Strata uses): a GGUF reader for F32, F16, BF16 and Q8_0 in `src/core`, and Q8_0 as the first quantized block format. The other formats (Q1) and GGUF import and export (Q6) stay in phase 2 | decided 2026-11-25, at the start of step 12, at the maintainer's request (`docs/STATUS.md`, step 12 decisions) |
 | Invariant 7 across devices | the CPU and GPU expert paths give the same bits: one canonical arithmetic order for routed experts (AGENTS.md invariant 7, option (b) of the step 7 open question) | decided 2026-11-25, at the start of step 12, at the maintainer's request |
 | Step 14 weights and KV | Qwen3.5-9B from Unsloth's Q8_0 GGUF (its bf16 weights do not fit 16 GB); an int8 KV cache with a scale per token and head, beside bf16 (`docs/STATUS.md`, step 14 decisions); refined after measuring it to a scale per 32 values of a row (a scale per row cost 2.4 times the bf16 noise) | decided 2026-11-26, at the start of step 14, at the maintainer's request; refined the same day |
-| Order after phase 1 | after step 14, before phase 2: a phase of analysis and optimization of everything built, measured against the other engines on this machine (vLLM, Strata, Bonsai and others) until athanor is as fast or faster; then larger models; then streaming weights from disk, with the larger models. Phase 2 (quantization) and the later phases follow | decided 2026-11-26, at the maintainer's request |
+| Order after phase 1 | after step 14, before phase 2: a phase of analysis and optimization of everything built, measured against the other engines on this machine (vLLM, Strata, Bonsai and others) until athanor is as fast or faster; then larger models; then streaming weights from disk, with the larger models. Phase 2 (quantization) and the later phases follow | decided 2026-11-26, at the maintainer's request; amended 2026-12-22: the gpu-only line's steps 15 to 18 come first (Order of the gpu-only line) |
+| Model scope (from step 15) | the GPU line keeps two models: Qwen3.5-0.8B and Qwen4-35B-A3B from its official FP8 checkpoint (`Qwen/Qwen4-35B-A3B-FP8`); Qwen3.5-9B and Qwen3.6-35B-A3B removed from the machine; the ladder of §3 stays as history | decided 2026-12-22, at the maintainer's request |
+| Branches (from step 15) | `main` (steps 1–14; step 14 merged by fast-forward), `gpu-only` (the GPU line's working branch from step 15), `cpu-only` (the end of step C11, the last state of the CPU line: §11); the step branches and the C branches deleted | decided 2026-12-22, at the maintainer's request |
+| Porting from the cpu-only line | by choice, not by merge (48 files changed on both lines since the fork at the end of step 5): Qwen4 (C9, C10), FP8 and mapped files in the core, dense weights in Q8_0 on request (C11.3), the CPU experts at the memory's rate (C11.4) for tiering, speculative decoding without reruns, with chains and a partial-vocabulary guess (C6.5, C7). Not ported: the dense CPU fast paths (C1–C5) and the CPU line's numerics as a whole (§12) | decided 2026-12-22, at the maintainer's request |
+| Canonical order of Qwen4's routed experts (invariant 7) | the cpu-only line's FP8 order (C11: FP8 to bf16 exactly, the bf16 dot product in the pairs of VDPBF16PS, one scale per block of 128), followed by the CPU fast path and emulated by the GPU decode kernel; a prompt that computes every expert on the GPU is free of it (`docs/proposals/optimization-phase.md`, 2.1); step 12's Q8_0 order is unchanged | decided 2026-12-22, at the maintainer's request |
+| Order of the gpu-only line | step 15 (two models), 16 (Qwen4, CPU side), 17 (Qwen4 on the GPU), 18 (speculative decoding on the GPU), then the optimization phase (`docs/proposals/optimization-phase.md`) on the two models | decided 2026-12-22, at the maintainer's request |
 
 ## 2. Assumptions
 
@@ -143,3 +148,34 @@ Gates are measured, not promised; every comparison records the competitor's vers
 1. Second GPU: AMD with more VRAM, or a second NVIDIA.
 2. Primary on-disk format: `.ath` only, or GGUF as an equal citizen.
 3. When Qwen3.8-Flash-Next enters scope.
+4. Qwen4's dense weights on the GPU: bf16 or Q8_0 (`docs/STATUS.md`, Open questions). Proposed 2026-12-22: both by `--weights`, bf16 first, Q8_0 by default once a Q8_0 prompt runs on the tensor cores. To settle before step 17.
+
+## 11. The cpu-only line
+
+Described in §11 of `docs/PLAN.md` on the branch `cpu-only` (steps C1 to C11, 2026-12-16 to 2026-12-19). It forked from `main` at the end of step 5 and will not be merged; §12 lists what the GPU line takes from it.
+
+## 12. The gpu-only line
+
+Decided 2026-12-22, at the maintainer's request. The branch `gpu-only` continues `main` at the end of step 14 with two models, Qwen3.5-0.8B and Qwen4-35B-A3B, and takes from the cpu-only line what serves the GPU. Since they forked, the two lines changed 48 of the same files (`forward.c`, `matmul.c`, `attn.c`, `spec.c`, `bench.c`, `model.h`, `ops.h` among them), and the cpu-only line rewrote parts of step 13 on its own: each piece comes over by hand, with its tests, not by merge.
+
+What comes over, and why:
+
+| From | What | What it gives the GPU line |
+| --- | --- | --- |
+| C9, C10 | Qwen4: FP8 in the core, the family `qwen4`, its contract, golden data layer by layer, tiny checkpoints, chat encoding, its MTP head | the CPU references and tests of invariant 4 for every Qwen4 op; the GPU kernels are what remains |
+| C11.4, C5 | the FP8 experts at the memory's rate (a table per block of scale, prefetch, panels in a mapped file), the pool with fewer wake-ups | MoE decode with tiering: the CPU reads its experts at about 43 GB/s today and the GPU waits for it in every layer (`docs/proposals/optimization-phase.md`, 2.5) |
+| C11.3 | dense weights in Q8_0 on request (`ath_model_quantize`, the KL gate) | on Qwen4, VRAM for experts and half the bytes per decoded token (open decision 4) |
+| C6.5, C7 | speculative decoding without reruns, chains of adaptive length, a guess over part of the vocabulary | +36 % on the CPU line; `src/infer/spec.c` here still reruns and verifies one guess per pass |
+| C11.5, core | the n-gram rows prefetched; files written whole and mapped with page hints | Qwen4's n-gram table (about 20 GB) stays in host memory |
+| bench | `--weights q8_0`, `--cold`, a suite in one session | comparable measurements |
+
+Not ported: the dense CPU fast paths (C1 to C5) and the CPU line's numerics as a whole (C2, C4). Here the CPU runs the references, the tests and the routed experts only; the dense weights never run on it.
+
+| Step | Deliverable | Main files | Gate |
+| --- | --- | --- | --- |
+| 15 | Two models | `docs/`, `tests/` (`test_long`, the 9B's and the 35B's records), module READMEs | `make test` and `make cuda test` (also `DEBUG=1`) green with only Qwen3.5-0.8B and Qwen4-35B-A3B on the machine; every test that read a removed model moved, kept on tiny checkpoints or dropped, each recorded; the long-context gate on Qwen3.5-0.8B |
+| 16 | Qwen4, CPU side | `src/core/{tensor,safetensors,file}.c`, `src/model/model.h`, `src/models/qwen4/`, `tests/golden/dump_qwen4.py`, `tests/tiny_qwen4.h`, `docs/contract/qwen4-35b-a3b.md` | every tensor bound; the ops' references and the forward pass against the golden data (C9's criteria) on this branch; Qwen3.5-0.8B unchanged |
+| 17 | Qwen4 on the GPU | `src/ops/cuda/` (hyper-connections, grouped norms, dilated convolution, n-gram gate, indexer and sparse attention, FP8 experts), `src/models/qwen4/cuda/`, `src/infer/tier.c`, `src/ops/moe_cpu.c` | every kernel against its reference; the FP8 experts the same bits on CPU and GPU; the KL gate; decode and prefill measured against the CPU line (15.4 tokens/s) and step 12 (94 tokens/s on Qwen3.6-35B-A3B); Qwen3.6's MoE path removed from `src/models/qwen35/` |
+| 18 | Speculative decoding on the GPU | `src/infer/spec.c`, the Gated DeltaNet kernels (the states after each token), `src/models/qwen4/` | Qwen4's MTP head on the GPU; no reruns, chains and the partial-vocabulary guess for both models; plain decoding's tokens; tokens/s before and after |
+
+After step 18: the optimization phase of `docs/proposals/optimization-phase.md`, on the two models.
