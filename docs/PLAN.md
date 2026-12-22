@@ -237,3 +237,9 @@ Decisions, 2026-12-22:
 - **Experts stay in MXFP4 everywhere**: files, pinned memory, device slots.
 - **The dense weights.** Those with scales (MXFP8) go to the device as e4m3 with their scales; the bf16 ones (GDP, latent projections, embeddings) stay bf16 until measured.
 - **Text only** at first: the vision tensors are bound as an ignored group, the MTP head too until 19.6.
+
+*Note, 2026-12-23.* 19.2 and 19.3 are done; of 19.0 the contract, the reference in torch and the tiny model (made by `dump_mistral5.py --tiny`, no file of its own); of 19.1 and 19.4 everything that does not need the real checkpoint, which is still downloading. Two decisions differ from the ones above:
+
+- The dense MXFP8 weights are on the device as bf16 values on the e4m3 grid (`ATH_P_E4M3`), or in Q8_0 with `dense_q8`, not as e4m3 bytes: twice the memory, no new matmul. To be weighed in 19.5 against the experts' slots it costs.
+- The tier takes MXFP4 experts already (split, streamed), as the forward pass on a GPU cannot be tested without it. What remains of 19.5: the pages of the checkpoint released while copying, `engine_moe_placement` on the real model, measurements.
+

@@ -350,11 +350,105 @@ ATH_TEST(gpu_mxfp4_matmul)
     gpu_close(&g);
 }
 
+/* A matrix's values, in floats (exact), to be freed. */
+static float *dense(const ath_tensor *w)
+{
+    const int64_t M = w->shape[0], K = w->shape[1];
+    float *d = malloc((size_t)(M * K) * sizeof *d);
+    if (!d)
+        abort();
+    for (int64_t i = 0; i < M * K; i++)
+        d[i] = (float)weight_at(w, i / K, i % K);
+    return d;
+}
+
+/* The relative error allowed to a sum of products in f32, against the sum of
+ * their magnitudes, in whatever order it is made. */
+#define SUM_EPS 0x1p-20
+
+/* How far two correct evaluations of an expert may lie apart, for token t:
+ * bound[H]. No fixed tolerance holds: a sum in another order moves a hidden
+ * value by a few f32 steps, and one that lies between two e4m3 values then
+ * goes to the other, 1/16 of itself away (all of its block does if its
+ * largest value crosses a scale). So: the interval of every hidden value,
+ * what it can round to, and |down| times the widths. */
+static void expert_bound(const ath_tensor *x, int64_t t, const float *up, const float *down, int64_t I, int64_t H,
+                         double *bound)
+{
+    double *xq = malloc((size_t)H * sizeof *xq), *wd = malloc((size_t)I * sizeof *wd), *qm = malloc((size_t)I * sizeof *qm);
+    if (!xq || !wd || !qm)
+        abort();
+    quantize_row(x, t, H, xq);
+    for (int64_t b = 0; b < I; b += 32) {
+        double h[2][32], top[2] = {0, 0};
+        for (int j = 0; j < 32; j++) {
+            double u = 0, a = 0;
+            for (int64_t k = 0; k < H; k++) {
+                const double p = up[(b + j) * H + k] * xq[k];
+                u += p, a += fabs(p);
+            }
+            for (int s = 0; s < 2; s++) {
+                h[s][j] = ath_round_to(ATH_DTYPE_BF16, ath_relu2_tanh((float)(u + (s ? a : -a) * SUM_EPS)));
+                top[s] = fmax(top[s], h[s][j]);
+            }
+        }
+        for (int j = 0; j < 32; j++) {
+            double lo = INFINITY, hi = 0;
+            for (int s = 0; s < 4; s++) {
+                const double sc = top[s & 1] == 0 ? 0 : exp2(ceil(log2(top[s & 1] / 448)));
+                const double q = sc == 0 ? 0 : e4m3_of(h[s >> 1][j] / sc) * sc;
+                lo = fmin(lo, q), hi = fmax(hi, q);
+            }
+            wd[b + j] = hi - lo, qm[b + j] = hi;
+        }
+    }
+    for (int64_t i = 0; i < H; i++) {
+        double e = 0;
+        for (int64_t j = 0; j < I; j++)
+            e += fabs((double)down[i * I + j]) * (wd[j] + 2 * SUM_EPS * qm[j]);
+        bound[i] = e;
+    }
+    free(xq), free(wd), free(qm);
+}
+
 /* The experts wherever they are: on the device, on the CPU, both, in the
  * canonical order: the reference's bits. Then streamed through the ring:
  * the tensor cores within a tolerance of the reference and with the same
  * bits for every placement; and with sizes the tensor cores do not take,
  * the reference's bits again. */
+static bool within_bound(const ath_tensor *got, const ath_tensor *want, const ath_tensor *x, const ath_tensor *ids,
+                         const experts *ex)
+{
+    const int64_t T = want->shape[0], K = want->shape[1], H = want->shape[2], I = ex->up[0].shape[0];
+    double *bound = malloc((size_t)H * sizeof *bound), worst = 0, sum = 0, mag = 0;
+    int64_t differ = 0;
+    if (!bound)
+        abort();
+    for (int32_t e = 0; e < 8; e++) {
+        float *up = NULL, *down = NULL;
+        for (int64_t r = 0; r < T * K; r++) {
+            if (((const int32_t *)ids->data)[r] != e)
+                continue;
+            if (!up)
+                up = dense(&ex->up[e]), down = dense(&ex->down[e]);
+            expert_bound(x, r / K, up, down, I, H, bound);
+            for (int64_t i = 0; i < H; i++) {
+                const double a = ath_load_f32(got->data, got->dtype, r * H + i);
+                const double b = ath_load_f32(want->data, want->dtype, r * H + i);
+                const double d = fabs(a - b), lim = bound[i] + 0x1p-7 * (fabs(b) + bound[i]);   /* and bf16's step */
+                differ += a != b;
+                worst = !(d <= worst * lim) && d > 0 ? d / lim : worst;
+                sum += bound[i], mag += fabs(b);
+            }
+        }
+        free(up), free(down);
+    }
+    free(bound);
+    printf("  tensor cores: worst error %.3f of its bound (the bounds: %.2e of the values' mean); %.4f%% of the "
+           "values differ\n", worst, sum / mag, 100.0 * (double)differ / (double)(T * K * H));
+    return worst <= 1.0;
+}
+
 ATH_TEST(gpu_mxfp4_experts)
 {
     gpu g;
@@ -408,24 +502,10 @@ ATH_TEST(gpu_mxfp4_experts)
                     ATH_EXPECT(same(&got, &want));
                     continue;
                 }
-                double worst = 0, rms = 0;
-                int64_t differ = 0;
-                const int64_t n = T * K * H;
-                for (int64_t i = 0; i < n; i++)
-                    rms += pow(ath_load_f32(want.data, want.dtype, i), 2);
-                rms = sqrt(rms / (double)n);
-                for (int64_t i = 0; i < n; i++) {
-                    const double a = ath_load_f32(got.data, got.dtype, i), b = ath_load_f32(want.data, want.dtype, i);
-                    const double s = fabs(a - b) / (fabs(b) + rms);
-                    differ += a != b;
-                    worst = s > worst || isnan(s) ? s : worst;
-                }
                 if (place == 0) {
-                    printf("  tensor cores: worst %.2e, %.4f%% of the values differ\n", worst,
-                           100.0 * (double)differ / (double)n);
                     first = got;
+                    ATH_EXPECT(within_bound(&got, &want, &x, &ids, &ex));
                 }
-                ATH_EXPECT(worst <= 0x1p-7);              /* one bf16 step */
                 ATH_EXPECT(same(&got, &first));
             }
         }

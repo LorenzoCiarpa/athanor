@@ -25,8 +25,8 @@
  * pass, then added in, 2026-12-22) made the slots worse, as prompts choose
  * other experts than the tokens decoded after them (docs/STATUS.md).
  *
- * Only Q8_0 experts are split between the GPU and the CPU: their two paths
- * share one arithmetic order (src/ops/q8_0.h). Experts in another dtype
+ * Only Q8_0 and MXFP4 experts are split between the GPU and the CPU: their
+ * two paths share one arithmetic order (src/ops/q8_0.h, mxfp4.h). Experts in another dtype
  * must all fit in device memory (ATH_ERR_UNSUPPORTED otherwise).
  *
  * Pipeline code: devices, memory, copies through backend.h, computation
@@ -68,7 +68,9 @@ typedef struct {
     ath_place_opts     o;
     int32_t           n_layers, n_experts, slots;   /* slots per MoE layer                  */
     int64_t           inter, hidden;
-    uint64_t          expert_bytes;                 /* one expert's three matrices, Q8_0     */
+    uint64_t          expert_bytes;                 /* one expert's matrices                 */
+    const int32_t    *nth;                          /* [n_layers]: which MoE layer it is     */
+    int32_t           first;                        /* its first one: 0 gate, or 1 up (MXFP4)  */
     ath_moe_experts  *layers;                       /* [n_layers], for ath_exec.experts      */
     const void      **host_tab;                     /* [n_layers][3 n]                       */
     void            **dev_host;                     /* [n_layers][3 n]: host mirror of dev   */

@@ -71,13 +71,18 @@ const char *ath_role_name(ath_role r);
 #define ATH_P_DRAFT          16u  /* part of the draft head (multi-token prediction, step 13):
                                    * read by ath_model_draft, never by the forward pass; its
                                    * layer params have layers n_layers and on               */
-#define ATH_P_SCALE          32u  /* the scales of an FP8 weight (step 16): bound right after
+#define ATH_P_SCALE          32u  /* the scales of an FP8 or MXFP4 weight (step 16): bound right after
                                    * that weight, with its layer and expert, role other; read
                                    * with the weight, never alone                           */
 #define ATH_P_HOST           64u  /* read in host memory even when the pass runs on a GPU
                                    * (step 16: Qwen4's n-gram tables, 20 GB, whose rows the
                                    * CPU gathers, and the constants checked at load): the
                                    * engine makes no device copy                            */
+#define ATH_P_E4M3          128u  /* a bf16 weight that stands for an MXFP8 one (step 19:
+                                   * Mistral 5): the forward pass reads its values on the
+                                   * e4m3 grid, a power of two per 32 columns
+                                   * (ath_e4m3_quant); the engine puts its copy there. Its
+                                   * scales (ATH_P_SCALE) follow from the values            */
 
 typedef struct {
     ath_tensor  t;        /* contiguous view of checkpoint memory, possibly a slice of a

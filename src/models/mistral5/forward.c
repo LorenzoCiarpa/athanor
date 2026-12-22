@@ -1,0 +1,481 @@
+/* forward.c: the forward pass of Mistral 5 (step 19), on the CPU or on a
+ * GPU, from the ops of src/ops/ (docs/contract/mistral5-nano.md, Op
+ * contract), every op through ath_<op>(dev, ...).
+ *
+ * The residual X is [T, 3 hidden]: three streams, each starting as the
+ * token's embedding. A block reads a mix of them, runs its mixer (Gated
+ * DeltaProduct or sparse attention) and writes the output into each; then
+ * the same around its FFN, if it has one. A MoE's router and routed experts
+ * read the streams before the mixer's write, its shared expert after it.
+ *
+ * MXFP8. The products with a qscale_weight are ath_matmul on bf16 weights
+ * whose values are on the e4m3 grid (the engine puts the device's copies
+ * there, ATH_P_E4M3; the CPU pass quantizes each weight when it reads it),
+ * over activations put on the grid here (ath_e4m3_quant). The cache of keys
+ * and values and the indexer's keys hold such values too.
+ *
+ * Attention sees every token up to itself while they are at most ix_topk,
+ * and past that the ix_topk positions the indexer scores best: the groups
+ * of ath_index_select with one token each.
+ *
+ * The routed experts work on the latent vector. On a GPU they are wherever
+ * the engine put them (ath_exec.experts); on the CPU they run from the
+ * checkpoint's own bytes: the same bits.
+ */
+#include "mistral5.h"
+
+#include <math.h>
+#include <string.h>
+
+/* The epsilon of the L2 norm of queries and keys (contract, GDP) */
+#define L2NORM_EPS 1e-6f
+#define KV_BLOCK 128   /* values per scale in the cache and the indexer */
+
+typedef struct {
+    const ath_model     *m;
+    const ath_m5_model  *q;
+    const ath_m5_config *c;
+    ath_state           *s;
+    ath_arena           *a;
+    ath_pool            *pool;  /* CPU: threads, or NULL              */
+    const ath_device    *dev;   /* NULL: the CPU                      */
+    ath_dev_arena       *da;    /* GPU: working memory                */
+    const ath_exec      *x;
+    ath_dtype            act;
+    int64_t              T, P;  /* tokens in this call, before them   */
+    float                eps;
+    ath_tensor           pos;   /* i32 [T], where the pass runs       */
+} fwd;
+
+/* ---- tensors ------------------------------------------------------------------- */
+
+static ath_tier tier(const fwd *f) { return f->dev ? ATH_TIER_VRAM : ATH_TIER_RAM; }
+
+/* A new contiguous tensor where the pass runs. */
+static ath_status tmp(fwd *f, ath_tensor *t, ath_dtype dt, int32_t ndim, int64_t d0, int64_t d1, int64_t d2)
+{
+    const int64_t shape[3] = {d0, d1, d2};
+    ATH_CHECK(ath_tensor_init(t, dt, ndim, shape, NULL, tier(f)));
+    const size_t bytes = ath_tensor_nbytes(t);
+    t->data = f->dev ? ath_dev_arena_alloc(f->da, bytes ? bytes : 1, 0) : ath_arena_alloc(f->a, bytes ? bytes : 1, 64);
+    return t->data ? ATH_OK : ATH_ERR_NOMEM;
+}
+
+/* The tensor of param p where the pass reads it. */
+static const ath_tensor *W(const fwd *f, const ath_param *p)
+{
+    return f->dev ? &f->x->weights[p - f->m->params] : &p->t;
+}
+
+static ath_status view(const ath_tensor *t, ath_tensor *out, int32_t ndim, int64_t d0, int64_t d1, int64_t d2)
+{
+    const int64_t shape[3] = {d0, d1, d2};
+    return ath_tensor_reshape(t, ndim, shape, out);
+}
+
+/* A tensor over state memory. */
+static ath_status wrap(const fwd *f, ath_tensor *t, ath_dtype dt, void *data, int32_t ndim, int64_t d0, int64_t d1,
+                       int64_t d2)
+{
+    const int64_t shape[3] = {d0, d1, d2};
+    return ath_tensor_init(t, dt, ndim, shape, data, tier(f));
+}
+
+/* ---- matmuls --------------------------------------------------------------------- */
+
+typedef struct {
+    const ath_tensor *src;
+    ath_tensor       *dst;
+    int64_t           block;
+    ath_status        st;
+} grid_job;
+
+static void grid_task(void *ctx, int32_t k, int32_t n)
+{
+    grid_job *j = ctx;
+    const int64_t M = j->src->shape[0], r0 = M * k / n, r1 = M * (k + 1) / n;
+    ath_tensor s, d;
+    if (r1 == r0)
+        return;
+    ath_status st = ath_tensor_slice(j->src, 0, r0, r1 - r0, &s);
+    if (st == ATH_OK)
+        st = ath_tensor_slice(j->dst, 0, r0, r1 - r0, &d);
+    if (st == ATH_OK)
+        st = ath_e4m3_quant_ref(&s, j->block, &d);
+    if (st != ATH_OK)
+        j->st = st;
+}
+
+/* The weight of a matmul as the pass reads it: on the CPU an MXFP8 one is
+ * put on its grid here, in the arena. */
+static ath_status weight(fwd *f, const ath_m5_w *w, ath_tensor *out)
+{
+    *out = *W(f, w->w);
+    if (f->dev || !w->qs)
+        return ATH_OK;
+    ATH_CHECK(tmp(f, out, w->w->t.dtype, 2, w->w->t.shape[0], w->w->t.shape[1], 0));
+    grid_job j = {.src = &w->w->t, .dst = out, .block = f->c->qblock, .st = ATH_OK};
+    if (f->pool)
+        ath_pool_run(f->pool, ath_pool_threads(f->pool), grid_task, &j);
+    else
+        grid_task(&j, 0, 1);
+    return j.st;
+}
+
+static ath_status mm(fwd *f, const ath_tensor *x, const ath_param *w, ath_tensor *out)
+{
+    return ath_matmul(f->dev, f->pool, x, W(f, w), out);
+}
+
+/* A new tensor with x on the grid of MXFP8's activations. */
+static ath_status grid(fwd *f, const ath_tensor *x, ath_tensor *out)
+{
+    ATH_CHECK(tmp(f, out, f->act, 2, x->shape[0], x->shape[1], 0));
+    return ath_e4m3_quant(f->dev, x, f->c->qblock, out);
+}
+
+/* out = w · x for an MXFP8 weight, xq already on the grid. */
+static ath_status mm8(fwd *f, const ath_tensor *xq, const ath_m5_w *w, ath_tensor *out)
+{
+    const ath_arena_pos mark = ath_arena_mark(f->a);
+    ath_tensor g;
+    ATH_CHECK(weight(f, w, &g));
+    ATH_CHECK(ath_matmul(f->dev, f->pool, xq, &g, out));
+    ath_arena_reset(f->a, mark);
+    return ATH_OK;
+}
+
+/* ---- the wide residual -------------------------------------------------------------- */
+
+/* A block's input: the streams mixed by the logits, then the RMSNorm. */
+static ath_status read_norm(fwd *f, const ath_tensor *X, const ath_param *logits, const ath_param *norm, ath_tensor *h)
+{
+    ath_tensor r;
+    ATH_CHECK(tmp(f, &r, f->act, 2, X->shape[0], f->c->hidden, 0));
+    ATH_CHECK(tmp(f, h, f->act, 2, X->shape[0], f->c->hidden, 0));
+    ATH_CHECK(ath_wide_read(f->dev, X, W(f, logits), &r));
+    return ath_rmsnorm(f->dev, &r, W(f, norm), 0.0f, f->eps, h);
+}
+
+static ath_status write_out(fwd *f, const ath_m5_conn *k, const ath_tensor *u, const ath_tensor *v, ath_tensor *X)
+{
+    return ath_wide_write(f->dev, u, v, W(f, k->write), W(f, k->retention), (float)f->c->max_forget, X);
+}
+
+/* ---- Gated DeltaProduct --------------------------------------------------------------- */
+
+static ath_status gdp(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_tensor *y)
+{
+    const ath_m5_config *c = f->c;
+    const int64_t T = f->T, H = c->gdp_heads, J = c->gdp_steps, dk = c->gdp_k_dim, dv = c->gdp_v_dim;
+    const ath_dtype act = f->act;
+    const int64_t dim[3] = {H * dk, H * J * dk, H * J * dv};
+
+    ath_tensor p[3], z, a, b;
+    for (int i = 0; i < 3; i++)
+        ATH_CHECK(tmp(f, &p[i], act, 2, T, dim[i], 0));
+    ATH_CHECK(tmp(f, &z, act, 2, T, H * dv, 0));
+    ATH_CHECK(tmp(f, &a, act, 2, T, H, 0));
+    ATH_CHECK(tmp(f, &b, act, 2, T, H * J, 0));
+    const ath_tensor *pw[] = {W(f, L->gq), W(f, L->gk), W(f, L->gv), W(f, L->g_gate), W(f, L->g_decay), W(f, L->g_beta)};
+    ath_tensor *po[] = {&p[0], &p[1], &p[2], &z, &a, &b};
+    for (int i = 0; i < 6; i += 3)   /* at most ATH_MATMUL_N_MAX at a time */
+        ATH_CHECK(ath_matmul_n(f->dev, f->pool, h, 3, pw + i, po + i));
+
+    /* q, k and v, each through its convolution; their states one after the other */
+    const ath_param *cw[3] = {L->q_conv, L->k_conv, L->v_conv};
+    ath_tensor o3[3];
+    char *st = f->s->buf[L->conv_state];
+    for (int i = 0; i < 3; i++) {
+        ath_tensor cs;
+        ATH_CHECK(wrap(f, &cs, act, st, 2, c->gdp_conv - 1, dim[i], 0));
+        ATH_CHECK(tmp(f, &o3[i], act, 2, T, dim[i], 0));
+        ATH_CHECK(ath_conv(f->dev, &p[i], W(f, cw[i]), &cs, ATH_ACT_SILU, &o3[i]));
+        st += ath_tensor_nbytes(&cs);
+    }
+
+    ath_tensor q, k, v, g, beta, rec, o, o_flat, og, on;
+    ATH_CHECK(view(&o3[0], &q, 3, T, H, dk));
+    ATH_CHECK(view(&o3[1], &k, 3, T, H * J, dk));
+    ATH_CHECK(view(&o3[2], &v, 3, T, H * J, dv));
+    ATH_CHECK(tmp(f, &g, ATH_DTYPE_F32, 2, T, H, 0));
+    ATH_CHECK(tmp(f, &beta, ATH_DTYPE_F32, 2, T, H * J, 0));   /* f32: bf16 would round β near 1 to 1 */
+    ATH_CHECK(ath_gdn_gates(f->dev, &a, &b, W(f, L->a_log), false, W(f, L->dt_bias), &g, &beta));
+    ATH_CHECK(wrap(f, &rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, H, dk, dv));
+    ATH_CHECK(tmp(f, &o, act, 3, T, H, dv));
+    ATH_CHECK(ath_gdn(f->dev, &q, &k, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), L2NORM_EPS, false, &rec, f->da,
+                      &o));
+
+    ATH_CHECK(view(&o, &o_flat, 2, T, H * dv, 0));
+    ATH_CHECK(tmp(f, &og, act, 2, T, H * dv, 0));
+    ATH_CHECK(ath_swiglu(f->dev, &z, &o_flat, &og));             /* silu(gate) · o */
+    ATH_CHECK(tmp(f, &on, act, 2, T, H * dv, 0));
+    ATH_CHECK(ath_rmsnorm_groups(f->dev, &og, W(f, L->o_norm), H, 0.0f, f->eps, &on));
+    return mm(f, &on, L->g_out, y);
+}
+
+/* ---- sparse attention -------------------------------------------------------------------- */
+
+/* Rows [i0, i0 + n) of the queries over the positions the indexer picks. */
+static ath_status sparse_rows(fwd *f, const ath_tensor *qi, const ath_tensor *wi, const ath_tensor *keys,
+                              const ath_tensor *q, const ath_tensor *kc, const ath_tensor *vc, int64_t i0, float scale,
+                              ath_tensor *o)
+{
+    const int64_t n = f->T - i0, K = f->c->ix_topk;
+    ath_tensor qis, wis, ps, qs, os, idx, last;
+    ATH_CHECK(ath_tensor_slice(qi, 0, i0, n, &qis));
+    ATH_CHECK(ath_tensor_slice(wi, 0, i0, n, &wis));
+    ATH_CHECK(ath_tensor_slice(&f->pos, 0, i0, n, &ps));
+    ATH_CHECK(ath_tensor_slice(q, 0, i0, n, &qs));
+    ATH_CHECK(ath_tensor_slice(o, 0, i0, n, &os));
+    ATH_CHECK(tmp(f, &idx, ATH_DTYPE_I32, 2, n, K, 0));
+    ATH_CHECK(tmp(f, &last, ATH_DTYPE_I32, 1, n, 0, 0));
+    ATH_CHECK(ath_index_select(f->dev, &qis, &wis, keys, &ps, 1, K, f->a, f->da, &idx, &last));
+    return ath_attn_idx(f->dev, &qs, kc, vc, &idx, &last, scale, f->da, &os);
+}
+
+static ath_status attention(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_tensor *y)
+{
+    const ath_m5_config *c = f->c;
+    const int64_t T = f->T, cap = f->s->capacity, nh = c->n_heads, hd = c->head_dim, ih = c->ix_heads, D = c->ix_dim;
+    const ath_dtype act = f->act;
+    if (f->s->kv != act) {
+        ath_log(ATH_LOG_ERROR, "mistral5: the KV cache in %s: only in the activation dtype",
+                ath_dtype_name(f->s->kv));
+        return ATH_ERR_UNSUPPORTED;
+    }
+    ath_tensor hq, qf, kf, vf, q, k3, v3, kc, vc;
+    ATH_CHECK(grid(f, h, &hq));
+    ATH_CHECK(tmp(f, &qf, act, 2, T, nh * hd, 0));
+    ATH_CHECK(tmp(f, &kf, act, 2, T, hd, 0));
+    ATH_CHECK(tmp(f, &vf, act, 2, T, hd, 0));
+    ATH_CHECK(mm8(f, &hq, &L->q, &qf));
+    ATH_CHECK(mm8(f, &hq, &L->k, &kf));
+    ATH_CHECK(mm8(f, &hq, &L->v, &vf));
+    ATH_CHECK(ath_e4m3_quant(f->dev, &kf, KV_BLOCK, &kf));
+    ATH_CHECK(ath_e4m3_quant(f->dev, &vf, KV_BLOCK, &vf));
+    char *kv = f->s->buf[L->kv];
+    ATH_CHECK(wrap(f, &kc, act, kv, 3, cap, 1, hd));
+    ATH_CHECK(wrap(f, &vc, act, kv + ath_tensor_nbytes(&kc), 3, cap, 1, hd));
+    ATH_CHECK(view(&kf, &k3, 3, T, 1, hd));
+    ATH_CHECK(view(&vf, &v3, 3, T, 1, hd));
+    ATH_CHECK(ath_scatter_rows(f->dev, &k3, &f->pos, &kc));
+    ATH_CHECK(ath_scatter_rows(f->dev, &v3, &f->pos, &vc));
+
+    /* the indexer's key of every token, kept from the first one on */
+    ath_tensor ik, kn, keys;
+    ATH_CHECK(tmp(f, &ik, act, 2, T, D, 0));
+    ATH_CHECK(tmp(f, &kn, act, 2, T, D, 0));
+    ATH_CHECK(mm(f, h, L->ix_k, &ik));
+    ATH_CHECK(ath_layernorm(f->dev, &ik, W(f, L->ix_k_norm), W(f, L->ix_k_bias), (float)c->ix_eps, &kn));
+    ATH_CHECK(ath_e4m3_quant(f->dev, &kn, KV_BLOCK, &kn));
+    ATH_CHECK(wrap(f, &keys, act, f->s->buf[L->ix_keys], 2, cap, D, 0));
+    ATH_CHECK(ath_scatter_rows(f->dev, &kn, &f->pos, &keys));
+
+    /* the first Td queries see at most ix_topk tokens: all of them */
+    int64_t Td = c->ix_topk - f->P;
+    Td = Td < 0 ? 0 : Td > T ? T : Td;
+    const float scale = (float)(1.0 / sqrt((double)hd));
+    ath_tensor o, o_flat, oq;
+    ATH_CHECK(view(&qf, &q, 3, T, nh, hd));
+    ATH_CHECK(tmp(f, &o, act, 3, T, nh, hd));
+    if (Td > 0) {
+        ath_tensor qd, od, pd;
+        ATH_CHECK(ath_tensor_slice(&q, 0, 0, Td, &qd));
+        ATH_CHECK(ath_tensor_slice(&o, 0, 0, Td, &od));
+        ATH_CHECK(ath_tensor_slice(&f->pos, 0, 0, Td, &pd));
+        ATH_CHECK(ath_attn(f->dev, &qd, &kc, &vc, &pd, scale, f->da, &od));
+    }
+    if (Td < T) {
+        ath_tensor qn, qnq, qif, qi, wi;
+        ATH_CHECK(tmp(f, &qn, act, 2, T, c->hidden, 0));
+        ATH_CHECK(ath_layernorm(f->dev, h, W(f, L->ix_q_norm), W(f, L->ix_q_bias), (float)c->ix_eps, &qn));
+        ATH_CHECK(grid(f, &qn, &qnq));
+        ATH_CHECK(tmp(f, &qif, act, 2, T, ih * D, 0));
+        ATH_CHECK(mm8(f, &qnq, &L->ix_q, &qif));
+        ATH_CHECK(ath_e4m3_quant(f->dev, &qif, KV_BLOCK, &qif));
+        ATH_CHECK(view(&qif, &qi, 3, T, ih, D));
+        ATH_CHECK(tmp(f, &wi, act, 2, T, ih, 0));
+        ATH_CHECK(mm(f, h, L->ix_w, &wi));
+        ATH_CHECK(sparse_rows(f, &qi, &wi, &keys, &q, &kc, &vc, Td, scale, &o));
+    }
+    ATH_CHECK(view(&o, &o_flat, 2, T, nh * hd, 0));
+    ATH_CHECK(grid(f, &o_flat, &oq));
+    return mm8(f, &oq, &L->o, y);
+}
+
+/* ---- FFNs --------------------------------------------------------------------------------- */
+
+/* w2 · act(w1 · f): the dense FFN and the shared expert. */
+static ath_status mlp(fwd *f, const ath_m5_layer *L, const ath_tensor *x, ath_tensor *y)
+{
+    ath_tensor xq, u, uq;
+    ATH_CHECK(grid(f, x, &xq));
+    ATH_CHECK(tmp(f, &u, f->act, 2, f->T, L->w1.w->t.shape[0], 0));
+    ATH_CHECK(mm8(f, &xq, &L->w1, &u));
+    ATH_CHECK(ath_act_scaled(f->dev, &u, ATH_ACT_RELU2, 1.0f, 1.0f, &u));
+    ATH_CHECK(grid(f, &u, &uq));
+    return mm8(f, &uq, &L->w2, y);
+}
+
+/* The CPU's table of a block's experts: the checkpoint's bytes, a matrix's
+ * nibbles and then its scales (weights.c checks that they are together). */
+static ath_status cpu_experts(fwd *f, const ath_m5_layer *L, ath_moe_experts *ex)
+{
+    const int64_t E = f->c->n_experts;
+    const void **tab = ath_arena_zalloc(f->a, (size_t)(3 * E) * sizeof *tab, _Alignof(void *));
+    uint8_t *away = ath_arena_zalloc(f->a, (size_t)E, 1);
+    if (!tab || !away)
+        return ATH_ERR_NOMEM;
+    for (int64_t e = 0; e < E; e++) {
+        tab[E + e] = L->ex_w1[e].w->t.data;
+        tab[2 * E + e] = L->ex_w2[e].w->t.data;
+    }
+    *ex = (ath_moe_experts){.n_experts = E, .inter = f->c->expert_inter, .hidden = f->c->latent,
+                            .dev_dtype = ATH_DTYPE_MXFP4, .host_dtype = ATH_DTYPE_MXFP4, .host_tab = tab,
+                            .on_dev = away};
+    return ATH_OK;
+}
+
+/* The routed experts' part of a MoE, from c, the streams before the mixer. */
+static ath_status routed(fwd *f, int32_t l, const ath_m5_layer *L, const ath_tensor *x, ath_tensor *out)
+{
+    const ath_m5_config *c = f->c;
+    const int64_t T = f->T, Z = c->latent, k = c->n_active;
+    const ath_dtype act = f->act;
+    ath_tensor logits, z, ids, w, y, s, sn;
+    ATH_CHECK(tmp(f, &logits, act, 2, T, c->n_experts, 0));
+    ATH_CHECK(tmp(f, &z, act, 2, T, Z, 0));
+    const ath_tensor *pw[] = {W(f, L->router), W(f, L->down)};
+    ath_tensor *po[] = {&logits, &z};
+    ATH_CHECK(ath_matmul_n(f->dev, f->pool, x, 2, pw, po));
+    ATH_CHECK(tmp(f, &ids, ATH_DTYPE_I32, 2, T, k, 0));
+    ATH_CHECK(tmp(f, &w, ATH_DTYPE_F32, 2, T, k, 0));
+    ATH_CHECK(ath_moe_route_sigmoid(f->dev, &logits, W(f, L->router_bias), (float)c->routed_scale, &ids, &w));
+
+    ATH_CHECK(tmp(f, &y, act, 3, T, k, Z));
+    ATH_CHECK(tmp(f, &s, act, 2, T, Z, 0));
+    if (f->dev) {
+        const ath_moe_experts *ex = f->x->experts ? &f->x->experts[l] : NULL;
+        if (!ex || !ex->dev_tab || !f->x->moe_ws) {
+            ath_log(ATH_LOG_ERROR, "mistral5: a MoE layer on a GPU needs the engine's experts (ath_exec.experts)");
+            return ATH_ERR_UNSUPPORTED;
+        }
+        ath_tensor hb;
+        ATH_CHECK(tmp(f, &hb, act, 3, T, k, c->expert_inter));
+        ATH_CHECK(ath_moe_experts_split(f->dev, &z, &ids, ex, f->x->moe_ws, &hb, &y));
+        ATH_CHECK(ath_moe_combine_gpu(f->dev, &y, &w, NULL, NULL, &s));
+    } else {
+        ath_moe_experts ex;
+        ATH_CHECK(cpu_experts(f, L, &ex));
+        ATH_CHECK(ath_moe_experts_cpu(&z, &ids, &ex, &y, f->pool, f->a));
+        ATH_CHECK(ath_moe_combine_ref(&y, &w, NULL, NULL, &s));
+    }
+    ATH_CHECK(tmp(f, &sn, act, 2, T, Z, 0));
+    ATH_CHECK(ath_rmsnorm(f->dev, &s, W(f, L->latent_norm), 0.0f, f->eps, &sn));
+    return mm(f, &sn, L->up, out);
+}
+
+/* ---- the pass -------------------------------------------------------------------------------- */
+
+static ath_status block(fwd *f, int32_t l, ath_tensor *X)
+{
+    const ath_m5_layer *L = &f->q->layer[l];
+    const ath_m5_block *B = &f->c->block[l];
+    ath_tensor h, c, y, u, r;
+    ATH_CHECK(read_norm(f, X, L->mix_conn.read, L->mix_norm, &h));
+    if (B->ffn == ATH_M5_MOE)
+        ATH_CHECK(read_norm(f, X, L->moe_read, L->moe_norm, &c));
+    ATH_CHECK(tmp(f, &y, f->act, 2, f->T, f->c->hidden, 0));
+    ATH_CHECK(B->mixer == ATH_M5_GDP ? gdp(f, L, &h, &y) : attention(f, L, &h, &y));
+    ATH_CHECK(write_out(f, &L->mix_conn, &y, NULL, X));
+    if (B->ffn == ATH_M5_NO_FFN)
+        return ATH_OK;
+    ATH_CHECK(read_norm(f, X, L->ffn_conn.read, L->ffn_norm, &h));
+    ATH_CHECK(tmp(f, &u, f->act, 2, f->T, f->c->hidden, 0));
+    ATH_CHECK(mlp(f, L, &h, &u));
+    if (B->ffn == ATH_M5_DENSE)
+        return write_out(f, &L->ffn_conn, &u, NULL, X);
+    ATH_CHECK(tmp(f, &r, f->act, 2, f->T, f->c->hidden, 0));
+    ATH_CHECK(routed(f, l, L, &c, &r));
+    return write_out(f, &L->ffn_conn, &u, &r, X);
+}
+
+ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h, ath_arena *scratch,
+                          const ath_exec *x)
+{
+    const ath_m5_model *q = m->family_data;
+    fwd f = {.m = m, .q = q, .c = &q->c, .s = s, .a = scratch, .pool = x->pool, .dev = x->dev, .da = x->scratch,
+             .x = x, .act = s->act, .T = b->n_tokens, .P = s->n_past, .eps = (float)q->c.norm_eps};
+    const int64_t T = f.T, H = f.c->hidden, S = ATH_M5_STREAMS;
+    const bool on_dev = b->flags & ATH_BATCH_DEVICE;
+    if (b->hidden) {
+        ath_log(ATH_LOG_ERROR, "mistral5: no draft head yet (step 19.6): no hidden rows");
+        return ATH_ERR_UNSUPPORTED;
+    }
+
+    /* token ids and positions: given in device memory with a device batch;
+     * otherwise on the host and, on a GPU, copied over */
+    ath_tensor ids, e, X;
+    const int64_t one[1] = {T};
+    if (on_dev) {
+        ATH_CHECK(ath_tensor_init(&ids, ATH_DTYPE_I32, 1, one, (void *)b->tokens, ATH_TIER_VRAM));
+        ATH_CHECK(ath_tensor_init(&f.pos, ATH_DTYPE_I32, 1, one, (void *)b->pos, ATH_TIER_VRAM));
+    } else {
+        int32_t *p = ath_arena_alloc(scratch, (size_t)T * sizeof *p, 64);
+        if (!p)
+            return ATH_ERR_NOMEM;
+        for (int64_t i = 0; i < T; i++)
+            p[i] = (int32_t)(f.P + i);
+        if (f.dev) {
+            ATH_CHECK(tmp(&f, &ids, ATH_DTYPE_I32, 1, T, 0, 0));
+            ATH_CHECK(tmp(&f, &f.pos, ATH_DTYPE_I32, 1, T, 0, 0));
+            ATH_CHECK(ath_copy(f.dev, ids.data, b->tokens, (size_t)T * sizeof(int32_t), ATH_STREAM_COMPUTE));
+            ATH_CHECK(ath_copy(f.dev, f.pos.data, p, (size_t)T * sizeof(int32_t), ATH_STREAM_COMPUTE));
+        } else {
+            ATH_CHECK(ath_tensor_init(&ids, ATH_DTYPE_I32, 1, one, (void *)b->tokens, ATH_TIER_RAM));
+            ATH_CHECK(ath_tensor_init(&f.pos, ATH_DTYPE_I32, 1, one, p, ATH_TIER_RAM));
+        }
+    }
+
+    /* the embedding into every stream */
+    ATH_CHECK(tmp(&f, &e, f.act, 2, T, H, 0));
+    ATH_CHECK(ath_embed(f.dev, W(&f, q->embed), &ids, &e));
+    ATH_CHECK(tmp(&f, &X, f.act, 2, T, S * H, 0));
+    const size_t row = (size_t)H * ath_dtype_size(f.act);
+    for (int64_t i = 0; i < S; i++) {
+        char *dst = (char *)X.data + (size_t)i * row;
+        if (f.dev)
+            ATH_CHECK(ath_copy_2d(f.dev, dst, (size_t)S * row, e.data, row, row, (size_t)T, ATH_STREAM_COMPUTE));
+        for (int64_t t = 0; !f.dev && t < T; t++)
+            memcpy(dst + (size_t)(t * S) * row, (const char *)e.data + (size_t)t * row, row);
+    }
+
+    for (int32_t l = 0; l < f.c->n_blocks; l++) {
+        if (h && h->on_residual)
+            h->on_residual(h->u, l, &X);
+        const ath_arena_pos mark = ath_arena_mark(scratch);
+        const ath_dev_arena_pos dmark = f.dev ? ath_dev_arena_mark(f.da) : (ath_dev_arena_pos){0};
+        const ath_status st = block(&f, l, &X);
+        if (f.dev)
+            ath_dev_arena_reset(f.da, dmark);   /* the next block's work comes after on the stream */
+        ath_arena_reset(scratch, mark);
+        ATH_CHECK(st);
+    }
+    if (h && h->on_residual)
+        h->on_residual(h->u, f.c->n_blocks, &X);
+    if (!b->logits)
+        return ATH_OK;
+
+    ath_tensor rows = X, out, logits = *b->logits;
+    if (b->logits->shape[0] == 1)
+        ATH_CHECK(ath_tensor_slice(&X, 0, T - 1, 1, &rows));
+    ATH_CHECK(read_norm(&f, &rows, q->final_read, q->final_norm, &out));
+    if (f.dev && !on_dev)
+        ATH_CHECK(tmp(&f, &logits, ATH_DTYPE_F32, 2, out.shape[0], m->vocab_size, 0));
+    ATH_CHECK(mm(&f, &out, q->head, &logits));
+    if (!f.dev || on_dev)
+        return ATH_OK;
+    ATH_CHECK(ath_copy(f.dev, b->logits->data, logits.data, ath_tensor_nbytes(&logits), ATH_STREAM_COMPUTE));
+    return ath_stream_sync(f.dev, ATH_STREAM_COMPUTE);
+}

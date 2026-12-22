@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#define ATH_ENGINE_E4M3_BLOCK 32   /* columns per scale of an MXFP8 weight (ATH_P_E4M3) */
+
 bool ath_engine_dense_q8(const ath_param *p)
 {
     const ath_role r = p->role;
@@ -26,10 +28,11 @@ bool ath_engine_dense_q8(const ath_param *p)
 }
 
 /* Params the engine copies: not ignored, not read in host memory, not the
+ * scales of a weight (which has them in its values: ATH_P_E4M3), not the
  * draft head's unless asked, not a routed expert's (the tier's). */
 static bool copied(const ath_model *m, const ath_param *p, const ath_place_opts *tier)
 {
-    if ((p->flags & (ATH_P_UNUSED | ATH_P_HOST)) || ((p->flags & ATH_P_DRAFT) && !(tier && tier->draft)))
+    if ((p->flags & (ATH_P_UNUSED | ATH_P_HOST | ATH_P_SCALE)) || ((p->flags & ATH_P_DRAFT) && !(tier && tier->draft)))
         return false;
     return !(m->n_experts > 0 && (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT || p->expert >= 0));
 }
@@ -59,6 +62,7 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
      * end of each block went unused, 0.8 GiB for Qwen3.5-9B (step 14) */
     size_t total = 0;
     size_t q8_max = 0;   /* the largest param quantized on the way */
+    size_t e4_max = 0;   /* and the largest of those put on the e4m3 grid before */
     for (uint32_t i = 0; i < m->n_params; i++) {
         const ath_param *p = &m->params[i];
         if (!copied(m, p, tier))
@@ -67,6 +71,8 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
         total += (b ? b : 1) + ATH_DEV_ALIGN;
         if (b != ath_tensor_nbytes(&p->t) && b > q8_max)
             q8_max = b;
+        if (b != ath_tensor_nbytes(&p->t) && (p->flags & ATH_P_E4M3) && ath_tensor_nbytes(&p->t) > e4_max)
+            e4_max = ath_tensor_nbytes(&p->t);
     }
     ath_dev_arena_init(&e->weights_mem, &e->dev, a, total ? total : 1);
     ath_dev_arena_init(&e->state_mem, &e->dev, a, 0);
@@ -82,10 +88,11 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
     ath_arena_init(&qa, 0);
     ath_pool qpool;
     bool qpool_up = false;
-    void *qbuf = NULL;
+    void *qbuf = NULL, *ebuf = NULL;
     if (st == ATH_OK && q8_max) {
         qbuf = ath_arena_alloc(&qa, q8_max, 64);
-        st = qbuf ? ath_pool_init(&qpool, ath_pool_default_threads(), &qa) : ATH_ERR_NOMEM;
+        ebuf = ath_arena_alloc(&qa, e4_max ? e4_max : 1, 64);
+        st = qbuf && ebuf ? ath_pool_init(&qpool, ath_pool_default_threads(), &qa) : ATH_ERR_NOMEM;
         qpool_up = st == ATH_OK;
     }
     for (uint32_t i = 0; st == ATH_OK && i < m->n_params; i++) {
@@ -111,10 +118,14 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
         }
         const void *src = p->t.data;
         if (q8) {
-            ath_tensor q;
+            ath_tensor q, v = p->t;
             st = ath_tensor_init(&q, ATH_DTYPE_Q8_0, 2, p->t.shape, qbuf, ATH_TIER_RAM);
+            if (st == ATH_OK && (p->flags & ATH_P_E4M3)) {
+                v.data = ebuf;
+                st = ath_e4m3_quant_ref(&p->t, ATH_ENGINE_E4M3_BLOCK, &v);
+            }
             if (st == ATH_OK)
-                st = ath_q8_0_quantize(&p->t, &q, &qpool);
+                st = ath_q8_0_quantize(&v, &q, &qpool);
             if (st != ATH_OK)
                 break;
             t->dtype = ATH_DTYPE_Q8_0;
@@ -127,6 +138,9 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
     }
     if (st == ATH_OK)
         st = ath_stream_sync(&e->dev, ATH_STREAM_H2D);
+    for (uint32_t i = 0; st == ATH_OK && i < m->n_params; i++)   /* MXFP8 weights, in place on the device */
+        if ((m->params[i].flags & ATH_P_E4M3) && e->weights[i].data && e->weights[i].dtype != ATH_DTYPE_Q8_0)
+            st = ath_e4m3_quant_gpu(&e->dev, &e->weights[i], ATH_ENGINE_E4M3_BLOCK, &e->weights[i]);
     if (qpool_up)
         ath_pool_free(&qpool);
     ath_arena_free(&qa);

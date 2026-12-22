@@ -25,7 +25,7 @@ wrongly does not predict prose.
 write tests/golden/data/mistral5-nano/{golden.safetensors,manifest.json} and
 tests/golden/data/tiny-mistral5/{model/,golden.safetensors,manifest.json}.
 Per prompt <p>: <p>.tokens, <p>.calls (the sizes of the calls: the prompt,
-then one token at a time), <p>.logits (bf16), <p>.logits32 [T, vocab]; for
+then one token at a time), <p>.logits (the bf16 run, kept in f32), <p>.logits32 [T, vocab]; for
 the prompt named by `residual` in the manifest also <p>.residual32
 [blocks + 1, T, 3 hidden], the streams entering every block and the readout.
 """
@@ -448,7 +448,7 @@ def main():
         l32, l16, lnq = (logits[(r, n)] for r in ("f32", "bf16", "noq"))
         tensors[f"{n}.tokens"] = torch.tensor(ids, dtype=torch.int32)
         tensors[f"{n}.calls"] = torch.tensor([len(ids) - DECODE] + [1] * DECODE, dtype=torch.int32)
-        tensors[f"{n}.logits"] = l16.to(torch.bfloat16)
+        tensors[f"{n}.logits"] = l16
         tensors[f"{n}.logits32"] = l32
         nll = torch.nn.functional.cross_entropy(l32[:-1], torch.tensor(ids[1:])).item()
         k16, knq = kl(l32, l16), kl(l32, lnq)

@@ -18,6 +18,12 @@
  * dequantized to bf16 instead (ath_fp8_dequant_ref, the CPU forward pass's
  * values) and, as bf16 experts, must all fit in device memory.
  *
+ * MXFP4 experts (step 19: Mistral 5's, U8 nibbles with a scale byte per 32
+ * columns, bound before its scales) have two matrices, up and down, and keep
+ * their bytes: a matrix's nibbles, then its scales (ATH_DTYPE_MXFP4). They
+ * share one arithmetic order on both sides too, so they are split like
+ * Q8_0's. The tables keep three rows of pointers, the gates' unused.
+ *
  * A move in flight (2026-12-22): the new expert already holds the slot
  * (slot_of, in_slot) but is not yet on the device (on_dev 0, no address in
  * the tables); the expert it replaced is away from then on. The copies of
@@ -76,6 +82,12 @@ static ath_status fp8_scale(const ath_model *m, const ath_param *p, const ath_te
 static ath_status copy_matrix(const ath_model *m, const ath_param *p, ath_dtype lay, void *q8, void *dst)
 {
     const ath_dtype dt = p->t.dtype;
+    if (lay == ATH_DTYPE_MXFP4) {
+        const size_t w = ath_tensor_nbytes(&p->t);
+        memcpy(dst, p->t.data, w);
+        memcpy((char *)dst + w, p[1].t.data, ath_tensor_nbytes(&p[1].t));
+        return ATH_OK;
+    }
     if (dt != ATH_DTYPE_Q8_0 && dt != ATH_DTYPE_F8_E4M3) {
         memcpy(dst, p->t.data, ath_tensor_nbytes(&p->t));
         return ATH_OK;
@@ -104,10 +116,12 @@ static void fill_task(void *ctx, int32_t k, int32_t n)
     ath_placement *t = j->t;
     const int64_t E = t->n_experts;
     for (int32_t l = (int32_t)((int64_t)t->n_layers * k / n); l < (int32_t)((int64_t)t->n_layers * (k + 1) / n); l++) {
-        if (!j->p[(size_t)l * 3 * E])
+        if (!j->p[((size_t)l * 3 + 1) * E])
             continue;
-        for (int64_t i = 0; i < 3 * E; i++) {
-            void *dst = (char *)t->host_mem + ((size_t)l * 3 * E + i) * j->mb;
+        for (int64_t i = t->first * E; i < 3 * E; i++) {
+            /* three matrices by kind; two (MXFP4) by expert, so that one is one copy */
+            const size_t at = t->first ? (size_t)(i % E) * 2 + (size_t)(i / E - 1) : (size_t)i;
+            void *dst = (char *)t->host_mem + ((size_t)t->nth[l] * (size_t)(3 - t->first) * E + at) * j->mb;
             void *q8 = j->q8 ? (char *)j->q8 + (size_t)k * j->q8b : NULL;
             ath_status s = copy_matrix(t->m, j->p[(size_t)l * 3 * E + i], j->lay, q8, dst);
             if (s != ATH_OK)
@@ -120,7 +134,7 @@ static void fill_task(void *ctx, int32_t k, int32_t n)
 /* Device address of matrix m of the expert in slot s of layer l. */
 static void *slot_addr(const ath_placement *t, int32_t l, int32_t s, int m, size_t mb)
 {
-    return (char *)t->slot_mem + (((size_t)l * t->slots + s) * 3 + m) * mb;
+    return (char *)t->slot_mem + (((size_t)t->nth[l] * t->slots + s) * (size_t)(3 - t->first) + (size_t)(m - t->first)) * mb;
 }
 
 ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device *d, const ath_place_opts *opts,
@@ -152,8 +166,10 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
      * order, gate, up and down (model.h, ath_exec.experts) */
     const ath_param **p = ath_arena_zalloc(a, (size_t)(L * 3 * E) * sizeof *p, _Alignof(const ath_param *));
     int8_t *seen = ath_arena_zalloc(a, (size_t)(L * E) + 1, 1);
-    if (!p || !seen)
+    int32_t *nth = ath_arena_zalloc(a, (size_t)L * sizeof *nth + 1, _Alignof(int32_t));
+    if (!p || !seen || !nth)
         return ATH_ERR_NOMEM;
+    t->nth = nth;
     ath_dtype dt = ATH_DTYPE_COUNT;
     for (uint32_t i = 0; i < m->n_params; i++) {
         const ath_param *q = &m->params[i];
@@ -166,6 +182,16 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
             return ATH_ERR_INVALID_ARG;
         }
         int8_t *k = &seen[q->layer * E + q->expert];
+        if (q->t.dtype == ATH_DTYPE_U8 && *k == 0) {
+            *k = 1;   /* MXFP4: no gate */
+            t->first = 1;
+        }
+        if (q->t.dtype == ATH_DTYPE_U8 && (i + 1 >= m->n_params || !(q[1].flags & ATH_P_SCALE) ||
+                                           q[1].expert != q->expert || q[1].t.dtype != ATH_DTYPE_U8 ||
+                                           ath_tensor_nbytes(&q[1].t) * 16 != ath_tensor_nbytes(&q->t))) {
+            ath_log(ATH_LOG_ERROR, "tier: %s is not an MXFP4 weight followed by its scales", q->name);
+            return ATH_ERR_FORMAT;
+        }
         if (*k >= 3 || (*k < 2) != (q->role == ATH_ROLE_EXPERT_IN) || (dt != ATH_DTYPE_COUNT && q->t.dtype != dt)) {
             ath_log(ATH_LOG_ERROR, "tier: expert %d of layer %d is not gate, up, down in one dtype", q->expert, q->layer);
             return ATH_ERR_INVALID_ARG;
@@ -176,12 +202,12 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     }
     int32_t moe_layers = 0;
     for (int64_t l = 0; l < L; l++) {
-        const ath_param *g = p[(size_t)l * 3 * E];
+        const ath_param *g = p[((size_t)l * 3 + 1) * E];   /* the first expert's up */
         if (!g)
             continue;
-        moe_layers++;
+        nth[l] = moe_layers++;
         t->inter = g->t.shape[0];
-        t->hidden = g->t.shape[1];
+        t->hidden = g->t.shape[1] * (dt == ATH_DTYPE_U8 ? 2 : 1);
         for (int64_t e = 0; e < E; e++)
             if (seen[l * E + e] != 3) {
                 ath_log(ATH_LOG_ERROR, "tier: layer %lld lacks expert %lld", (long long)l, (long long)e);
@@ -195,7 +221,9 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
      * as they are */
     const bool whole = t->inter % ATH_Q8_0_R16_BLOCK == 0 && t->hidden % ATH_Q8_0_R16_BLOCK == 0;
     const bool q8 = dt == ATH_DTYPE_Q8_0 || (dt == ATH_DTYPE_F8_E4M3 && whole);
-    const ath_dtype lay = q8 ? ATH_DTYPE_Q8_0_R16 : dt == ATH_DTYPE_F8_E4M3 ? ATH_DTYPE_BF16 : dt;
+    const bool fp4 = dt == ATH_DTYPE_U8, split = q8 || fp4;   /* one arithmetic on both sides */
+    const int32_t mats = 3 - t->first;
+    const ath_dtype lay = fp4 ? ATH_DTYPE_MXFP4 : q8 ? ATH_DTYPE_Q8_0_R16 : dt == ATH_DTYPE_F8_E4M3 ? ATH_DTYPE_BF16 : dt;
     const size_t xb = ath_dtype_bytes(lay, t->inter * t->hidden);   /* one matrix, unpadded */
     if (dt == ATH_DTYPE_Q8_0 && !whole) {
         ath_log(ATH_LOG_ERROR, "tier: Q8_0 experts of %lld x %lld are not whole groups of 512", (long long)t->inter,
@@ -203,25 +231,25 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         return ATH_ERR_UNSUPPORTED;
     }
     const size_t mb = (ath_dtype_bytes(lay, t->inter * t->hidden) + ATH_DEV_ALIGN - 1) / ATH_DEV_ALIGN * ATH_DEV_ALIGN;
-    t->expert_bytes = 3 * mb;
+    t->expert_bytes = (uint64_t)mats * mb;
 
     /* how many slots per layer */
     uint64_t free_b = 0, total_b = 0;
     ATH_CHECK(ath_device_mem(d, &free_b, &total_b));
     const uint64_t avail = free_b > t->o.vram_reserve ? free_b - t->o.vram_reserve : 0;
     int64_t slots = (int64_t)(avail / ((uint64_t)moe_layers * t->expert_bytes));
-    const uint64_t ring_b = (uint64_t)ATH_PLACE_RING * 3 * xb;   /* the ring of streamed experts */
-    if (slots < E && q8 && t->o.stream_tokens > 0)
+    const uint64_t ring_b = (uint64_t)ATH_PLACE_RING * (uint64_t)mats * xb;   /* the ring of streamed experts */
+    if (slots < E && split && t->o.stream_tokens > 0)
         slots = (int64_t)((avail > ring_b ? avail - ring_b : 0) / ((uint64_t)moe_layers * t->expert_bytes));
     if (t->o.slots >= 0 && t->o.slots < slots)
         slots = t->o.slots;
     slots = slots > E ? E : slots;
-    /* Only Q8_0 experts have one arithmetic order on the CPU and the GPU
-     * (src/ops/q8_0.h): experts in another dtype go to the device whole,
+    /* Only Q8_0 and MXFP4 experts have one arithmetic order on the CPU and the
+     * GPU (src/ops/q8_0.h, mxfp4.h): experts in another dtype go to the device whole,
      * or not at all, so that placement never changes a result (invariant 7) */
-    if (slots < E && !q8) {
+    if (slots < E && !split) {
         ath_log(ATH_LOG_ERROR, "tier: %s experts must all be in device memory (%lld of %lld per layer fit); only "
-                "Q8_0 experts can be split between the GPU and the CPU", ath_dtype_name(dt), (long long)slots,
+                "Q8_0 and MXFP4 experts can be split between the GPU and the CPU", ath_dtype_name(dt), (long long)slots,
                 (long long)E);
         return ATH_ERR_UNSUPPORTED;
     }
@@ -254,31 +282,31 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         st = ATH_ERR_NOMEM;
     /* host copies, unless every expert has a slot */
     if (st == ATH_OK && !all) {
-        t->host_bytes = (size_t)(L * 3 * E) * mb;
+        t->host_bytes = (size_t)moe_layers * (size_t)(mats * E) * mb;
         st = ath_pinned_alloc(d, t->host_bytes, &t->host_mem);
         if (st == ATH_OK) {
             const double t0 = now_s();
             fill_job j = {.t = t, .p = p, .lay = lay, .mb = mb, .q8 = q8buf, .q8b = q8b};
             ath_pool_run(&t->pool, ath_pool_threads(&t->pool), fill_task, &j);
             st = j.status;
-            ath_log(ATH_LOG_INFO, "tier: %.2f GiB of %s experts in host memory as Q8_0_R16 in %.1f s",
-                    (double)t->host_bytes / 1073741824.0, ath_dtype_name(dt), now_s() - t0);
+            ath_log(ATH_LOG_INFO, "tier: %.2f GiB of %s experts in host memory as %s in %.1f s",
+                    (double)t->host_bytes / 1073741824.0, ath_dtype_name(dt), ath_dtype_name(lay), now_s() - t0);
         }
     }
     /* slots, filled with the first experts of each layer; an event per
      * layer for its moves */
     if (st == ATH_OK && slots > 0)
-        st = ath_dev_alloc(d, (size_t)(L * slots) * t->expert_bytes, &t->slot_mem);
+        st = ath_dev_alloc(d, (size_t)(moe_layers * slots) * t->expert_bytes, &t->slot_mem);
     for (int64_t l = 0; st == ATH_OK && !all && l < L; l++)
         st = ath_event_create(d, &t->copied[l], false);
     if (st == ATH_OK)
         st = ath_dev_alloc(d, (size_t)(L * 3 * E) * sizeof(void *), &t->dev_tab);
     for (int32_t l = 0; st == ATH_OK && l < L; l++) {
-        if (!p[(size_t)l * 3 * E])
+        if (!p[((size_t)l * 3 + 1) * E])
             continue;
         for (int32_t s = 0; st == ATH_OK && s < slots; s++) {
             const int32_t e = s;
-            for (int mx = 0; st == ATH_OK && mx < 3; mx++) {
+            for (int mx = t->first; st == ATH_OK && mx < 3; mx++) {
                 void *dst = slot_addr(t, l, s, mx, mb);
                 const size_t i = ((size_t)l * 3 + (size_t)mx) * E + (size_t)e;
                 if (all) {
@@ -312,16 +340,19 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
             .uses = t->uses + l * E, .stats = t->stats,
         };
     }
-    for (int64_t l = 0; l + 1 < L; l++)   /* a pass runs the layers in order: the ring copies ahead */
-        t->layers[l].next = &t->layers[l + 1];
+    for (int64_t l = L - 1, next = -1; l >= 0; l--)   /* a pass runs the layers in order: the ring copies ahead */
+        if (t->layers[l].dev_tab) {
+            t->layers[l].next = next >= 0 ? &t->layers[next] : NULL;
+            next = l;
+        }
     if (st == ATH_OK)
         st = ath_copy(d, t->dev_tab, t->dev_host, (size_t)(L * 3 * E) * sizeof(void *), ATH_STREAM_H2D);
     if (st == ATH_OK)
         st = ath_stream_sync(d, ATH_STREAM_H2D);
     if (st == ATH_OK)
         st = ath_moe_ws_create(&t->ws, d, &t->pool, t->o.cpu_tokens, m->n_experts_active, t->hidden, t->inter, a);
-    if (st == ATH_OK && !all && q8 && t->o.stream_tokens > 0)
-        st = ath_moe_ws_stream(t->ws, E, xb, 3, ATH_PLACE_RING, t->o.stream_tokens, ATH_PLACE_STREAM_MAX, a);
+    if (st == ATH_OK && !all && split && t->o.stream_tokens > 0)
+        st = ath_moe_ws_stream(t->ws, E, xb, mats, ATH_PLACE_RING, t->o.stream_tokens, ATH_PLACE_STREAM_MAX, a);
     if (st != ATH_OK) {
         ath_place_close(t);
         return st;
@@ -337,12 +368,12 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
 static void put_in(ath_placement *t, int32_t l)
 {
     const int64_t E = t->n_experts;
-    const size_t mb = t->expert_bytes / 3;
+    const size_t mb = t->expert_bytes / (uint64_t)(3 - t->first);
     for (int32_t e = 0; e < E; e++) {
         const int32_t s = t->slot_of[l * E + e];
         if (s < 0 || t->on_dev[l * E + e])
             continue;
-        for (int mx = 0; mx < 3; mx++)
+        for (int mx = t->first; mx < 3; mx++)
             t->dev_host[((size_t)l * 3 + (size_t)mx) * E + (size_t)e] = slot_addr(t, l, s, mx, mb);
         t->on_dev[l * E + e] = 1;
         t->moved++;
@@ -357,7 +388,7 @@ static void put_in(ath_placement *t, int32_t l)
 static ath_status start_moves(ath_placement *t, int32_t l, bool *started)
 {
     const int64_t E = t->n_experts;
-    const size_t mb = t->expert_bytes / 3;
+    const size_t mb = t->expert_bytes / (uint64_t)(3 - t->first);
     const uint32_t *u = t->uses + (size_t)l * E;
     int32_t n = 0;
     for (; n < t->o.moves; n++) {
@@ -373,7 +404,7 @@ static ath_status start_moves(ath_placement *t, int32_t l, bool *started)
         if (best < 0 || worst < 0 || u[best] <= u[worst] + 1)
             break;
         const int32_t s = t->slot_of[l * E + worst];
-        for (int mx = 0; mx < 3; mx++) {
+        for (int mx = t->first; mx < 3; mx++) {
             t->dev_host[((size_t)l * 3 + (size_t)mx) * E + (size_t)worst] = NULL;
             ATH_CHECK(ath_copy(t->d, slot_addr(t, l, s, mx, mb),
                                t->host_tab[((size_t)l * 3 + (size_t)mx) * E + (size_t)best], mb, ATH_STREAM_H2D));

@@ -94,6 +94,10 @@ ath_status ath_m5_config_parse(ath_m5_config *c, ath_arena *a, const ath_json *c
 /* weights.c */
 ath_status ath_m5_bind(ath_model *m, ath_arena *a, ath_m5_model *q);
 
+/* forward.c */
+ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h, ath_arena *scratch,
+                          const ath_exec *x);
+
 /* text.c */
 extern const char ath_m5_pretokenize_regex[];
 ath_status ath_m5_pretokenize(const char *s, size_t n, ath_spans *out);

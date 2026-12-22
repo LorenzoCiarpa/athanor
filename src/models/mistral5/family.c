@@ -56,6 +56,7 @@ static ath_status load(ath_model *m, ath_arena *a)
                                    .ffn = b->ffn == ATH_M5_MOE ? "moe" : b->ffn == ATH_M5_DENSE ? "mlp" : "none",
                                    .n_experts = b->ffn == ATH_M5_MOE ? c->n_experts : 0};
     }
+    m->graph_until = c->ix_topk;   /* attention over picked positions from here on */
     ATH_CHECK(ath_m5_bind(m, a, q));
     return declare_states(m, a, q);
 }
@@ -66,6 +67,7 @@ const ath_family ath_family_mistral5 = {
     .name = "mistral5",
     .match = ath_m5_match,
     .load = load,
+    .forward = ath_m5_forward,
     .pretokenize_regex = ath_m5_pretokenize_regex,
     .tokenizer_json = "tekken.json",
     .stop_tokens = stop_tokens,

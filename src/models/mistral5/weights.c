@@ -67,7 +67,7 @@ static ath_status bind_fp8(binder *b, const char *stem, int64_t rows, int64_t co
 {
     char name[192];
     snprintf(name, sizeof name, "layers.%d.%s.weight", b->at, stem);
-    ATH_CHECK(bind_named(b, name, rows, cols, ATH_DTYPE_BF16, role, -1, flags, &w->w));
+    ATH_CHECK(bind_named(b, name, rows, cols, ATH_DTYPE_BF16, role, -1, flags | ATH_P_E4M3, &w->w));
     snprintf(name, sizeof name, "layers.%d.%s.qscale_weight", b->at, stem);
     return bind_named(b, name, rows, cols / b->c->qblock, ATH_DTYPE_F32, ATH_ROLE_OTHER, -1,
                       (flags & SHARED) | ATH_P_SCALE, &w->qs);
@@ -80,7 +80,14 @@ static ath_status bind_fp4(binder *b, int32_t expert, int k, int64_t rows, int64
     snprintf(name, sizeof name, "layers.%d.experts.%d.w%d.weight", b->at, expert, k);
     ATH_CHECK(bind_named(b, name, rows, cols / 2, ATH_DTYPE_U8, role, expert, 0, &w->w));
     snprintf(name, sizeof name, "layers.%d.experts.%d.w%d.weight_scale", b->at, expert, k);
-    return bind_named(b, name, rows, cols / b->c->qblock, ATH_DTYPE_U8, ATH_ROLE_OTHER, expert, ATH_P_SCALE, &w->qs);
+    ATH_CHECK(bind_named(b, name, rows, cols / b->c->qblock, ATH_DTYPE_U8, ATH_ROLE_OTHER, expert, ATH_P_SCALE, &w->qs));
+    /* ATH_DTYPE_MXFP4 is the two one after the other, and so are they in the
+     * published files: the CPU reads an expert where it lies */
+    if ((const char *)w->qs->t.data != (const char *)w->w->t.data + ath_tensor_nbytes(&w->w->t)) {
+        ath_log(ATH_LOG_ERROR, "mistral5: %s does not follow its weight in the file", name);
+        return ATH_ERR_UNSUPPORTED;
+    }
+    return ATH_OK;
 }
 
 static ath_status bind_conn(binder *b, const char *stem, ath_m5_conn *k)
