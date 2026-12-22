@@ -1473,6 +1473,10 @@ Commit `2923eb3`.
 | --- | --- | --- |
 | `src/ops/cuda/attn.cu` | Changed | `attn_merge` through `merge_walk`: the loads of 16 pieces at once (`MERGE_AHEAD`), then the same combines in the same order; decode at depth 32,768 +9.3% |
 | `docs/results/2026-12-22-vs-llamacpp/` | New | The first comparison (two llama.cpp builds), the merge's A/B, the profile of `fast_split` |
+| `src/ops/cuda/attn.cu` | Changed | The fast path's new layout: groups of 8 keys per warp with a softmax per warp (`fast_piece<DT, G>`), one reduction per group (`k_warp_sumn`), values loaded before it, rows of the cache by dtype (`kvrow`, `fast_dispatch`), 2 query heads per split block (`FAST_SPLIT_G`), keys and values loaded with `__ldcs`; `attn_merge` by slices of 32 elements with 64 pieces staged in shared memory (`MERGE_SLICE`, `MERGE_CHUNK`); `kv_ld8` and `merge_walk` removed. Decode +4.6%, +12.7%, +39.5% at depths 0, 4096, 32,768 |
+| `tests/test_gpu_ops.c` | Changed | `gpu_attn`: a case with groups of 3 query heads (one head per split block) and values 40 wide |
+| `docs/results/2026-12-22-vs-llamacpp/` | Changed | The layout's A/B (`ab/tg-step14-l*`, `ab/tg-layout-*`), its steps, the profile of both engines' attention at depth 32,768 |
+| `src/ops/README.md`, `tests/README.md` | Changed | The attention row; `gpu_attn`'s cases |
 
 ---
 

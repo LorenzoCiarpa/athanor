@@ -1,0 +1,5 @@
+athanor bench: qwen35 on NVIDIA GeForce RTX 5080, context 32897, 5 runs after 1 warm-up
+tg128@d0            463.0 tok/s  (min 463.0, max 463.0)  2.160 ms/token
+tg128@d4096         447.9 tok/s  (min 447.7, max 447.9)  2.233 ms/token
+tg128@d32768        365.7 tok/s  (min 365.7, max 365.8)  2.734 ms/token
+report: docs/results/2026-12-22-vs-llamacpp/ab/tg-layout-2.json

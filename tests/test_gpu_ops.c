@@ -1036,6 +1036,7 @@ ATH_TEST(gpu_attn)
         attn_case(t_, &g, cfg[c][0], cfg[c][1], 5, 9, 8, 2, 256, 256);     /* the 0.8B shapes, a short prompt */
         attn_case(t_, &g, cfg[c][0], cfg[c][1], 75, 75, 4, 1, 64, 96);     /* several tiles of keys */
         attn_case(t_, &g, cfg[c][0], cfg[c][1], 1, 300, 6, 3, 100, 1024);  /* one token, a long cache */
+        attn_case(t_, &g, cfg[c][0], cfg[c][1], 3, 200, 6, 2, 128, 40);    /* groups of 3: a head per split block */
     }
 
     /* decode equals the last row of a prompt short enough not to take the

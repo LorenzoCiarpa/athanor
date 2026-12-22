@@ -65,21 +65,6 @@ static __device__ __forceinline__ float kv_ld(kvsrc a, int64_t i)
     return k_ld(a.p, a.dt, i);
 }
 
-/* Elements 8e … 8e + 7, in one row (n a multiple of 8; I8: g too). */
-static __device__ __forceinline__ void kv_ld8(kvsrc a, int64_t e, float f[8])
-{
-    if (a.dt != ATH_DTYPE_I8) {
-        k_ld8(a.p, a.dt, e, f);
-        return;
-    }
-    const uint2 u = ((const uint2 *)a.p)[e];
-    const float s = a.s[8 * e / a.g];
-    const uint32_t w[2] = {u.x, u.y};
-#pragma unroll
-    for (int i = 0; i < 8; i++)
-        f[i] = k_round(a.rnd, __fmul_rn((float)(int8_t)(w[i / 4] >> (8 * (i % 4))), s));
-}
-
 /* The position of query t, or -1 if it is outside [0, S). */
 static __device__ __forceinline__ int64_t attn_last(const int32_t *pos, int64_t S, int64_t T, int64_t t)
 {
@@ -262,216 +247,332 @@ attn_split(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos,
     }
 }
 
-/* split, second kernel: one block per (query, head) combines its pieces,
- * in order, as rows does. A decode step has a handful of these blocks (one
- * per query head), each walking every piece of a long cache: loading one
- * piece and waiting for it before combining it made the walk a chain of
- * trips to memory, some 1.5 ms per token over Qwen3.5-0.8B's 6 attention
- * layers at depth 32,768. So the loads of several pieces (MERGE_AHEAD) go
- * out at once, and the pieces are then combined one by one: the same combines in
- * the same order, the same bits. */
-#define MERGE_AHEAD(E) ((E) <= 2 ? 16 : 4)   /* pieces loaded at once */
-#define MERGE_PER_THREAD 2       /* elements of a head per thread, dv ≤ 256 */
-
-template <int E>
-static __device__ __forceinline__ void merge_walk(const float *part, int64_t th, int64_t pieces, int64_t dv,
-                                                  int64_t n, float *m, float *l, float acc[ATTN_PER_THREAD])
-{
-    constexpr int A = MERGE_AHEAD(E);
-    for (int64_t p0 = 0; p0 < n; p0 += A) {
-        float mp[A], lp[A], ap[A][E];
-#pragma unroll
-        for (int u = 0; u < A; u++) {
-            if (p0 + u >= n)
-                break;
-            const float *o = part + (th * pieces + p0 + u) * (dv + 2);
-            mp[u] = o[0], lp[u] = o[1];
-#pragma unroll
-            for (int r = 0; r < E; r++) {
-                const int64_t i = threadIdx.x + (int64_t)r * ATTN_THREADS;
-                ap[u][r] = i < dv ? o[2 + i] : 0.0f;
-            }
-        }
-#pragma unroll
-        for (int u = 0; u < A; u++) {
-            if (p0 + u >= n)
-                break;
-            float a[ATTN_PER_THREAD];
-#pragma unroll
-            for (int r = 0; r < ATTN_PER_THREAD; r++)
-                a[r] = r < E ? ap[u][r] : 0.0f;
-            attn_combine(m, l, acc, mp[u], lp[u], a);
-        }
-    }
-}
+/* split, second kernel: the pieces of a (query, head), combined in order,
+ * as rows does. A decode step has one such walk per query head, over every
+ * piece of a long cache: 8 heads × 512 pieces × 258 floats at depth 32,768
+ * on Qwen3.5-0.8B, 4.2 MB. One block per head, each thread holding the
+ * loads of 16 pieces (step 15's first change), still waited on memory: 8
+ * blocks kept 130 kB in flight, 28 µs per layer. So a block takes a slice
+ * of MERGE_SLICE elements of a head, and its four warps load MERGE_CHUNK
+ * pieces of the slice into shared memory while warp 0 combines the previous
+ * chunk, lane e element e: the same combines in the same order, the same
+ * bits. Each slice repeats the combines of m and l, which give the same
+ * values in every block. */
+#define MERGE_SLICE ATH_WARP     /* elements of a head per block */
+#define MERGE_CHUNK 64           /* pieces a block loads at once */
+#define MERGE_WARPS (ATTN_THREADS / ATH_WARP)
+static_assert(MERGE_CHUNK % MERGE_WARPS == 0 && MERGE_CHUNK <= ATTN_THREADS, "the merge's loads");
 
 static __global__ void __launch_bounds__(ATTN_THREADS)
 attn_merge(const float *part, const int32_t *pos, void *out, int odt, int64_t T, int64_t S, int64_t nh,
            int64_t dv, int64_t pieces)
 {
-    const int64_t th = blockIdx.x, t = th / nh;
+    constexpr int U = MERGE_CHUNK / MERGE_WARPS;             /* pieces per thread of a chunk */
+    __shared__ float sa[2][MERGE_CHUNK][MERGE_SLICE], sml[2][MERGE_CHUNK][2];
+    const int lane = threadIdx.x % ATH_WARP, warp = threadIdx.x / ATH_WARP;
+    const int64_t th = blockIdx.x, t = th / nh, e = (int64_t)blockIdx.y * MERGE_SLICE + lane;
     const int64_t last = attn_last(pos, S, T, t);
-    float m = -INFINITY, l = 0.0f, acc[ATTN_PER_THREAD];
-#pragma unroll
-    for (int r = 0; r < ATTN_PER_THREAD; r++)
-        acc[r] = 0.0f;
     const int64_t n = last >= 0 ? last / ATH_ATTN_SPLIT + 1 : 0;   /* the pieces up to the query */
-    if (dv <= MERGE_PER_THREAD * ATTN_THREADS)
-        merge_walk<MERGE_PER_THREAD>(part, th, pieces, dv, n, &m, &l, acc);
-    else
-        merge_walk<ATTN_PER_THREAD>(part, th, pieces, dv, n, &m, &l, acc);
-    attn_store(out, odt, th, dv, l, acc, last >= 0);
+    const float *o = part + th * pieces * (dv + 2);
+    float ra[U], rm = -INFINITY, rl = 0.0f;
+    auto load = [&](int64_t p0) {                           /* piece p0 + warp + 4u, element e */
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            const int64_t q = p0 + warp + MERGE_WARPS * u;
+            ra[u] = q < n && e < dv ? o[q * (dv + 2) + 2 + e] : 0.0f;
+        }
+        if (threadIdx.x < MERGE_CHUNK && p0 + threadIdx.x < n)
+            rm = o[(p0 + threadIdx.x) * (dv + 2)], rl = o[(p0 + threadIdx.x) * (dv + 2) + 1];
+    };
+    auto store = [&](int b) {
+#pragma unroll
+        for (int u = 0; u < U; u++)
+            sa[b][warp + MERGE_WARPS * u][lane] = ra[u];
+        if (threadIdx.x < MERGE_CHUNK)
+            sml[b][threadIdx.x][0] = rm, sml[b][threadIdx.x][1] = rl;
+    };
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    load(0);
+    store(0);
+    __syncthreads();
+    int b = 0;
+    for (int64_t p0 = 0; p0 < n; p0 += MERGE_CHUNK, b ^= 1) {
+        const bool more = p0 + MERGE_CHUNK < n;
+        if (more)
+            load(p0 + MERGE_CHUNK);
+        if (warp == 0) {
+            const int c = (int)(n - p0 < MERGE_CHUNK ? n - p0 : MERGE_CHUNK);
+#pragma unroll 8
+            for (int u = 0; u < c; u++) {                   /* attn_combine, one element */
+                const float mp = sml[b][u][0], lp = sml[b][u][1];
+                const float mn = fmaxf(m, mp);
+                const float x = expf(__fsub_rn(m, mn)), y = expf(__fsub_rn(mp, mn));
+                l = __fadd_rn(__fmul_rn(l, x), __fmul_rn(lp, y));
+                acc = __fadd_rn(__fmul_rn(acc, x), __fmul_rn(sa[b][u][lane], y));
+                m = mn;
+            }
+        }
+        if (more)
+            store(b ^ 1);                                   /* the buffer warp 0 read last time */
+        __syncthreads();
+    }
+    if (warp == 0 && e < dv)
+        k_st(out, odt, th * dv + e, last >= 0 ? __fdiv_rn(acc, l) : NAN);
 }
 
-/* ---- the fast path: head dims up to 256 in 16-byte pieces (step 9) ---------------
+/* ---- the fast path: head dims up to 256 in 16-byte pieces (steps 9 and 15) ----------
  *
- * The kernels above load one key, or one key's values, at a time and wait
- * for each: a tile costs some 16 trips to memory one after the other, which
- * at decode (a few blocks) is the whole time. Here warp w takes keys
- * 8w … 8w + 7 of a tile and lane l the 8 elements 8l … 8l + 7 of a head:
- * the warp loads its 8 keys at once, then its 8 value rows at once, one
- * trip each. The softmax of a tile runs head g on warp g and key j on lane
- * j (warp reductions for its maximum and sum), once, instead of every
- * thread walking the scores; each warp keeps the weighted sum of its own
- * keys, and the four are added in warp order at the end of the piece. Rows and split use these functions both,
- * so they keep giving the same bits. */
+ * Lane l of a warp owns the 8 elements 8l … 8l + 7 of a head, so a warp
+ * loads a row of keys or values of up to 256 elements in one 16-byte load
+ * per lane. A piece of keys goes to the four warps of a block in groups of
+ * FAST_KEYS (8), group i to warp i mod 4, and each warp keeps its own
+ * softmax over its groups, as FlashAttention does over tiles: the block
+ * meets once, at the end of the piece, where the four warps' states are
+ * combined in warp order. For a group each lane computes its parts of the
+ * 8G dots (G query heads, 8 keys), and one reduction gives each lane the
+ * score of one head and key (k_warp_sumn). The values' loads go out before
+ * that reduction, so their trip to memory overlaps it and the softmax. The
+ * kernels are compiled for each dtype of the cache (kvrow; a bf16 row holds
+ * 4 registers until it is used) and for G. Keys and values are loaded with
+ * the streaming hint (__ldcs): read once per token, they would otherwise
+ * push the small state of the other layers (norms, Gated DeltaNet, conv)
+ * out of L2, and those kernels took some 80 µs more per token at depth
+ * 32,768 than at depth 0.
+ *
+ * A head's arithmetic is the same whatever G is, so rows (G = 1: prompts)
+ * and split (G = FAST_SPLIT_G: decode) give the same bits, and decoding a
+ * token gives the bits of the last row of a prompt that ends with it. Step
+ * 15 replaced step 9's layout: a softmax per tile of 32 keys over the whole
+ * block, three barriers per tile, the values loaded after the scores, 4
+ * heads per block, 168 registers. At depth 32,768 on Qwen3.5-0.8B that read
+ * the cache at 37% of the bandwidth, 185 µs per layer; this layout takes 91
+ * µs (docs/results/2026-12-22-vs-llamacpp/). */
 #define FAST_DIM 256
-#define FAST_KEYS (ATTN_TILE / (ATTN_THREADS / ATH_WARP))
+#define FAST_KEYS 8                                   /* keys of a group */
 #define FAST_WARPS (ATTN_THREADS / ATH_WARP)
+#define FAST_WSP (ATH_WARP + 2 * ATTN_MAX_GROUP)      /* a warp's scratch: probabilities, corrections, maxima */
+#define FAST_SPLIT_G 2       /* query heads per block of fast_split: 140 registers (4: 187, and slower) */
+static_assert(ATTN_MAX_GROUP * FAST_KEYS == ATH_WARP, "a group's scores: one per lane");
 
-/* The largest of the 32 values of a warp, on every lane. */
-static __device__ __forceinline__ float k_warp_max(float v)
+/* 8 elements of a row of keys or values, as loaded (streaming: see above). */
+template <int DT> struct kvrow;
+template <> struct kvrow<ATH_DTYPE_BF16> { static constexpr int dt = ATH_DTYPE_BF16; uint4 u; };
+template <> struct kvrow<ATH_DTYPE_F32> { static constexpr int dt = ATH_DTYPE_F32; float4 a, b; };
+template <> struct kvrow<ATH_DTYPE_I8> { static constexpr int dt = ATH_DTYPE_I8; uint2 u; float s; };
+
+static __device__ __forceinline__ void kvrow_ld(const kvsrc &a, int64_t e, kvrow<ATH_DTYPE_BF16> &r)
 {
-    for (int m = ATH_WARP / 2; m > 0; m >>= 1)
-        v = fmaxf(v, ath_shfl_xor(v, m));
-    return v;
+    r.u = __ldcs((const uint4 *)a.p + e);
+}
+static __device__ __forceinline__ void kvrow_ld(const kvsrc &a, int64_t e, kvrow<ATH_DTYPE_F32> &r)
+{
+    r.a = __ldcs((const float4 *)a.p + 2 * e), r.b = __ldcs((const float4 *)a.p + 2 * e + 1);
+}
+static __device__ __forceinline__ void kvrow_ld(const kvsrc &a, int64_t e, kvrow<ATH_DTYPE_I8> &r)
+{
+    r.u = __ldcs((const uint2 *)a.p + e), r.s = a.s[8 * e / a.g];
+}
+static __device__ __forceinline__ void kvrow_zero(kvrow<ATH_DTYPE_BF16> &r) { r.u = make_uint4(0, 0, 0, 0); }
+static __device__ __forceinline__ void kvrow_zero(kvrow<ATH_DTYPE_F32> &r)
+{
+    r.a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), r.b = r.a;
+}
+static __device__ __forceinline__ void kvrow_zero(kvrow<ATH_DTYPE_I8> &r) { r.u = make_uint2(0, 0), r.s = 0.0f; }
+
+/* The 8 values of a row, those kv_ld gives one by one (8 elements of a row
+ * share an I8 scale: the callers check g % 8). */
+static __device__ __forceinline__ void kvrow_get(const kvsrc &, const kvrow<ATH_DTYPE_BF16> &r, float f[8])
+{
+    k_unpack_bf16x8(r.u, f);
+}
+static __device__ __forceinline__ void kvrow_get(const kvsrc &, const kvrow<ATH_DTYPE_F32> &r, float f[8])
+{
+    f[0] = r.a.x, f[1] = r.a.y, f[2] = r.a.z, f[3] = r.a.w, f[4] = r.b.x, f[5] = r.b.y, f[6] = r.b.z, f[7] = r.b.w;
+}
+static __device__ __forceinline__ void kvrow_get(const kvsrc &a, const kvrow<ATH_DTYPE_I8> &r, float f[8])
+{
+    const uint32_t w[2] = {r.u.x, r.u.y};
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+        f[i] = k_round(a.rnd, __fmul_rn((float)(int8_t)(w[i / 4] >> (8 * (i % 4))), r.s));
 }
 
-static __device__ __forceinline__ void fast_piece(const float *qs, float *sc, float *xch, float *st, int G, kvsrc k,
-                                                  kvsrc v, int64_t nkv, int64_t kh, int64_t d,
-                                                  int64_t dv, float scale, int64_t j0, int64_t j1,
+/* The N sums (N = 8, 16 or 32) of v[0] … v[N − 1] over the warp, lane x
+ * getting the sum of v[x >> (5 − log2 N)]: the values halve at each step
+ * while more than one is left (N/2 exchanged, then N/4, …), then plain
+ * butterfly steps, the masks always 16, 8, 4, 2, 1. Each sum is the one
+ * k_warp_sum gives, to the bit: the same pairs added at each step, and IEEE
+ * addition is commutative. N = 32 takes 31 shuffles instead of 32 × 5. */
+template <int N>
+static __device__ __forceinline__ float k_warp_sumn(float v[N])
+{
+    const int lane = threadIdx.x % ATH_WARP;
+#pragma unroll
+    for (int m = ATH_WARP / 2; m > 0; m >>= 1) {
+        const int h = N * m / ATH_WARP;           /* values kept by each lane of a pair */
+        if (h >= 1) {
+            const bool up = lane & m;
+#pragma unroll
+            for (int i = 0; i < h; i++) {
+                const float keep = up ? v[i + h] : v[i], send = up ? v[i] : v[i + h];
+                v[i] = keep + ath_shfl_xor(send, m);
+            }
+        } else
+            v[0] += ath_shfl_xor(v[0], m);
+    }
+    return v[0];
+}
+
+/* The partial softmax of keys [j0, j1) of key head kh for G query heads,
+ * whose queries are in qs [G][d] (shared): m, l and, for the 8 elements
+ * lane l owns, accp, on warp 0. Shared scratch: wsp [FAST_WARPS][FAST_WSP],
+ * xst [FAST_WARPS − 1][G][2], xch [FAST_WARPS − 1][G][FAST_DIM]. */
+template <int DT, int G>
+static __device__ __forceinline__ void fast_piece(const float *qs, float *wsp, float *xst, float *xch,
+                                                  const kvsrc &k, const kvsrc &v, int64_t nkv, int64_t kh,
+                                                  int64_t d, int64_t dv, float scale, int64_t j0, int64_t j1,
                                                   float m[ATTN_MAX_GROUP], float l[ATTN_MAX_GROUP],
                                                   float accp[ATTN_MAX_GROUP][8])
 {
+    static_assert(G == 1 || G == 2 || G == 4, "heads per block");
+    constexpr int SH = G == 4 ? 0 : G == 2 ? 1 : 2;           /* lanes 2^SH · i … share score i */
     const int lane = threadIdx.x % ATH_WARP, warp = threadIdx.x / ATH_WARP;
-    float accw[ATTN_MAX_GROUP][8];
+    const int gj = (lane >> SH) / FAST_KEYS, qj = (lane >> SH) % FAST_KEYS;   /* the score this lane gets */
+    float *sp = wsp + warp * FAST_WSP;
+    float mw[ATTN_MAX_GROUP], lw[ATTN_MAX_GROUP], acc[ATTN_MAX_GROUP][8];
 #pragma unroll
     for (int g = 0; g < ATTN_MAX_GROUP; g++) {
-        m[g] = -INFINITY;
-        l[g] = 0.0f;
+        mw[g] = -INFINITY;
+        lw[g] = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; i++)
-            accw[g][i] = 0.0f;
+            acc[g][i] = 0.0f;
     }
     const bool kq = lane < d / 8, vq = lane < dv / 8;
-    for (int64_t t0 = j0; t0 < j1; t0 += ATTN_TILE) {
-        const int n = (int)(j1 - t0 < ATTN_TILE ? j1 - t0 : ATTN_TILE);
-        float kv[FAST_KEYS][8];
+    for (int64_t t0 = j0 + FAST_KEYS * warp; t0 < j1; t0 += FAST_KEYS * FAST_WARPS) {
+        const int n = (int)(j1 - t0 < FAST_KEYS ? j1 - t0 : FAST_KEYS);
+        kvrow<DT> kr[FAST_KEYS], vr[FAST_KEYS];
+#pragma unroll
+        for (int q = 0; q < FAST_KEYS; q++)
+            if (q < n && kq)
+                kvrow_ld(k, (((t0 + q) * nkv + kh) * d) / 8 + lane, kr[q]);
+            else
+                kvrow_zero(kr[q]);
+        /* each lane's parts of the group's 8G dots */
+        float sn[FAST_KEYS * G];
 #pragma unroll
         for (int q = 0; q < FAST_KEYS; q++) {
-            const int jj = warp * FAST_KEYS + q;
-            if (jj < n && kq)
-                kv_ld8(k, (((t0 + jj) * nkv + kh) * d) / 8 + lane, kv[q]);
-            else
+            float kf[8];
+            kvrow_get(k, kr[q], kf);
 #pragma unroll
-                for (int i = 0; i < 8; i++)
-                    kv[q][i] = 0.0f;
-        }
-#pragma unroll
-        for (int g = 0; g < ATTN_MAX_GROUP; g++)
-#pragma unroll
-            for (int q = 0; q < FAST_KEYS; q++) {
-                if (g >= G)
-                    break;
+            for (int g = 0; g < G; g++) {
                 float s = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 8; i++)
-                    s = kq ? __fmaf_rn(qs[g * d + 8 * lane + i], kv[q][i], s) : s;
-                s = k_warp_sum(s);
-                const int jj = warp * FAST_KEYS + q;
-                if (lane == 0 && jj < n)
-                    sc[g * ATTN_TILE + jj] = __fmul_rn(s, scale);
-            }
-        __syncthreads();
-        /* the tile's softmax, head g on warp g, key j on lane j: the
-         * probabilities replace the scores in sc, and st gets the new
-         * maximum, the correction of the old one and the tile's sum */
-        if (warp < G) {
-            const int g = warp;
-            const float sv = lane < n ? sc[g * ATTN_TILE + lane] : -INFINITY;
-            const float mt = fmaxf(m[g], k_warp_max(sv));
-            const float pv = lane < n ? expf(__fsub_rn(sv, mt)) : 0.0f;
-            const float lt = k_warp_sum(pv);
-            sc[g * ATTN_TILE + lane] = pv;
-            if (lane == 0) {
-                st[3 * g] = mt;
-                st[3 * g + 1] = expf(__fsub_rn(m[g], mt));    /* 0 on the first tile, where m = −inf */
-                st[3 * g + 2] = lt;
+                    s = kq ? __fmaf_rn(qs[g * d + 8 * lane + i], kf[i], s) : s;
+                sn[g * FAST_KEYS + q] = s;
             }
         }
-        __syncthreads();
 #pragma unroll
-        for (int g = 0; g < ATTN_MAX_GROUP; g++) {
-            if (g >= G)
-                break;
-            const float corr = st[3 * g + 1];
-            l[g] = __fadd_rn(__fmul_rn(l[g], corr), st[3 * g + 2]);
+        for (int q = 0; q < FAST_KEYS; q++)
+            if (q < n && vq)
+                kvrow_ld(v, (((t0 + q) * nkv + kh) * dv) / 8 + lane, vr[q]);
+            else
+                kvrow_zero(vr[q]);
+        /* the score of head gj and key qj on this lane; the group's softmax:
+         * the probabilities and, per head, the correction of the old
+         * maximum and the new one, in the warp's scratch */
+        const float sum = k_warp_sumn<FAST_KEYS * G>(sn);
+        const bool live = qj < n;
+        const float sc = live ? __fmul_rn(sum, scale) : -INFINITY;
+        float mx = sc;
+#pragma unroll
+        for (int o = 1; o < FAST_KEYS; o <<= 1)
+            mx = fmaxf(mx, ath_shfl_xor(mx, o << SH));
+        float mo = mw[0];
+#pragma unroll
+        for (int g = 1; g < G; g++)
+            mo = gj == g ? mw[g] : mo;
+        const float mn = fmaxf(mo, mx);
+        const bool first = (lane & ((1 << SH) - 1)) == 0;       /* one lane per score writes */
+        if (first)
+            sp[gj * FAST_KEYS + qj] = live ? expf(__fsub_rn(sc, mn)) : 0.0f;
+        if (first && qj == 0) {
+            sp[ATH_WARP + gj] = expf(__fsub_rn(mo, mn));     /* 0 on the warp's first group, where mo = −inf */
+            sp[ATH_WARP + ATTN_MAX_GROUP + gj] = mn;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            const float corr = sp[ATH_WARP + g];
+            float ts = 0.0f;
+#pragma unroll
+            for (int q = 0; q < FAST_KEYS; q++)
+                ts = __fadd_rn(ts, sp[g * FAST_KEYS + q]);
+            lw[g] = __fadd_rn(__fmul_rn(lw[g], corr), ts);
+            mw[g] = sp[ATH_WARP + ATTN_MAX_GROUP + g];
 #pragma unroll
             for (int i = 0; i < 8; i++)
-                accw[g][i] = __fmul_rn(accw[g][i], corr);
-            m[g] = st[3 * g];
+                acc[g][i] = __fmul_rn(acc[g][i], corr);
         }
 #pragma unroll
         for (int q = 0; q < FAST_KEYS; q++) {
-            const int jj = warp * FAST_KEYS + q;
-            if (jj < n && vq)
-                kv_ld8(v, (((t0 + jj) * nkv + kh) * dv) / 8 + lane, kv[q]);
-        }
-#pragma unroll
-        for (int q = 0; q < FAST_KEYS; q++) {
-            const int jj = warp * FAST_KEYS + q;
-            if (jj >= n)
+            if (q >= n)
                 break;
+            float vf[8];
+            kvrow_get(v, vr[q], vf);
 #pragma unroll
-            for (int g = 0; g < ATTN_MAX_GROUP; g++) {
-                if (g >= G)
-                    break;
-                const float p = sc[g * ATTN_TILE + jj];          /* the probability */
+            for (int g = 0; g < G; g++) {
+                const float p = sp[g * FAST_KEYS + q];           /* the probability */
 #pragma unroll
                 for (int i = 0; i < 8; i++)
-                    accw[g][i] = __fmaf_rn(p, kv[q][i], accw[g][i]);
+                    acc[g][i] = __fmaf_rn(p, vf[i], acc[g][i]);
             }
         }
-        __syncthreads();                    /* the next tile overwrites sc and st */
+        __syncwarp();                                    /* the next group overwrites sp */
     }
-    /* the four warps' sums, in warp order, on warp 0 */
+    /* the four warps' states, in warp order, on warp 0; a warp without keys
+     * (m = −inf, l = 0) adds nothing, and warp 0 always has some */
+    if (warp > 0)
 #pragma unroll
-    for (int g = 0; g < ATTN_MAX_GROUP; g++)
+        for (int g = 0; g < G; g++) {
+            const int x = (warp - 1) * G + g;
+            if (lane == 0)
+                xst[2 * x] = mw[g], xst[2 * x + 1] = lw[g];
 #pragma unroll
-        for (int i = 0; i < 8; i++)
-            if (g < G)
-                xch[(warp * ATTN_MAX_GROUP + g) * FAST_DIM + 8 * lane + i] = accw[g][i];
+            for (int i = 0; i < 8; i++)
+                xch[x * FAST_DIM + 8 * lane + i] = acc[g][i];
+        }
     __syncthreads();
     if (warp == 0)
 #pragma unroll
-        for (int g = 0; g < ATTN_MAX_GROUP; g++)
+        for (int g = 0; g < G; g++) {
+            float mg = mw[g], lg = lw[g];
+            for (int w = 1; w < FAST_WARPS; w++) {
+                const int x = (w - 1) * G + g;
+                const float mq = xst[2 * x], lq = xst[2 * x + 1], mn = fmaxf(mg, mq);
+                const float a = expf(__fsub_rn(mg, mn)), b = expf(__fsub_rn(mq, mn));
+                lg = __fadd_rn(__fmul_rn(lg, a), __fmul_rn(lq, b));
 #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                if (g >= G)
-                    break;
-                float a = xch[g * FAST_DIM + 8 * lane + i];
-                for (int w = 1; w < FAST_WARPS; w++)
-                    a = __fadd_rn(a, xch[(w * ATTN_MAX_GROUP + g) * FAST_DIM + 8 * lane + i]);
-                accp[g][i] = a;
+                for (int i = 0; i < 8; i++)
+                    acc[g][i] = __fadd_rn(__fmul_rn(acc[g][i], a), __fmul_rn(xch[x * FAST_DIM + 8 * lane + i], b));
+                mg = mn;
             }
-    __syncthreads();
+            m[g] = mg, l[g] = lg;
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                accp[g][i] = acc[g][i];
+        }
+    __syncthreads();                                     /* the next piece overwrites xst and xch */
 }
 
+template <int DT>
 static __global__ void __launch_bounds__(ATTN_THREADS)
 fast_rows(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos, void *out,
           int odt, int64_t T, int64_t S, int64_t nh, int64_t nkv, int64_t d, int64_t dv, float scale)
 {
-    __shared__ float qs[FAST_DIM], sc[ATTN_TILE], st[3], xch[FAST_WARPS * ATTN_MAX_GROUP * FAST_DIM];
+    __shared__ float qs[FAST_DIM], wsp[FAST_WARPS * FAST_WSP], xst[(FAST_WARPS - 1) * 2],
+        xch[(FAST_WARPS - 1) * FAST_DIM];
     const int lane = threadIdx.x % ATH_WARP, warp = threadIdx.x / ATH_WARP;
     const int64_t th = blockIdx.x, t = th / nh, kh = th % nh / (nh / nkv);
     const int64_t last = attn_last(pos, S, T, t);
@@ -489,7 +590,7 @@ fast_rows(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos, void *ou
     for (int64_t j0 = 0; j0 <= last; j0 += ATH_ATTN_SPLIT) {
         const int64_t j1 = j0 + ATH_ATTN_SPLIT < last + 1 ? j0 + ATH_ATTN_SPLIT : last + 1;
         float mp[ATTN_MAX_GROUP], lp[ATTN_MAX_GROUP], ap[ATTN_MAX_GROUP][8];
-        fast_piece(qs, sc, xch, st, 1, k, v, nkv, kh, d, dv, scale, j0, j1, mp, lp, ap);
+        fast_piece<DT, 1>(qs, wsp, xst, xch, k, v, nkv, kh, d, dv, scale, j0, j1, mp, lp, ap);
         if (warp == 0)
             attn_combine(&m, &l, acc, mp[0], lp[0], ap[0]);
     }
@@ -500,34 +601,36 @@ fast_rows(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos, void *ou
                 k_st(out, odt, th * dv + 8 * lane + i, last >= 0 ? __fdiv_rn(acc[i], l) : NAN);
 }
 
+/* Block (group of G query heads, piece, query): the head groups vary
+ * fastest, so the blocks that read the same keys and values run together
+ * and the later ones find them in L2. */
+template <int DT, int G>
 static __global__ void __launch_bounds__(ATTN_THREADS)
 fast_split(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos, float *part,
-           int64_t T, int64_t S, int64_t nh, int64_t nkv, int64_t d, int64_t dv, float scale, int G)
+           int64_t T, int64_t S, int64_t nh, int64_t nkv, int64_t d, int64_t dv, float scale)
 {
-    __shared__ float qs[ATTN_MAX_GROUP * FAST_DIM], sc[ATTN_MAX_GROUP * ATTN_TILE], st[3 * ATTN_MAX_GROUP],
-        xch[FAST_WARPS * ATTN_MAX_GROUP * FAST_DIM];
+    __shared__ float qs[G * FAST_DIM], wsp[FAST_WARPS * FAST_WSP], xst[(FAST_WARPS - 1) * G * 2],
+        xch[(FAST_WARPS - 1) * G * FAST_DIM];
     const int lane = threadIdx.x % ATH_WARP, warp = threadIdx.x / ATH_WARP;
-    const int64_t pieces = gridDim.x, p = blockIdx.x, t = blockIdx.z, h0 = (int64_t)blockIdx.y * G;
+    const int64_t pieces = gridDim.y, p = blockIdx.y, t = blockIdx.z, h0 = (int64_t)blockIdx.x * G;
     const int64_t kh = h0 / (nh / nkv);
     const int64_t last = attn_last(pos, S, T, t), j0 = p * ATH_ATTN_SPLIT;
     if (j0 > last)
         return;
     const int64_t j1 = j0 + ATH_ATTN_SPLIT < last + 1 ? j0 + ATH_ATTN_SPLIT : last + 1;
 #pragma unroll
-    for (int r = 0; r < ATTN_MAX_GROUP * FAST_DIM / ATTN_THREADS; r++) {   /* the loads at once */
+    for (int r = 0; r < G * FAST_DIM / ATTN_THREADS; r++) {   /* the loads at once */
         const int64_t i = threadIdx.x + (int64_t)r * ATTN_THREADS;
         if (i < G * d)
             qs[i] = k_ld(q, qdt, (t * nh + h0) * d + i);
     }
     __syncthreads();
     float m[ATTN_MAX_GROUP], l[ATTN_MAX_GROUP], ap[ATTN_MAX_GROUP][8];
-    fast_piece(qs, sc, xch, st, G, k, v, nkv, kh, d, dv, scale, j0, j1, m, l, ap);
+    fast_piece<DT, G>(qs, wsp, xst, xch, k, v, nkv, kh, d, dv, scale, j0, j1, m, l, ap);
     if (warp != 0)
         return;
 #pragma unroll
-    for (int g = 0; g < ATTN_MAX_GROUP; g++) {
-        if (g >= G)
-            break;
+    for (int g = 0; g < G; g++) {
         float *o = part + ((t * nh + h0 + g) * pieces + p) * (dv + 2);
         if (lane == 0)
             o[0] = m[g], o[1] = l[g];
@@ -535,6 +638,17 @@ fast_split(const void *q, int qdt, kvsrc k, kvsrc v, const int32_t *pos, float *
         for (int i = 0; i < 8; i++)
             if (8 * lane + i < dv)
                 o[2 + 8 * lane + i] = ap[g][i];
+    }
+}
+
+/* The fast kernels for the cache's dtype. */
+template <typename F>
+static void fast_dispatch(int dt, F f)
+{
+    switch (dt) {
+    case ATH_DTYPE_BF16: f(kvrow<ATH_DTYPE_BF16>{}); break;
+    case ATH_DTYPE_I8: f(kvrow<ATH_DTYPE_I8>{}); break;
+    default: f(kvrow<ATH_DTYPE_F32>{}); break;
     }
 }
 
@@ -551,10 +665,14 @@ static ath_status attn_run(const ath_device *d, const ath_tensor *q, kvsrc k, kv
         return ATH_ERR_UNSUPPORTED;
     }
     ATH_CHECK(ath_gpu_use(d));
-    const bool fast = hd <= FAST_DIM && dv <= FAST_DIM && hd % 8 == 0 && dv % 8 == 0 && aligned;
+    const bool kvdt = k.dt == v.dt && (k.dt == ATH_DTYPE_BF16 || k.dt == ATH_DTYPE_F32 || k.dt == ATH_DTYPE_I8);
+    const bool fast = hd <= FAST_DIM && dv <= FAST_DIM && hd % 8 == 0 && dv % 8 == 0 && aligned && kvdt;
     if (fast && !part) {
-        fast_rows<<<(unsigned)(T * nh), ATTN_THREADS, 0, k_stream(d)>>>(q->data, q->dtype, k, v, p, out->data,
-                                                                       out->dtype, T, S, nh, nkv, hd, dv, scale);
+        fast_dispatch(k.dt, [&](auto r) {
+            constexpr int DT = decltype(r)::dt;
+            fast_rows<DT><<<(unsigned)(T * nh), ATTN_THREADS, 0, k_stream(d)>>>(q->data, q->dtype, k, v, p, out->data,
+                                                                               out->dtype, T, S, nh, nkv, hd, dv, scale);
+        });
         return ath_gpu_launched("attn fast_rows");
     }
     if (!part) {
@@ -571,15 +689,25 @@ static ath_status attn_run(const ath_device *d, const ath_tensor *q, kvsrc k, kv
     const int64_t pieces = (S + ATH_ATTN_SPLIT - 1) / ATH_ATTN_SPLIT;
     const dim3 grid((unsigned)pieces, (unsigned)(nh / G), (unsigned)T);
     const size_t smem = (size_t)G * (hd + ATTN_TILE) * sizeof(float);
-    if (fast)
-        fast_split<<<grid, ATTN_THREADS, 0, k_stream(d)>>>(q->data, q->dtype, k, v, p, part, T, S, nh, nkv, hd, dv,
-                                                           scale, G);
-    else
+    if (fast) {
+        /* FAST_SPLIT_G heads per block, or one when the group size is not a multiple */
+        const bool pair = group % FAST_SPLIT_G == 0;
+        const dim3 gridf((unsigned)(pair ? nh / FAST_SPLIT_G : nh), (unsigned)pieces, (unsigned)T);
+        fast_dispatch(k.dt, [&](auto r) {
+            constexpr int DT = decltype(r)::dt;
+            if (pair)
+                fast_split<DT, FAST_SPLIT_G><<<gridf, ATTN_THREADS, 0, k_stream(d)>>>(
+                    q->data, q->dtype, k, v, p, part, T, S, nh, nkv, hd, dv, scale);
+            else
+                fast_split<DT, 1><<<gridf, ATTN_THREADS, 0, k_stream(d)>>>(q->data, q->dtype, k, v, p, part, T, S, nh,
+                                                                           nkv, hd, dv, scale);
+        });
+    } else
         attn_split<<<grid, ATTN_THREADS, smem, k_stream(d)>>>(q->data, q->dtype, k, v, p, part, T, S, nh, nkv, hd,
                                                              dv, scale, G);
     ATH_CHECK(ath_gpu_launched("attn_split"));
-    attn_merge<<<(unsigned)(T * nh), ATTN_THREADS, 0, k_stream(d)>>>(part, p, out->data, out->dtype, T, S, nh, dv,
-                                                                    pieces);
+    const dim3 mgrid((unsigned)(T * nh), (unsigned)((dv + MERGE_SLICE - 1) / MERGE_SLICE));
+    attn_merge<<<mgrid, ATTN_THREADS, 0, k_stream(d)>>>(part, p, out->data, out->dtype, T, S, nh, dv, pieces);
     return ath_gpu_launched("attn_merge");
 }
 
