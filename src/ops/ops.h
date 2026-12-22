@@ -533,6 +533,18 @@ typedef struct ath_moe_ws ath_moe_ws;
 ath_status ath_moe_ws_create(ath_moe_ws **ws, const ath_device *d, ath_pool *pool, int64_t max_tokens, int64_t k,
                              int64_t hidden, int64_t inter, ath_arena *a);
 void       ath_moe_ws_free(ath_moe_ws *ws);
+/* Step 17: let the working state stream a prompt's experts to the device
+ * (ath_moe_experts_split): a ring of `ring` experts in device memory (two
+ * halves, each a chunk; ring / 2 at most 256), each expert three matrices
+ * of matrix_bytes (gate, up, down); passes of at least min_tokens tokens
+ * stream, at most max_tokens at a time; host bookkeeping in a. Only for
+ * experts whose host and device copies have the same dtype. */
+ath_status ath_moe_ws_stream(ath_moe_ws *ws, int64_t n_experts, size_t matrix_bytes, int32_t ring, int64_t min_tokens,
+                             int64_t max_tokens, ath_arena *a);
+/* Experts copied into the ring so far. */
+uint64_t   ath_moe_ws_streamed(const ath_moe_ws *ws);
+/* Passes of at least min_tokens tokens stream from now on (a ring made). */
+ath_status ath_moe_ws_stream_min(ath_moe_ws *ws, int64_t min_tokens);
 
 /* The routed experts of one layer on a GPU, wherever they are: y[t, c] for
  * every token and choice, the experts on the device computed there
@@ -542,8 +554,11 @@ void       ath_moe_ws_free(ath_moe_ws *ws);
  * streams and nothing waits on the host, so a decode step that contains it
  * can be captured in a graph and replayed: the CPU's share runs again at
  * every replay, for the experts away from the device at that time. The
- * bits do not depend on where an expert is (invariant 7). x [T, H], ids
- * [T, k] on the device; h [T, k, I] device working memory, y [T, k, H]. */
+ * bits do not depend on where an expert is (invariant 7). A pass of at
+ * least the working state's min_tokens (ath_moe_ws_stream, step 17), not
+ * recorded, streams instead the experts away from the device into the
+ * ring and computes them there: the same bits. x [T, H], ids [T, k] on the
+ * device; h [T, k, I] device working memory, y [T, k, H]. */
 ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
                                  const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y);
 

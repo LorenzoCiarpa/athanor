@@ -120,6 +120,22 @@ ath_status ath_moe_combine_launch(const ath_device *d, const ath_tensor *y, cons
 ath_status ath_moe_experts_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
                                   const void *const *tab, ath_dtype wdt, int64_t n_experts, int64_t inter,
                                   ath_tensor *h, ath_tensor *y);
+/* Step 17: the choices grouped by expert, and the experts of a group computed
+ * over their choices only (src/ops/moe.c, experts streamed to the device). */
+ath_status ath_moe_sort_launch(const ath_device *d, const ath_tensor *ids, int64_t n_experts, int32_t *count,
+                               int32_t *start, int32_t *order);
+ath_status ath_moe_experts_list_launch(const ath_device *d, const ath_tensor *x, int64_t k, const int32_t *order,
+                                       const int32_t *start, const int32_t *count, const int32_t *gid, int32_t G,
+                                       const void *const *tab, const void *ring, size_t mb, ath_dtype wdt,
+                                       int64_t n_experts, int64_t inter, ath_tensor *h, ath_tensor *y);
+/* The same on the tensor cores, for Q8_0_R16 experts and bf16 activations
+ * (fits): within tolerance of the canonical order. */
+bool       ath_moe_experts_mma_fits(const ath_device *d, const ath_tensor *x, const ath_tensor *h, const ath_tensor *y,
+                                    ath_dtype wdt, int64_t inter);
+ath_status ath_moe_experts_mma_launch(const ath_device *d, const ath_tensor *x, int64_t k, const int32_t *order,
+                                      const int32_t *start, const int32_t *count, const int32_t *gid, int32_t G,
+                                      const void *const *tab, const void *ring, size_t mb, int64_t n_experts,
+                                      int64_t inter, ath_tensor *h, ath_tensor *y);
 ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, const void *const *tab,
                                 int64_t n_experts, const void *src, ath_tensor *y);
 

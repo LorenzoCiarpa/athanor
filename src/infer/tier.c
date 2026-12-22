@@ -130,6 +130,8 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         t->o.cpu_tokens = 512;
     if (!t->o.period)
         t->o.period = 4;
+    if (!t->o.stream_tokens)
+        t->o.stream_tokens = ATH_PLACE_STREAM_TOKENS;
     if (!t->o.moves)
         t->o.moves = 2;
     t->n_layers = m->n_layers + (t->o.draft ? m->n_draft_layers : 0);
@@ -198,6 +200,9 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     ATH_CHECK(ath_device_mem(d, &free_b, &total_b));
     const uint64_t avail = free_b > t->o.vram_reserve ? free_b - t->o.vram_reserve : 0;
     int64_t slots = (int64_t)(avail / ((uint64_t)moe_layers * t->expert_bytes));
+    const uint64_t ring_b = (uint64_t)ATH_PLACE_RING * 3 * xb;   /* the ring of streamed experts */
+    if (slots < E && q8 && t->o.stream_tokens > 0)
+        slots = (int64_t)((avail > ring_b ? avail - ring_b : 0) / ((uint64_t)moe_layers * t->expert_bytes));
     if (t->o.slots >= 0 && t->o.slots < slots)
         slots = t->o.slots;
     slots = slots > E ? E : slots;
@@ -297,6 +302,8 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         st = ath_stream_sync(d, ATH_STREAM_H2D);
     if (st == ATH_OK)
         st = ath_moe_ws_create(&t->ws, d, &t->pool, t->o.cpu_tokens, m->n_experts_active, t->hidden, t->inter, a);
+    if (st == ATH_OK && !all && q8 && t->o.stream_tokens > 0)
+        st = ath_moe_ws_stream(t->ws, E, xb, ATH_PLACE_RING, t->o.stream_tokens, ATH_PLACE_STREAM_MAX, a);
     if (st != ATH_OK) {
         ath_place_close(t);
         return st;

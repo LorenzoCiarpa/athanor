@@ -24,6 +24,7 @@
  * bits are q8_gemv's and the reference's.
  */
 #include "ops/cuda/q8_0.cuh"
+#include "ops/cuda/mma.cuh"
 
 #define Q8_ROWS 8       /* the most rows of x one q8_gemv launch takes */
 #define Q8_WARPS 4      /* warps per block: 8 output columns           */
@@ -201,6 +202,186 @@ q8_tile(const void *x, int xdt, const uint8_t *w, void *out, int odt, int64_t N,
         }
 }
 
+/* ---- prompts on the tensor cores (step 17) ------------------------------------------
+ *
+ * q8_mma: bf16 x of at least Q8_MMA_ROWS rows. A block computes MM weight
+ * rows × MN rows of x with 8 warps as 4 × 2, each 32 × 32: 2 × 4 tiles of
+ * mma.m16n8k16, the weights as A and x as B. A step takes 64 elements, two
+ * Q8_0 blocks: the weights' 68 bytes per row (4-byte aligned) load into
+ * registers while the previous step computes, then go to shared memory;
+ * x's rows go by cp.async into the other buffer. A lane builds its A
+ * fragments from the shared bytes, two int8 values per 16-bit word, exact
+ * in bf16. Per Q8_0 block the two k16 products of a tile go into a fresh
+ * fp32 tile, then acc += d · tile with the block's f16 scale for the weight
+ * row: the products are exact and the scale is applied per block as in the
+ * canonical order, but the sums inside a block are the tensor cores', so
+ * the bits are within tolerance of the reference, not its own (a prompt's
+ * pieces of fewer rows take the canonical kernels: docs/STATUS.md,
+ * decisions of step 17). */
+
+#define Q8_MMA_ROWS 64       /* x rows from which a matmul takes q8_mma */
+
+#ifdef ATH_HAVE_MMA
+#define MM 128               /* weight rows per block                    */
+#define MN 64                /* rows of x per block                      */
+#define MK 64                /* elements per step: two Q8_0 blocks       */
+#define MW_BYTES 68          /* weight bytes per row and step (17 words) */
+#define MX_ROW 72            /* bf16 per row of x in shared memory: 64 + 8, so that
+                              * the 8 rows of an ldmatrix tile fall in different banks */
+#define MMA_THREADS 256
+#define MW_WORDS (MM * 17)
+#define MW_PER ((MW_WORDS + MMA_THREADS - 1) / MMA_THREADS)
+
+static __device__ __forceinline__ uint32_t k_i8x2_bf16(uint32_t v)
+{
+    return k_pack_bf16_finite((float)(int8_t)(v & 0xffu), (float)(int8_t)((v >> 8) & 0xffu));
+}
+
+static __device__ __forceinline__ void k_cp_wait_one(void)
+{
+#ifdef ATH_MMA_ARCH
+    asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+
+static __global__ void __launch_bounds__(MMA_THREADS)
+q8_mma(const uint16_t *x, const uint8_t *w, void *out, int odt, int64_t N, int64_t M, int64_t K)
+{
+    __shared__ __align__(16) uint8_t ws[2][MM * MW_BYTES];
+    __shared__ __align__(16) uint16_t xs[2][MN * MX_ROW];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp & 3, wn = warp >> 2;
+    const int g = lane >> 2, c2 = (lane & 3) * 2;
+    const int64_t m0 = (int64_t)blockIdx.x * MM, n0 = (int64_t)blockIdx.y * MN;
+    const size_t rowb = (size_t)(K / ATH_Q8_0_BLOCK) * ATH_Q8_0_BYTES;
+    const int64_t steps = K / MK;
+
+    uint32_t wreg[MW_PER];
+    auto load_w = [&](int64_t s) {
+#pragma unroll
+        for (int u = 0; u < MW_PER; u++) {
+            const int p = tid + u * MMA_THREADS;
+            uint32_t v = 0;
+            if (p < MW_WORDS) {
+                const int64_t m = m0 + p / 17;
+                if (m < M)
+                    v = __ldg((const uint32_t *)(w + (size_t)m * rowb + (size_t)s * MW_BYTES) + p % 17);
+            }
+            wreg[u] = v;
+        }
+    };
+    auto store_w = [&](int buf) {
+#pragma unroll
+        for (int u = 0; u < MW_PER; u++) {
+            const int p = tid + u * MMA_THREADS;
+            if (p < MW_WORDS)
+                ((uint32_t *)ws[buf])[p] = wreg[u];   /* row p / 17 at 68 (p / 17): word p */
+        }
+    };
+    auto load_x = [&](int64_t s, int buf) {
+#pragma unroll
+        for (int u = 0; u < (MN * 8) / MMA_THREADS; u++) {
+            const int p = tid + u * MMA_THREADS, r = p >> 3, q = p & 7;
+            const int64_t t = n0 + r;
+            const bool ok = t < N;
+            k_cp16(&xs[buf][r * MX_ROW + q * 8], x + (ok ? t : 0) * K + s * MK + q * 8, ok);
+        }
+        k_cp_commit();
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++)
+                acc[i][j][e] = 0.0f;
+
+    load_w(0);
+    load_x(0, 0);
+    store_w(0);
+    for (int64_t s = 0; s < steps; s++) {
+        const int buf = (int)(s & 1);
+        const bool more = s + 1 < steps;
+        if (more) {
+            load_w(s + 1);
+            load_x(s + 1, buf ^ 1);
+            k_cp_wait_one();
+        } else {
+            k_cp_wait_all();
+        }
+        __syncthreads();
+        const uint8_t *wb = ws[buf];
+        const uint16_t *xb = xs[buf];
+#pragma unroll
+        for (int b = 0; b < 2; b++) {
+            float tmp[2][4][4];
+#pragma unroll
+            for (int i = 0; i < 2; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+#pragma unroll
+                    for (int e = 0; e < 4; e++)
+                        tmp[i][j][e] = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < ATH_Q8_0_BLOCK; kk += 16) {
+                uint32_t a[2][4];
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const uint8_t *r0 = wb + (wm * 32 + i * 16 + g) * MW_BYTES + b * ATH_Q8_0_BYTES + 2 + kk + c2;
+                    const uint8_t *r8 = r0 + 8 * MW_BYTES;
+                    a[i][0] = k_i8x2_bf16(*(const uint16_t *)r0);
+                    a[i][1] = k_i8x2_bf16(*(const uint16_t *)r8);
+                    a[i][2] = k_i8x2_bf16(*(const uint16_t *)(r0 + 8));
+                    a[i][3] = k_i8x2_bf16(*(const uint16_t *)(r8 + 8));
+                }
+#pragma unroll
+                for (int jp = 0; jp < 2; jp++) {
+                    const int mat = lane >> 3, rr = lane & 7;
+                    const int nrow = wn * 32 + (2 * jp + (mat >> 1)) * 8 + rr;
+                    uint32_t bb[4];
+                    k_ldsm4(bb, xb + nrow * MX_ROW + b * ATH_Q8_0_BLOCK + kk + (mat & 1) * 8);
+#pragma unroll
+                    for (int i = 0; i < 2; i++) {
+                        k_mma_bf16(tmp[i][2 * jp], a[i], bb[0], bb[1]);
+                        k_mma_bf16(tmp[i][2 * jp + 1], a[i], bb[2], bb[3]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const uint8_t *r0 = wb + (wm * 32 + i * 16 + g) * MW_BYTES + b * ATH_Q8_0_BYTES;
+                const float d0 = ath_f16_to_f32(*(const uint16_t *)r0);
+                const float d8 = ath_f16_to_f32(*(const uint16_t *)(r0 + 8 * MW_BYTES));
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    acc[i][j][0] = fmaf(d0, tmp[i][j][0], acc[i][j][0]);
+                    acc[i][j][1] = fmaf(d0, tmp[i][j][1], acc[i][j][1]);
+                    acc[i][j][2] = fmaf(d8, tmp[i][j][2], acc[i][j][2]);
+                    acc[i][j][3] = fmaf(d8, tmp[i][j][3], acc[i][j][3]);
+                }
+            }
+        }
+        __syncthreads();   /* every warp is done with this step's buffers */
+        if (more)
+            store_w(buf ^ 1);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int64_t m = m0 + wm * 32 + i * 16 + g, t = n0 + wn * 32 + j * 8 + c2;
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int64_t mm = m + (e >> 1) * 8, tt = t + (e & 1);
+                if (mm < M && tt < N)
+                    k_st(out, odt, tt * M + mm, acc[i][j][e]);
+            }
+        }
+}
+#endif /* ATH_HAVE_MMA */
+
 static bool gemv_fits(const ath_tensor *x, const ath_tensor *w, int64_t K)
 {
     return K % 512 == 0 && (uintptr_t)w->data % 16 == 0 && (uintptr_t)x->data % 16 == 0;
@@ -222,6 +403,13 @@ extern "C" ath_status ath_matmul_q8_0_launch(const ath_device *d, const ath_tens
                                                                     K);
         return ath_gpu_launched("q8_any");
     }
+#ifdef ATH_HAVE_MMA
+    if (N >= Q8_MMA_ROWS && x->dtype == ATH_DTYPE_BF16 && d->cc_major >= 8) {
+        const dim3 grid((unsigned)((M + MM - 1) / MM), (unsigned)((N + MN - 1) / MN));
+        q8_mma<<<grid, MMA_THREADS, 0, k_stream(d)>>>((const uint16_t *)x->data, wd, out->data, out->dtype, N, M, K);
+        return ath_gpu_launched("q8_mma");
+    }
+#endif
     if (N > Q8_ROWS) {
         if (cudaFuncSetAttribute(q8_tile, cudaFuncAttributeMaxDynamicSharedMemorySize, TILE_SMEM) != cudaSuccess)
             return ath_gpu_launched("q8_tile (shared memory)");

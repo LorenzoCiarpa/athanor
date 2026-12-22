@@ -42,9 +42,16 @@ typedef struct {
                               * and places its layers' experts like the others             */
     bool     dense_q8;       /* the dense matmul weights in Q8_0 on the device (step 16):
                               * ath_engine_dense_q8 says which; the others as stored      */
+    int64_t  stream_tokens;  /* passes of at least this many tokens (prompts) copy the
+                              * experts away from the device into a ring there and compute
+                              * them on the GPU, the same bits (step 17); 0:
+                              * ATH_PLACE_STREAM_TOKENS; -1: never                         */
 } ath_place_opts;
 
 #define ATH_PLACE_RESERVE ((uint64_t)2 << 30)   /* 2 GiB */
+#define ATH_PLACE_STREAM_TOKENS 64              /* below, the CPU's share is cheaper     */
+#define ATH_PLACE_RING 32                       /* experts in the ring: chunks of 16      */
+#define ATH_PLACE_STREAM_MAX 4096               /* tokens of one streamed pass at most    */
 
 typedef struct {
     const ath_model  *m;

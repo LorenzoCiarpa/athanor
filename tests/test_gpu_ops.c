@@ -391,6 +391,48 @@ ATH_TEST(gpu_matmul_q8_0)
     gpu_close(&g);
 }
 
+/* Q8_0 prompts on the tensor cores (step 17, q8_mma): bf16 x of 64 rows or
+ * more, the products exact, the scale per block, the sums inside a block in
+ * the tensor cores' order: within 1e-5 of the reference in f32, 1 bf16 ulp;
+ * M and N off the block's 128 × 64, a K of one step and of many; f32 x
+ * keeps the canonical kernel (the reference's bits). */
+ATH_TEST(gpu_matmul_q8_0_mma)
+{
+    gpu g;
+    GPU_OR_SKIP(g);
+    static const struct { int64_t N, K, M; } shapes[] = {
+        {64, 512, 128}, {100, 2048, 300}, {257, 1024, 77}, {512, 4096, 1024}, {64, 512, 1},
+    };
+    static const ath_dtype outs[] = {ATH_DTYPE_F32, ATH_DTYPE_BF16};
+    const ath_dev_arena_pos mark = ath_dev_arena_mark(&g.dev);
+    for (size_t si = 0; si < ATH_ARRAY_LEN(shapes); si++)
+        for (int o = 0; o < 2; o++) {
+            const int64_t N = shapes[si].N, K = shapes[si].K, M = shapes[si].M;
+            ath_tensor x = rand_t(&g, ATH_DTYPE_BF16, -1, 1, SHAPE(N, K));
+            ath_tensor w = rand_q8_0(&g, M, K);
+            ath_tensor want = host(&g, outs[o], SHAPE(N, M));
+            ATH_REQUIRE_OK(ath_matmul_ref(&x, &w, &want));
+            ath_tensor xd = up(&g, &x), wd = up(&g, &w), out = up(&g, &want);
+            ATH_EXPECT_OK(ath_memset(&g.d, out.data, 0xff, ath_tensor_nbytes(&out), ATH_STREAM_COMPUTE));
+            ATH_EXPECT_OK(ath_matmul_gpu(&g.d, &xd, &wd, &out));
+            char what[96];
+            snprintf(what, sizeof what, "q8_mma %lldx%lldx%lld out %s", (long long)N, (long long)K, (long long)M,
+                     dt_name(outs[o]));
+            EXPECT_CLOSE(g, what, out, want, 1e-5, 1);
+            ath_dev_arena_reset(&g.dev, mark);
+        }
+    /* f32 x: the canonical kernel, the reference's bits */
+    ath_tensor x = rand_t(&g, ATH_DTYPE_F32, -1, 1, SHAPE(80, 1024));
+    ath_tensor w = rand_q8_0(&g, 96, 1024);
+    ath_tensor want = host(&g, ATH_DTYPE_F32, SHAPE(80, 96));
+    ATH_REQUIRE_OK(ath_matmul_ref(&x, &w, &want));
+    ath_tensor xd = up(&g, &x), wd = up(&g, &w), out = up(&g, &want);
+    ATH_EXPECT_OK(ath_matmul_gpu(&g.d, &xd, &wd, &out));
+    ath_tensor got = down(&g, &out);
+    ATH_EXPECT(memcmp(got.data, want.data, ath_tensor_nbytes(&want)) == 0);
+    gpu_close(&g);
+}
+
 /* MoE (step 12): the router's choice against the reference (the same
  * experts; weights within 1e-6), the routed experts on the device against
  * ath_moe_expert_ref bit for bit, with every other expert left out of the
@@ -570,6 +612,36 @@ ATH_TEST(gpu_moe_split)
     ATH_EXPECT_OK(ath_moe_experts_split(&g.d, &xd, &idd, &ex, ws, &hd, &yd));
     ath_tensor r16 = down(&g, &yd);
     ATH_EXPECT(memcmp(r16.data, want.data, ath_tensor_nbytes(&want)) == 0);
+
+    /* step 17: streamed to the device (a ring of 4 experts, chunks of 2;
+     * passes of 2 tokens): the experts away copied into the ring and
+     * computed there with the others, on the tensor cores (bf16, Q8_0_R16):
+     * within tolerance of the reference, and the same bits with some, none
+     * and all on the device (invariant 7) */
+    const size_t mb = ath_tensor_nbytes(&gr[0]);
+    ATH_REQUIRE_OK(ath_moe_ws_stream(ws, E, mb, 4, 1, 2, &g.host));
+    static const int places[3] = {0, 1, 2};
+    ath_tensor first = host(&g, ATH_DTYPE_BF16, SHAPE(T, K, H));
+    for (int pi = 0; pi < 3; pi++) {
+        if (places[pi] == 0)
+            PLACE(e % 3 != 0);            /* 3 away: two chunks */
+        else if (places[pi] == 1)
+            PLACE(false);                 /* 8 away: four chunks, each half of the ring twice */
+        else
+            PLACE(true);
+        const uint64_t before = ath_moe_ws_streamed(ws);
+        ATH_EXPECT_OK(ath_memset(&g.d, yd.data, 0, ath_tensor_nbytes(&yd), ATH_STREAM_COMPUTE));
+        ATH_EXPECT_OK(ath_moe_experts_split(&g.d, &xd, &idd, &ex, ws, &hd, &yd));
+        ath_tensor sr = down(&g, &yd);
+        const uint64_t moved = ath_moe_ws_streamed(ws) - before;
+        printf("    streamed: %llu experts copied\n", (unsigned long long)moved);
+        EXPECT_CLOSE(g, "moe streamed, tensor cores", yd, want, 0, 4);
+        if (pi == 0)
+            memcpy(first.data, sr.data, ath_tensor_nbytes(&sr));
+        else
+            ATH_EXPECT(memcmp(sr.data, first.data, ath_tensor_nbytes(&sr)) == 0);
+        ATH_EXPECT(moved == (places[pi] == 0 ? 2 * 3u : places[pi] == 1 ? 2 * 8u : 0u));   /* two passes */
+    }
 #undef PLACE
     ath_moe_ws_free(ws);
     ath_pool_free(&pool);
@@ -1542,7 +1614,7 @@ ATH_TEST(gpu_qwen4_ops)
 }
 
 static const ath_test_case tests[] = {
-    ATH_TEST_ENTRY(gpu_argument_checks), ATH_TEST_ENTRY(gpu_embed),       ATH_TEST_ENTRY(gpu_matmul),      ATH_TEST_ENTRY(gpu_gemv), ATH_TEST_ENTRY(gpu_matmul_q8_0), ATH_TEST_ENTRY(gpu_moe), ATH_TEST_ENTRY(gpu_moe_split), ATH_TEST_ENTRY(gpu_matmul_n), ATH_TEST_ENTRY(gpu_matmul_swiglu), ATH_TEST_ENTRY(gpu_scatter_rows), ATH_TEST_ENTRY(gpu_sample), ATH_TEST_ENTRY(gpu_presence), ATH_TEST_ENTRY(gpu_kv_q8), ATH_TEST_ENTRY(gpu_attn_long),
+    ATH_TEST_ENTRY(gpu_argument_checks), ATH_TEST_ENTRY(gpu_embed),       ATH_TEST_ENTRY(gpu_matmul),      ATH_TEST_ENTRY(gpu_gemv), ATH_TEST_ENTRY(gpu_matmul_q8_0), ATH_TEST_ENTRY(gpu_matmul_q8_0_mma), ATH_TEST_ENTRY(gpu_moe), ATH_TEST_ENTRY(gpu_moe_split), ATH_TEST_ENTRY(gpu_matmul_n), ATH_TEST_ENTRY(gpu_matmul_swiglu), ATH_TEST_ENTRY(gpu_scatter_rows), ATH_TEST_ENTRY(gpu_sample), ATH_TEST_ENTRY(gpu_presence), ATH_TEST_ENTRY(gpu_kv_q8), ATH_TEST_ENTRY(gpu_attn_long),
     ATH_TEST_ENTRY(gpu_norms),           ATH_TEST_ENTRY(gpu_add_rmsnorm),           ATH_TEST_ENTRY(gpu_rope),        ATH_TEST_ENTRY(gpu_elementwise),
     ATH_TEST_ENTRY(gpu_attn),            ATH_TEST_ENTRY(gpu_attn_mma),    ATH_TEST_ENTRY(gpu_conv),        ATH_TEST_ENTRY(gpu_gdn_gates),
     ATH_TEST_ENTRY(gpu_gdn),             ATH_TEST_ENTRY(gpu_gdn_chunk),

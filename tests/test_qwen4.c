@@ -250,6 +250,87 @@ ATH_TEST(qwen4_tiny_gpu)
     ath_arena_free(&a);
 }
 
+/* The decoder (step 17): the n-gram rows gathered inside the stream, so a
+ * recorded and replayed step gives the logits of the same step run
+ * directly, bit for bit, and the same tokens. On the sparse model the
+ * recording made before position graph_until is not replayed at it: the
+ * step is recorded again, and refused on a GPU until sparse attention
+ * runs there. */
+ATH_TEST(qwen4_tiny_decoder)
+{
+    GPU_OR_SKIP();
+    enum { NP = 5, NG = NTOK - NP };
+    ath_arena a, scratch;
+    ath_arena_init(&a, 0);
+    ath_arena_init(&scratch, 0);
+    ath_model m, ms;
+    tmpdir d, ds;
+    ATH_REQUIRE_OK(open_tiny_qwen4(&a, &m, &d, 7, false));
+    ATH_REQUIRE_OK(open_tiny_qwen4_budget(&a, &ms, &ds, 7, false, 4));
+    ATH_EXPECT_EQ_INT(ms.graph_until, 5);   /* groups of 2, a budget of 4: position 5 is the first sparse one */
+    const ath_sampler host = {0.8f, 0, 1, 0, 0};   /* sampling on the host: the logits come back */
+    double us[NG];
+    for (int i = 0; i < NG; i++)
+        us[i] = (i + 0.5) / NG;
+    for (int k = 0; k < 2; k++) {
+        const ath_model *mm = k ? &ms : &m;
+        const int np = k ? 2 : NP - 1;   /* the prompt: then steps at positions np, np + 1, ... */
+        ath_engine e;
+        ATH_REQUIRE_OK(ath_engine_open(&e, mm, 0, &a));
+        ATH_REQUIRE(e.family_ws != NULL);
+        /* directly: host logits, ath_sample_ref */
+        static float want_l[NG][Q4_V];
+        int32_t want[NG], tok = TOKENS[np];
+        ath_state sd, sg;
+        ATH_REQUIRE_OK(ath_engine_state(&e, &sd, ATH_DTYPE_BF16, NTOK, &a));
+        ATH_REQUIRE_OK(ath_model_forward(mm, &(ath_batch){.tokens = TOKENS, .n_tokens = np}, &sd, NULL, &scratch,
+                                         &e.exec));
+        int n_direct = 0;
+        for (int i = 0; i < NG; i++) {
+            ath_tensor l;
+            ATH_REQUIRE_OK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, Q4_V}, want_l[i], ATH_TIER_RAM));
+            const ath_status st = ath_model_forward(mm, &(ath_batch){.tokens = &tok, .n_tokens = 1, .logits = &l}, &sd,
+                                                    NULL, &scratch, &e.exec);
+            if (st != ATH_OK) {
+                ATH_EXPECT(k == 1 && st == ATH_ERR_UNSUPPORTED && sd.n_past == ms.graph_until);
+                break;
+            }
+            ATH_REQUIRE_OK(ath_sample_ref(&l, &host, us[i], &scratch, &tok));
+            want[i] = tok, n_direct++;
+        }
+        /* the decoder: the first step direct, the second recorded, the rest replayed */
+        ATH_REQUIRE_OK(ath_engine_state(&e, &sg, ATH_DTYPE_BF16, NTOK, &a));
+        ATH_REQUIRE_OK(ath_model_forward(mm, &(ath_batch){.tokens = TOKENS, .n_tokens = np}, &sg, NULL, &scratch,
+                                         &e.exec));
+        ath_decoder dc;
+        ATH_REQUIRE_OK(ath_decoder_open(&dc, &e, &sg, &host, &a));
+        int same_tokens = 0, same_logits = 0;
+        tok = TOKENS[np];
+        for (int i = 0; i < n_direct; i++) {
+            ATH_REQUIRE_OK(ath_decoder_step(&dc, tok, us[i], &tok));
+            same_tokens += tok == want[i];
+            same_logits += memcmp(dc.hlogits.data, want_l[i], sizeof want_l[i]) == 0;
+        }
+        printf("    %s: decoder %d of %d tokens and %d of %d logits as directly\n", k ? "sparse" : "dense", same_tokens,
+               n_direct, same_logits, n_direct);
+        ATH_EXPECT(same_tokens == n_direct && same_logits == n_direct);
+        ATH_EXPECT(dc.g.exec != NULL);
+        if (k == 1) {   /* position graph_until: recorded again, refused */
+            ATH_EXPECT_EQ_INT(sg.n_past, ms.graph_until);
+            ATH_EXPECT_STATUS(ath_decoder_step(&dc, tok, 0.5, &tok), ATH_ERR_UNSUPPORTED);
+            ATH_EXPECT_EQ_INT(sg.n_past, ms.graph_until);
+        }
+        ath_decoder_close(&dc);
+        ath_engine_close(&e);
+    }
+    ath_model_close(&m);
+    ath_model_close(&ms);
+    tmpdir_remove(&d);
+    tmpdir_remove(&ds);
+    ath_arena_free(&scratch);
+    ath_arena_free(&a);
+}
+
 /* ---- the real checkpoint -------------------------------------------------------- */
 
 static const char *qwen4_dir(void)
@@ -442,13 +523,24 @@ ATH_TEST(qwen4_real_golden_gpu)
                                      &s2, NULL, &x.scratch, &e.exec));
     ATH_EXPECT(kl_gate("GPU q8_0, golden calls", l1, x.lg32->t.data, x.lg->t.data, x.N, V, TOL_Q8_KL_RATIO));
     ATH_EXPECT(kl_gate("GPU q8_0, one call", l2, x.lg32->t.data, x.lg->t.data, x.N, V, TOL_Q8_KL_RATIO));
+
+    /* step 17: the experts of every pass streamed to the device and run on
+     * the tensor cores (a prompt's path, here from one token on) */
+    ATH_REQUIRE_OK(ath_moe_ws_stream_min(e.tier->ws, 1));
+    ATH_REQUIRE_OK(ath_state_reset(&s2, &x.m));
+    const uint64_t before = ath_moe_ws_streamed(e.tier->ws);
+    ATH_REQUIRE_OK(ath_model_forward(&x.m, &(ath_batch){.tokens = x.tok->t.data, .n_tokens = (int32_t)x.N, .logits = &all},
+                                     &s2, NULL, &x.scratch, &e.exec));
+    printf("    %llu experts streamed\n", (unsigned long long)(ath_moe_ws_streamed(e.tier->ws) - before));
+    ATH_EXPECT(ath_moe_ws_streamed(e.tier->ws) > before);
+    ATH_EXPECT(kl_gate("GPU q8_0, experts streamed", l2, x.lg32->t.data, x.lg->t.data, x.N, V, TOL_Q8_KL_RATIO));
     ath_engine_close(&e);
     golden_close(&x);
 }
 
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(qwen4_tiny_binding), ATH_TEST_ENTRY(qwen4_tiny_pieces),  ATH_TEST_ENTRY(qwen4_tiny_sparse),
-    ATH_TEST_ENTRY(qwen4_tiny_gpu),     ATH_TEST_ENTRY(qwen4_real_binding), ATH_TEST_ENTRY(qwen4_real_golden),
+    ATH_TEST_ENTRY(qwen4_tiny_gpu),     ATH_TEST_ENTRY(qwen4_tiny_decoder), ATH_TEST_ENTRY(qwen4_real_binding), ATH_TEST_ENTRY(qwen4_real_golden),
     ATH_TEST_ENTRY(qwen4_real_golden_gpu),
 };
 
