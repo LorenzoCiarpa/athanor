@@ -21,6 +21,7 @@
 #include "core/json.h"
 #include "core/safetensors.h"
 #include "infer/engine.h"
+#include "infer/spec.h"
 #include "model/model.h"
 #include "models/mistral5/mistral5.h"
 
@@ -635,6 +636,133 @@ ATH_TEST(mistral5_tiny_decoder)
     golden_close(&x);
 }
 
+/* The draft head on every row of a prompt, one row a call, against the
+ * reference's logits; on the CPU, or an engine. */
+static ath_status draft_rows(fwd_golden *x, const prompt *p, ath_engine *e, ath_dtype act, float *out, float *batch)
+{
+    const int64_t V = x->m.vocab_size, H = x->m.hidden_size, N = p->N;
+    const ath_exec cpu = {.pool = &x->pool}, *ex = e ? &e->exec : &cpu;
+    ath_state s;
+    ATH_CHECK(e ? ath_engine_state(e, &s, act, (int32_t)N, &x->a) : ath_state_init(&s, &x->m, act, (int32_t)N, &x->a));
+    ath_tensor h, l;
+    ATH_CHECK(ath_tensor_init(&h, act, 2, (int64_t[]){N, H}, NULL, e ? ATH_TIER_VRAM : ATH_TIER_RAM));
+    if (e)
+        ATH_CHECK(ath_dev_alloc(&e->dev, ath_tensor_nbytes(&h), &h.data));
+    else if (!(h.data = ath_arena_alloc(&x->a, ath_tensor_nbytes(&h), 64)))
+        return ATH_ERR_NOMEM;
+    ath_status st = ath_model_forward(&x->m, &(ath_batch){.tokens = p->ids, .n_tokens = (int32_t)N, .hidden = &h}, &s,
+                                      NULL, &x->scratch, ex);
+    for (int64_t t = 0; st == ATH_OK && t + 1 < N; t++) {
+        ath_tensor r;
+        ATH_CHECK(ath_tensor_slice(&h, 0, t, 1, &r));
+        ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, V}, out + t * V, ATH_TIER_RAM));
+        st = ath_model_draft(&x->m, &(ath_draft){.tokens = p->ids + t + 1, .hidden = &r, .n_tokens = 1,
+                                                 .pos0 = (int32_t)t, .logits = &l}, &s, &x->scratch, ex);
+    }
+    if (st == ATH_OK) {   /* all in one call: the last row's logits */
+        ath_tensor r;
+        ATH_CHECK(ath_tensor_slice(&h, 0, 0, N - 1, &r));
+        ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, V}, batch, ATH_TIER_RAM));
+        st = ath_model_draft(&x->m, &(ath_draft){.tokens = p->ids + 1, .hidden = &r, .n_tokens = (int32_t)N - 1,
+                                                 .logits = &l}, &s, &x->scratch, ex);
+    }
+    if (e)
+        ath_dev_free(&e->dev, h.data);
+    return st;
+}
+
+ATH_TEST(mistral5_tiny_draft)
+{
+    fwd_golden x;
+    if (!tiny_open(&x))
+        ATH_SKIP("no tiny model (tests/golden/dump_mistral5.py --tiny)");
+    ATH_REQUIRE(x.m.n_draft_layers == 1);
+    const int64_t V = x.m.vocab_size;
+    ath_engine e;
+    const bool gpu = ath_gpu_count() > 0;
+    if (gpu)
+        ATH_REQUIRE_OK(ath_engine_open_tier(&e, &x.m, 0, &(ath_place_opts){.slots = 4, .draft = true}, &x.a));
+    for (int g = 0; g <= gpu; g++)
+        for (int i = 0; i < N_PROMPTS; i++) {
+            prompt p;
+            ATH_REQUIRE(get_prompt(&x, PROMPTS[i], &p));
+            const ath_tensor *want = record(&x, PROMPTS[i], "draft32");
+            ATH_REQUIRE(want && want->dtype == ATH_DTYPE_F32 && want->shape[0] == p.N - 1 && want->shape[1] == V);
+            float *l = floats(&x, p.N * V), *b = floats(&x, V);
+            ATH_REQUIRE_OK(draft_rows(&x, &p, g ? &e : NULL, ATH_DTYPE_F32, l, b));
+            const double s = score(l, want->data, (p.N - 1) * V), sb = score(b, l + (p.N - 2) * V, V);
+            printf("    %s %s, f32: draft logits within %.2e of the reference; the rows in one call %.2e\n",
+                   g ? "GPU" : "CPU", PROMPTS[i], s, sb);
+            ATH_EXPECT(s <= 1e-4 && sb <= 1e-5);
+        }
+    if (gpu)
+        ath_engine_close(&e);
+    golden_close(&x);
+}
+
+/* Speculative decoding gives the tokens of plain decoding, whatever the
+ * guesses: greedy and sampled, across the first sparse position. */
+static void spec_against_plain(ath_test *t_, fwd_golden *x, ath_engine *e, const char *where)
+{
+    enum { NP = 5, NG = 60 };
+    const int64_t V = x->m.vocab_size;
+    const ath_exec cpu = {.pool = &x->pool}, *ex = e ? &e->exec : &cpu;
+    static const ath_sampler ps[] = {{0, 0, 1, 0, 0}, {0.8f, 20, 0.9f, 0, 0}};
+    prompt p;
+    ATH_REQUIRE(get_prompt(x, "prose", &p));
+    ath_state s;
+    ATH_REQUIRE_OK(e ? ath_engine_state(e, &s, ATH_DTYPE_BF16, NP + NG + 8, &x->a)
+                     : ath_state_init(&s, &x->m, ATH_DTYPE_BF16, NP + NG + 8, &x->a));
+    float *lg = floats(x, V);
+    ath_tensor l;
+    ATH_REQUIRE_OK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, V}, lg, ATH_TIER_RAM));
+    for (size_t k = 0; k < ATH_ARRAY_LEN(ps); k++) {
+        int32_t want[NG], got[NG + 1];
+        double u[NG + 1];
+        for (int i = 0; i <= NG; i++)
+            u[i] = fmod(0.37 + 0.61803398875 * i, 1.0);
+        ATH_REQUIRE_OK(ath_state_reset(&s, &x->m));
+        for (int i = 0; i < NG; i++) {
+            const ath_batch b = {.tokens = i ? &want[i - 1] : p.ids, .n_tokens = i ? 1 : NP, .logits = &l};
+            ATH_REQUIRE_OK(ath_model_forward(&x->m, &b, &s, NULL, &x->scratch, ex));
+            ATH_REQUIRE_OK(ath_sample_ref(&l, &ps[k], u[i], &x->scratch, &want[i]));
+        }
+        ath_spec sp;
+        ATH_REQUIRE_OK(ath_state_reset(&s, &x->m));
+        ATH_REQUIRE_OK(ath_spec_open(&sp, &x->m, &s, ex, &ps[k], 64, &x->a));
+        ATH_REQUIRE_OK(ath_spec_feed(&sp, p.ids, NP, lg));
+        ATH_REQUIRE_OK(ath_sample_ref(&l, &ps[k], u[0], &sp.scratch, &got[0]));
+        ATH_REQUIRE_OK(ath_spec_begin(&sp, got[0]));
+        for (int i = 1; i < NG;) {
+            int32_t out[2], n = 0;
+            ATH_REQUIRE_OK(ath_spec_step(&sp, &u[i], out, &n));
+            for (int j = 0; j < n; j++)
+                got[i++] = out[j];
+        }
+        const bool same = memcmp(got, want, sizeof want) == 0;
+        printf("    %s, %s: %s as plain decoding; %llu passes, %llu of %llu guesses kept, %llu reruns\n", where,
+               k ? "sampled" : "greedy", same ? "the same tokens" : "NOT the same tokens", (unsigned long long)sp.passes,
+               (unsigned long long)sp.accepted, (unsigned long long)sp.guesses, (unsigned long long)sp.reruns);
+        ATH_EXPECT(same);
+        ath_spec_close(&sp);
+    }
+}
+
+ATH_TEST(mistral5_tiny_spec)
+{
+    fwd_golden x;
+    if (!tiny_open(&x))
+        ATH_SKIP("no tiny model (tests/golden/dump_mistral5.py --tiny)");
+    spec_against_plain(t_, &x, NULL, "CPU");
+    if (ath_gpu_count() > 0) {
+        ath_engine e;
+        ATH_REQUIRE_OK(ath_engine_open_tier(&e, &x.m, 0, &(ath_place_opts){.slots = 4, .draft = true}, &x.a));
+        spec_against_plain(t_, &x, &e, "GPU");
+        ath_engine_close(&e);
+    }
+    golden_close(&x);
+}
+
 /* One prompt in f32 on the CPU, the streams entering every block: where a
  * difference from the reference begins. */
 ATH_TEST(mistral5_real_residual)
@@ -723,6 +851,8 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(mistral5_tiny_bf16),
     ATH_TEST_ENTRY(mistral5_tiny_gpu),
     ATH_TEST_ENTRY(mistral5_tiny_decoder),
+    ATH_TEST_ENTRY(mistral5_tiny_draft),
+    ATH_TEST_ENTRY(mistral5_tiny_spec),
     ATH_TEST_ENTRY(mistral5_real_residual),
     ATH_TEST_ENTRY(mistral5_real_golden),
     ATH_TEST_ENTRY(mistral5_real_golden_gpu),

@@ -107,6 +107,27 @@ static ath_status parse_pattern(const ath_json *p, ath_m5_config *c, ath_arena *
     return ATH_OK;
 }
 
+/* The draft head: one layer, shaped as the main attention blocks with a MoE. */
+static ath_status parse_draft(const ath_json *p, ath_m5_config *c)
+{
+    const ath_json *d = ath_json_get(p, "mtp");
+    c->has_draft = d && d->type != ATH_JSON_NULL;
+    if (!c->has_draft)
+        return ATH_OK;
+    ATH_CHECK(expect_int(p, "mtp.n_layers", 1));
+    ATH_CHECK(expect_bool(p, "mtp.is_moe", true));
+    ATH_CHECK(expect_bool(p, "mtp.shortcut_moe", true));
+    ATH_CHECK(expect_str(p, "mtp.norm_strategy", "megatron"));
+    ATH_CHECK(expect_str(p, "mtp.target_activation_layers", "-1"));
+    ATH_CHECK(expect_str(p, "mtp.nope", "nope"));
+    ATH_CHECK(expect_none(p, "mtp.ragged_attention"));
+    ATH_CHECK(expect_int(p, "mtp.dsa.topk", c->ix_topk));
+    ATH_CHECK(expect_int(p, "mtp.dsa.n_heads", c->ix_heads));
+    ATH_CHECK(expect_int(p, "mtp.dsa.head_dim", c->ix_dim));
+    ATH_CHECK(expect_bool(p, "mtp.dsa.fp8_indexer", true));
+    return expect_bool(p, "mtp.dsa.fp8_kv_cache", false);
+}
+
 ath_status ath_m5_config_parse(ath_m5_config *c, ath_arena *a, const ath_json *p)
 {
     memset(c, 0, sizeof *c);
@@ -176,5 +197,6 @@ ath_status ath_m5_config_parse(ath_m5_config *c, ath_arena *a, const ath_json *p
     if (c->hidden % c->qblock || c->dense_inter % c->qblock || c->latent % c->qblock || c->expert_inter % c->qblock ||
         (c->n_heads * (int64_t)c->head_dim) % c->qblock)
         return fail("dim", "or another width is not a multiple of the quantization block");
+    ATH_CHECK(parse_draft(p, c));
     return parse_pattern(p, c, a);
 }

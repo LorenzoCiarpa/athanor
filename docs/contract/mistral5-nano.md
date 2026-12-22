@@ -37,7 +37,7 @@ Step 19 of the plan (`docs/PLAN.md` §13). A hybrid text model: 40 blocks, 32 mi
 | `gdp` | 24 heads, keys 128, values 64, convolution 4, gate `mamba2`, decay `softplus` without lower bound, `num_householder` 3 | |
 | `residual.wide_residual` | 3 streams, `max_forget` 0.1 | |
 | `quantization` | e4m3 blocks of 32, activations dynamic | which tensors: those with a `qscale_weight` |
-| `mtp` | 1 layer, `depth` 3, its KV cache not FP8 | not in the first round |
+| `mtp` | 1 layer, `depth` 3, its KV cache not FP8 | the draft head, below; without `mtp_*` tensors there is none |
 | `max_position_embeddings` | 1,048,576 | no positions are computed: a limit only |
 
 **The pattern.** `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`: `M` GDP, `*` sparse attention, `-` dense FFN, `E` MoE. A block is a mixer (`M` or `*`) and the FFN right after it, if there is one: 40 blocks, 28 with a MoE, 4 with a dense FFN, 8 with none (the `M` before each `*`). Tensor names keep sublayer indices: a mixer's tensors are under its own index; **a MoE's tensors are under its mixer's index** (`layers.5` holds attention and MoE, and `layers.6` does not exist); a dense FFN's are under its own (`layers.1.ffn`). Attention is at 5, 12, 21, 30, 39, 48, 57, 64. Checked against the index (2026-12-22).
@@ -71,7 +71,7 @@ BF16 unless said; `qs` is a `qscale_weight` (F32, [rows, columns / 32]) beside t
 | `experts.E.w1.weight`, `.weight_scale` (U8) | [4096, 384], [4096, 24] | 14,336 each |
 | `experts.E.w2.weight`, `.weight_scale` (U8) | [768, 2048], [768, 128] | 14,336 each |
 
-Outside the layers: `tok_embeddings.weight` and `output.weight` [262144, 3072], `norm.weight` [3072], `wide_residual_readout.read_logit` [3]. Ignored groups: `vision_encoder.`, `patch_merger.`, `pre_mm_projector_norm.`, `vision_language_adapter.` (images are out of scope) and, until the drafts, `mtp_` (one layer with a MoE of 512 experts, `mtp_linear` [3072, 6144] + qs, `mtp_norm`, `mtp_norm_e`, `mtp_norm_h`).
+Outside the layers: `tok_embeddings.weight` and `output.weight` [262144, 3072], `norm.weight` [3072], `wide_residual_readout.read_logit` [3]. Ignored groups: `vision_encoder.`, `patch_merger.`, `pre_mm_projector_norm.`, `vision_language_adapter.` (images are out of scope). The draft head: `mtp_layers.0.` (an attention block with a MoE of 512 experts, named as above, without the residual's logits), `mtp_linear.weight` [3072, 6144] + qs, `mtp_norm`, `mtp_norm_e`, `mtp_norm_h` `.weight` [3072].
 
 ## Number formats
 
@@ -159,9 +159,16 @@ y    = Σ_top a_e · w2_e act(w1_e z)               the inputs of w1 and w2 quan
 routed = routed_expert_up_proj · norm(y)          norm: routed_expert_norm
 ```
 
-### The MTP head (not in the first round)
+### The MTP head
 
-`x = mtp_linear([mtp_norm_e(embed(next token)), mtp_norm_h(hidden)])`, `hidden` the output of the final norm; one layer (sparse attention, MoE) with an ordinary residual, the experts fed `shortcut_moe_pre_norm(x)`; `mtp_norm`; the model's `output`. Applied up to 3 times in a row.
+```
+x  = mtp_linear([mtp_norm_e(embed(next token)), mtp_norm_h(hidden)])     MXFP8; hidden: the final norm's output
+r  = x + attention(attention_norm(x))                                    keys and values cached in bf16, not FP8
+x' = r + (shared(ffn_norm(r)) + routed(shortcut_moe_pre_norm(x)))        the routed experts read x, before the attention
+logits = output · mtp_norm(x')
+```
+
+The reference applies it up to 3 times in a row, each time on its own output (`mtp_norm(x')` as `hidden`) and its own guess; athanor once (`src/infer/spec.h`).
 
 ## The state of a sequence
 
@@ -194,4 +201,4 @@ Tools and settings come once, before the first user message. JSON is Python's `j
 
 ## Not in scope
 
-Images; the MTP head until the plan's phase 6.
+Images; the MTP head's second and third application.

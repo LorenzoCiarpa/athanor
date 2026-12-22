@@ -24,7 +24,8 @@ typedef struct {
     const ath_m5_config *c;
     uint32_t             cap;
     int32_t              layer;     /* the block bound now, -1: global params  */
-    int32_t              at;        /* the index in its tensors' names         */
+    char                 stem[32];  /* its tensors' names begin so: "layers.5."; "" global */
+    uint32_t             flags;     /* of every param: ATH_P_DRAFT in the draft head       */
 } binder;
 
 /* The tensor `name` as a param; rows × cols, or a vector for cols 0. */
@@ -44,31 +45,29 @@ static ath_status bind_named(binder *b, const char *name, int64_t rows, int64_t 
     }
     ATH_ASSERT(b->m->n_params < b->cap);
     ath_param *p = &b->m->params[b->m->n_params++];
-    *p = (ath_param){.t = e->t, .role = role, .layer = b->layer, .expert = expert, .flags = flags, .name = e->name};
+    *p = (ath_param){.t = e->t, .role = role, .layer = b->layer, .expert = expert, .flags = flags | b->flags,
+                      .name = e->name};
     *out = p;
     return ATH_OK;
 }
 
-/* A bf16 tensor of the block: layers.<at>.<suffix> (global: <suffix>). */
+/* A bf16 tensor of the block: <stem><suffix>. */
 static ath_status bind(binder *b, const char *suffix, int64_t rows, int64_t cols, ath_role role, uint32_t flags,
                        const ath_param **out)
 {
     char name[192];
-    if (b->layer >= 0)
-        snprintf(name, sizeof name, "layers.%d.%s", b->at, suffix);
-    else
-        snprintf(name, sizeof name, "%s", suffix);
+    snprintf(name, sizeof name, "%s%s", b->stem, suffix);
     return bind_named(b, name, rows, cols, ATH_DTYPE_BF16, role, -1, flags, out);
 }
 
-/* A weight that runs in MXFP8: <stem>.weight and <stem>.qscale_weight. */
-static ath_status bind_fp8(binder *b, const char *stem, int64_t rows, int64_t cols, ath_role role, uint32_t flags,
+/* A weight that runs in MXFP8: <what>.weight and <what>.qscale_weight. */
+static ath_status bind_fp8(binder *b, const char *what, int64_t rows, int64_t cols, ath_role role, uint32_t flags,
                            ath_m5_w *w)
 {
     char name[192];
-    snprintf(name, sizeof name, "layers.%d.%s.weight", b->at, stem);
+    snprintf(name, sizeof name, "%s%s.weight", b->stem, what);
     ATH_CHECK(bind_named(b, name, rows, cols, ATH_DTYPE_BF16, role, -1, flags | ATH_P_E4M3, &w->w));
-    snprintf(name, sizeof name, "layers.%d.%s.qscale_weight", b->at, stem);
+    snprintf(name, sizeof name, "%s%s.qscale_weight", b->stem, what);
     return bind_named(b, name, rows, cols / b->c->qblock, ATH_DTYPE_F32, ATH_ROLE_OTHER, -1,
                       (flags & SHARED) | ATH_P_SCALE, &w->qs);
 }
@@ -77,9 +76,9 @@ static ath_status bind_fp8(binder *b, const char *stem, int64_t rows, int64_t co
 static ath_status bind_fp4(binder *b, int32_t expert, int k, int64_t rows, int64_t cols, ath_role role, ath_m5_w *w)
 {
     char name[192];
-    snprintf(name, sizeof name, "layers.%d.experts.%d.w%d.weight", b->at, expert, k);
+    snprintf(name, sizeof name, "%sexperts.%d.w%d.weight", b->stem, expert, k);
     ATH_CHECK(bind_named(b, name, rows, cols / 2, ATH_DTYPE_U8, role, expert, 0, &w->w));
-    snprintf(name, sizeof name, "layers.%d.experts.%d.w%d.weight_scale", b->at, expert, k);
+    snprintf(name, sizeof name, "%sexperts.%d.w%d.weight_scale", b->stem, expert, k);
     ATH_CHECK(bind_named(b, name, rows, cols / b->c->qblock, ATH_DTYPE_U8, ATH_ROLE_OTHER, expert, ATH_P_SCALE, &w->qs));
     /* ATH_DTYPE_MXFP4 is the two one after the other, and so are they in the
      * published files: the CPU reads an expert where it lies */
@@ -143,10 +142,11 @@ static ath_status bind_moe(binder *b, ath_m5_layer *L, ath_arena *a)
     const ath_m5_config *c = b->c;
     const int64_t h = c->hidden, z = c->latent, ie = c->expert_inter;
     char name[96];
-    ATH_CHECK(bind(b, "shortcut_moe_reader.read_logit", ATH_M5_STREAMS, 0, ATH_ROLE_GATE, SENS, &L->moe_read));
+    if (!(b->flags & ATH_P_DRAFT))   /* the draft head has one stream */
+        ATH_CHECK(bind(b, "shortcut_moe_reader.read_logit", ATH_M5_STREAMS, 0, ATH_ROLE_GATE, SENS, &L->moe_read));
     ATH_CHECK(bind(b, "shortcut_moe_pre_norm.weight", h, 0, ATH_ROLE_NORM, 0, &L->moe_norm));
     ATH_CHECK(bind(b, "gate.weight", c->n_experts, h, ATH_ROLE_ROUTER, SENS, &L->router));
-    snprintf(name, sizeof name, "layers.%d.router_biases", b->at);
+    snprintf(name, sizeof name, "%srouter_biases", b->stem);
     ATH_CHECK(bind_named(b, name, c->n_experts, 0, ATH_DTYPE_F32, ATH_ROLE_OTHER, -1, SENS, &L->router_bias));
     ATH_CHECK(bind(b, "routed_expert_down_proj.weight", z, h, ATH_ROLE_MLP_IN, 0, &L->down));
     L->ex_w1 = ath_arena_zalloc(a, (size_t)c->n_experts * sizeof *L->ex_w1, _Alignof(ath_m5_w));
@@ -164,6 +164,25 @@ static ath_status bind_moe(binder *b, ath_m5_layer *L, ath_arena *a)
     return bind_fp8(b, "shared_experts.w2", h, ie, ATH_ROLE_MLP_OUT, SHARED | RESID, &L->w2);
 }
 
+/* The draft head (mtp_*): one attention block with a MoE on an ordinary
+ * residual, its input projection and its norms. */
+static ath_status bind_draft(binder *b, ath_m5_model *q, ath_arena *a)
+{
+    const int64_t h = b->c->hidden;
+    b->flags = ATH_P_DRAFT;
+    b->layer = b->c->n_blocks;
+    b->stem[0] = '\0';
+    ATH_CHECK(bind_fp8(b, "mtp_linear", h, 2 * h, ATH_ROLE_MIX_IN, 0, &q->d_linear));
+    ATH_CHECK(bind(b, "mtp_norm_e.weight", h, 0, ATH_ROLE_NORM, 0, &q->d_enorm));
+    ATH_CHECK(bind(b, "mtp_norm_h.weight", h, 0, ATH_ROLE_NORM, 0, &q->d_hnorm));
+    ATH_CHECK(bind(b, "mtp_norm.weight", h, 0, ATH_ROLE_NORM, 0, &q->d_norm));
+    snprintf(b->stem, sizeof b->stem, "mtp_layers.0.");
+    ATH_CHECK(bind(b, "attention_norm.weight", h, 0, ATH_ROLE_NORM, 0, &q->draft.mix_norm));
+    ATH_CHECK(bind_attention(b, &q->draft));
+    ATH_CHECK(bind(b, "ffn_norm.weight", h, 0, ATH_ROLE_NORM, 0, &q->draft.ffn_norm));
+    return bind_moe(b, &q->draft, a);
+}
+
 /* ---- entry point -------------------------------------------------------------- */
 
 static const ath_ignored ignored_groups[] = {
@@ -171,7 +190,6 @@ static const ath_ignored ignored_groups[] = {
     {.prefix = "patch_merger.", .reason = "vision encoder: text path only"},
     {.prefix = "pre_mm_projector_norm.", .reason = "vision encoder: text path only"},
     {.prefix = "vision_language_adapter.", .reason = "vision encoder: text path only"},
-    {.prefix = "mtp_", .reason = "multi-token prediction head: step 19.6"},
 };
 
 static bool has_prefix(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
@@ -195,14 +213,14 @@ ath_status ath_m5_bind(ath_model *m, ath_arena *a, ath_m5_model *q)
         const ath_m5_block *B = &c->block[l];
         ath_m5_layer *L = &q->layer[l];
         b.layer = l;
-        b.at = B->mixer_at;
+        snprintf(b.stem, sizeof b.stem, "layers.%d.", B->mixer_at);
         ATH_CHECK(bind_conn(&b, "attention_connection", &L->mix_conn));
         ATH_CHECK(bind(&b, "attention_norm.weight", h, 0, ATH_ROLE_NORM, 0, &L->mix_norm));
         ATH_CHECK(B->mixer == ATH_M5_GDP ? bind_gdp(&b, L) : bind_attention(&b, L));
         if (B->ffn == ATH_M5_NO_FFN)
             continue;
         if (B->ffn == ATH_M5_DENSE)
-            b.at = B->ffn_at;
+            snprintf(b.stem, sizeof b.stem, "layers.%d.", B->ffn_at);
         ATH_CHECK(bind_conn(&b, "ffn_connection", &L->ffn_conn));
         ATH_CHECK(bind(&b, "ffn_norm.weight", h, 0, ATH_ROLE_NORM, 0, &L->ffn_norm));
         if (B->ffn == ATH_M5_MOE) {
@@ -213,9 +231,12 @@ ath_status ath_m5_bind(ath_model *m, ath_arena *a, ath_m5_model *q)
         }
     }
     b.layer = -1;
+    b.stem[0] = '\0';
     ATH_CHECK(bind(&b, "wide_residual_readout.read_logit", ATH_M5_STREAMS, 0, ATH_ROLE_GATE, SENS, &q->final_read));
     ATH_CHECK(bind(&b, "norm.weight", h, 0, ATH_ROLE_NORM, 0, &q->final_norm));
     ATH_CHECK(bind(&b, "output.weight", v, h, ATH_ROLE_LM_HEAD, SENS, &q->head));
+    if (q->n_draft)
+        ATH_CHECK(bind_draft(&b, q, a));
 
     for (uint32_t i = 0; i < m->ckpt.n_tensors; i++) {
         const ath_ckpt_tensor *e = &m->ckpt.tensors[i];

@@ -27,7 +27,9 @@ tests/golden/data/tiny-mistral5/{model/,golden.safetensors,manifest.json}.
 Per prompt <p>: <p>.tokens, <p>.calls (the sizes of the calls: the prompt,
 then one token at a time), <p>.logits (the bf16 run, kept in f32), <p>.logits32 [T, vocab]; for
 the prompt named by `residual` in the manifest also <p>.residual32
-[blocks + 1, T, 3 hidden], the streams entering every block and the readout.
+[blocks + 1, T, 3 hidden], the streams entering every block and the readout;
+<p>.draft, <p>.draft32 [T - 1, vocab]: the MTP head's logits from row t of the
+main model and token t + 1.
 """
 
 import argparse
@@ -215,9 +217,10 @@ class Model:
             out.append(R.r(z @ W["wo"].T))
         return out
 
-    def attention(self, at, xs):
-        p, ck, pre = self.p, self.ck, f"layers.{at}.attention."
-        d, ix = p["dsa"], pre + "indexer."
+    def attention(self, layer, xs, d):
+        """`layer` "layers.5.", d its dsa settings."""
+        p, ck, pre = self.p, self.ck, layer + "attention."
+        ix = pre + "indexer."
         nh, hd, ih, idim, topk = p["n_heads"], p["head_dim"], d["n_heads"], d["head_dim"], d["topk"]
         W = {n: self.fp8(pre + n) for n in ("wq", "wk", "wv", "wo", "indexer.wq_b")}
         ik, iw = ck.get(ix + "wk.weight"), ck.get(ix + "weights_proj.weight")
@@ -234,8 +237,9 @@ class Model:
             T = x.shape[0]
             xq = R.q(x)
             q = R.r(xq @ W["wq"].T).view(T, nh, hd)
-            k = quant(R.r(xq @ W["wk"].T), 128)
-            v = quant(R.r(xq @ W["wv"].T), 128)
+            k, v = R.r(xq @ W["wk"].T), R.r(xq @ W["wv"].T)
+            if d["fp8_kv_cache"]:
+                k, v = quant(k, 128), quant(v, 128)
             qi = quant(R.r(R.q(layernorm(R, x, *nq)) @ W["indexer.wq_b"].T).view(T, ih, idim), 128)
             ki = quant(layernorm(R, R.r(x @ ik.T), *nk), 128)
             wi = R.r(x @ iw.T)
@@ -255,8 +259,8 @@ class Model:
         w1, w2 = self.fp8(stem + ".w1"), self.fp8(stem + ".w2")
         return [R.r(R.q(self.act(R, R.r(R.q(x) @ w1.T))) @ w2.T) for R, x in xs]
 
-    def moe(self, at, xs):
-        m, ck, pre = self.p["moe"], self.ck, f"layers.{at}."
+    def moe(self, pre, xs):
+        m, ck = self.p["moe"], self.ck
         gate, bias = ck.get(pre + "gate.weight"), ck.get(pre + "router_biases")
         down, up = ck.get(pre + "routed_expert_down_proj.weight"), ck.get(pre + "routed_expert_up_proj.weight")
         nw = ck.get(pre + "routed_expert_norm.weight")
@@ -276,8 +280,30 @@ class Model:
                     y[r] += a[r, c, None] * R.r(R.q(self.act(R, R.r(z[r] @ w1.T))) @ w2.T)
         return [R.r(self.norm(R, R.r(y), nw) @ up.T) for R, _, _, _, y in todo]
 
+    def draft(self, seqs, H):
+        """The MTP head once over every prompt: row t reads token t + 1 and the final norm's output at t, and
+        guesses token t + 2. Logits [T - 1, vocab] of every (run, prompt)."""
+        ck, pre = self.ck, "mtp_layers.0."
+        emb, w = ck.get("tok_embeddings.weight"), self.fp8("mtp_linear")
+        ne, nh, no = (ck.get(f"mtp_norm{s}.weight") for s in ("_e", "_h", ""))
+        Rs = [R for R, _, _ in seqs]
+
+        def norms(name, X):
+            n = ck.get(pre + name + ".weight")
+            return [(R, self.norm(R, x, n)) for R, x in zip(Rs, X)]
+
+        X = [R.r(R.q(torch.cat([self.norm(R, emb[torch.tensor(ids[1:])], ne), self.norm(R, h[:-1], nh)], -1)) @ w.T)
+             for (R, _, ids), h in zip(seqs, H)]
+        del emb, w
+        c = norms("shortcut_moe_pre_norm", X)
+        X = [R.r(x + y) for R, x, y in zip(Rs, X, self.attention(pre, norms("attention_norm", X), self.p["mtp"]["dsa"]))]
+        f = self.dense(pre + "shared_experts", norms("ffn_norm", X))
+        X = [R.r(x + R.r(a + b)) for R, x, a, b in zip(Rs, X, f, self.moe(pre, c))]
+        head = ck.get("output.weight").T
+        return {(R.name, n): R.r(self.norm(R, x, no) @ head) for (R, n, _), x in zip(seqs, X)}
+
     def forward(self, prompts, runs, log):
-        """Logits of every (run, prompt), and the streams of RESIDUAL in f32."""
+        """Logits of every (run, prompt), the draft head's, and the streams of RESIDUAL in f32."""
         ck = self.ck
         emb = ck.get("tok_embeddings.weight")
         seqs = [(R, n, ids) for R in runs for n, ids in prompts.items()]
@@ -301,13 +327,13 @@ class Model:
 
             h = reads(pre + "attention_connection.reader", pre + "attention_norm", X)
             c = reads(pre + "shortcut_moe_reader", pre + "shortcut_moe_pre_norm", X) if ffn == "E" else None
-            u = self.gdp(at, h) if mixer == "M" else self.attention(at, h)
+            u = self.gdp(at, h) if mixer == "M" else self.attention(pre, h, self.p["dsa"])
             X = [self.write(R, pre + "attention_connection", x, y) for (R, _, _), x, y in zip(seqs, X, u)]
             if ffn:
                 fp = pre if ffn == "E" else f"layers.{at + 1}."
                 f = reads(fp + "ffn_connection.reader", fp + "ffn_norm", X)
                 if ffn == "E":
-                    u = [s + r for s, r in zip(self.dense(pre + "shared_experts", f), self.moe(at, c))]
+                    u = [s + r for s, r in zip(self.dense(pre + "shared_experts", f), self.moe(pre, c))]
                 else:
                     u = self.dense(fp + "ffn.ffn", f)
                 X = [self.write(R, fp + "ffn_connection", x, y) for (R, _, _), x, y in zip(seqs, X, u)]
@@ -315,8 +341,10 @@ class Model:
         keep()
         l, w = ck.get("wide_residual_readout.read_logit"), ck.get("norm.weight")
         head = ck.get("output.weight").T
-        return {(R.name, n): R.r(self.norm(R, self.read(R, l, x), w) @ head)
-                for (R, n, _), x in zip(seqs, X)}, torch.stack(res)
+        H = [self.norm(R, self.read(R, l, x), w) for (R, _, _), x in zip(seqs, X)]
+        logits = {(R.name, n): R.r(h @ head) for (R, n, _), h in zip(seqs, H)}
+        del head
+        return logits, self.draft(seqs, H), torch.stack(res)
 
 
 # ---- the tiny model ----------------------------------------------------------------------
@@ -336,6 +364,7 @@ def tiny_params(full):
     p["gdp"].update(TINY_GDP)
     pat = p["hybrid_layer_pattern"]
     p["n_layers"] = len(pat)
+    p["mtp"]["dsa"].update(topk=8)
     p["dsa"].update(topk=8, sharing=",".join("full" if c == "*" else "off" for c in pat))
     return p
 
@@ -369,6 +398,25 @@ def tiny_model(p, path, seed):
         vec(name + ".writer.write_logit", 3, WRITE, 0.5)       # small writes, as a trained model's
         vec(name + ".writer.discount.retention_logit", 3, 2.0)
 
+    def attention(a):
+        q = p["n_heads"] * p["head_dim"]
+        fp8(a + "wq", q, h), fp8(a + "wk", p["head_dim"], h), fp8(a + "wv", p["head_dim"], h), fp8(a + "wo", h, q)
+        a += "indexer."
+        fp8(a + "wq_b", dsa["n_heads"] * dsa["head_dim"], h)
+        mat(a + "wk", dsa["head_dim"], h), mat(a + "weights_proj", dsa["n_heads"], h)
+        for n, s in (("q_input_norm", h), ("k_norm", dsa["head_dim"])):
+            ones(a + n + ".weight", s), vec(a + n + ".bias", s, 0.0, 0.1)
+
+    def experts(a):
+        z, ie = moe["expert_latent_dim"], moe["expert_hidden_dim"]
+        mat(a + "gate", moe["num_experts"], h)
+        vec(a + "router_biases", moe["num_experts"], 0.0, 0.1, torch.float32)
+        fp8(a + "shared_experts.w1", ie, h), fp8(a + "shared_experts.w2", h, ie)
+        mat(a + "routed_expert_down_proj", z, h), mat(a + "routed_expert_up_proj", h, z)
+        ones(a + "routed_expert_norm.weight", z)
+        for e in range(moe["num_experts"]):
+            fp4w(f"{a}experts.{e}.w1", ie, z, 123), fp4w(f"{a}experts.{e}.w2", z, ie, 122)
+
     for i, ch in enumerate(p["hybrid_layer_pattern"]):
         a = f"layers.{i}."
         if ch in "M*":
@@ -387,30 +435,22 @@ def tiny_model(p, path, seed):
             vec(a + "decay.dt_bias", H, -1.0)
             ones(a + "o_norm.weight", H * dv)
         elif ch == "*":
-            a += "attention."
-            q = p["n_heads"] * p["head_dim"]
-            fp8(a + "wq", q, h), fp8(a + "wk", p["head_dim"], h), fp8(a + "wv", p["head_dim"], h), fp8(a + "wo", h, q)
-            a += "indexer."
-            fp8(a + "wq_b", dsa["n_heads"] * dsa["head_dim"], h)
-            mat(a + "wk", dsa["head_dim"], h), mat(a + "weights_proj", dsa["n_heads"], h)
-            for n, s in (("q_input_norm", h), ("k_norm", dsa["head_dim"])):
-                ones(a + n + ".weight", s), vec(a + n + ".bias", s, 0.0, 0.1)
+            attention(a + "attention.")
         elif ch == "-":
             conn(a + "ffn_connection"), ones(a + "ffn_norm.weight", h)
             fp8(a + "ffn.ffn.w1", p["hidden_dim"], h), fp8(a + "ffn.ffn.w2", h, p["hidden_dim"])
         else:
-            a, z, ie = f"layers.{mixer}.", moe["expert_latent_dim"], moe["expert_hidden_dim"]
+            a = f"layers.{mixer}."
             conn(a + "ffn_connection"), ones(a + "ffn_norm.weight", h)
             vec(a + "shortcut_moe_reader.read_logit", 3), ones(a + "shortcut_moe_pre_norm.weight", h)
-            mat(a + "gate", moe["num_experts"], h)
-            vec(a + "router_biases", moe["num_experts"], 0.0, 0.1, torch.float32)
-            fp8(a + "shared_experts.w1", ie, h), fp8(a + "shared_experts.w2", h, ie)
-            mat(a + "routed_expert_down_proj", z, h), mat(a + "routed_expert_up_proj", h, z)
-            ones(a + "routed_expert_norm.weight", z)
-            for e in range(moe["num_experts"]):
-                fp4w(f"{a}experts.{e}.w1", ie, z, 123), fp4w(f"{a}experts.{e}.w2", z, ie, 122)
+            experts(a)
     mat("tok_embeddings", p["vocab_size"], h, 1.0), mat("output", p["vocab_size"], h, 2.0 / math.sqrt(h))
     ones("norm.weight", h), vec("wide_residual_readout.read_logit", 3)
+    fp8("mtp_linear", h, 2 * h)
+    for n in ("mtp_norm", "mtp_norm_e", "mtp_norm_h", "mtp_layers.0.attention_norm", "mtp_layers.0.ffn_norm",
+              "mtp_layers.0.shortcut_moe_pre_norm"):
+        ones(n + ".weight", h)
+    attention("mtp_layers.0.attention."), experts("mtp_layers.0.")
     os.makedirs(path, exist_ok=True)
     with open(os.path.join(path, "params.json"), "w") as f:
         json.dump(p, f, indent=1)
@@ -442,7 +482,7 @@ def main():
                    for n, T in (("prose", 100), ("chat", 24), ("code", 7))}
     m = Model(path)
     runs = [Run("f32"), Run("bf16"), Run("noq")]
-    logits, res = m.forward(prompts, runs, (lambda s: None) if a.tiny else (lambda s: print(s, flush=True)))
+    logits, drafts, res = m.forward(prompts, runs, (lambda s: None) if a.tiny else (lambda s: print(s, flush=True)))
     tensors, recs = {f"{RESIDUAL}.residual32": res}, []
     for n, ids in prompts.items():
         l32, l16, lnq = (logits[(r, n)] for r in ("f32", "bf16", "noq"))
@@ -450,13 +490,17 @@ def main():
         tensors[f"{n}.calls"] = torch.tensor([len(ids) - DECODE] + [1] * DECODE, dtype=torch.int32)
         tensors[f"{n}.logits"] = l16
         tensors[f"{n}.logits32"] = l32
+        d32, d16 = drafts[("f32", n)], drafts[("bf16", n)]
+        tensors[f"{n}.draft"], tensors[f"{n}.draft32"] = d16, d32
+        kept = int((d32.argmax(-1) == l32[1:].argmax(-1)).sum())    # guesses that are the main model's choice
         nll = torch.nn.functional.cross_entropy(l32[:-1], torch.tensor(ids[1:])).item()
         k16, knq = kl(l32, l16), kl(l32, lnq)
-        recs.append({"name": n, "tokens": len(ids), "nll": nll, "kl_bf16_mean": k16.mean().item(),
+        recs.append({"name": n, "drafts_kept": kept, "drafts": len(ids) - 1, "tokens": len(ids), "nll": nll, "kl_bf16_mean": k16.mean().item(),
                      "kl_bf16_max": k16.max().item(), "kl_noq_mean": knq.mean().item(),
                      "argmax_differs": int((l16.argmax(-1) != l32.argmax(-1)).sum())})
         print(f"dump_mistral5.py: {n}: {len(ids)} tokens, NLL {nll:.3f}; KL against f32: bf16 "
-              f"{k16.mean().item():.3e}, without activation quantization {knq.mean().item():.3e}")
+              f"{k16.mean().item():.3e}, without activation quantization {knq.mean().item():.3e}; "
+              f"{kept} of {len(ids) - 1} drafts the model's choice")
     os.makedirs(out, exist_ok=True)
     save_file({k: v.contiguous() for k, v in tensors.items()}, os.path.join(out, "golden.safetensors"))
     with open(os.path.join(out, "manifest.json"), "w") as f:

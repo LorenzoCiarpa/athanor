@@ -8,9 +8,9 @@ A checkpoint in Mistral's own layout: `params.json`, `consolidated-*.safetensors
 | --- | --- | --- |
 | `mistral5.h` | `ath_m5_config`, `ath_m5_layer` (a block's params and states), `ath_m5_w` (a weight and its scales), `ath_m5_conn` (the residual's logits), `ath_m5_model`; private to this directory and its tests | 19.1 |
 | `config.c` | `params.json` → `ath_m5_config`; `match` on `hybrid_layer_pattern` and `gdp`; the pattern read into blocks; values the family does not implement rejected | 19.1 |
-| `weights.c` | checkpoint tensors → params, each weight followed by its scales (`ATH_P_SCALE`): MXFP8 (BF16 with F32 scales), MXFP4 (U8 with U8 scales); the vision encoder and the MTP head as ignored groups | 19.1 |
+| `weights.c` | checkpoint tensors → params, each weight followed by its scales (`ATH_P_SCALE`): MXFP8 (BF16 with F32 scales), MXFP4 (U8 with U8 scales); the MTP head as draft params, the vision encoder as ignored groups | 19.1 |
 | `family.c` | `ath_family_mistral5`: `load` (schedule, binding, state specs), the tokenizer file, the stop token | 19.1 |
-| `forward.c` | the forward pass on the CPU or a GPU: the three streams, Gated DeltaProduct, sparse attention (dense for the first `ix_topk` tokens), the dense FFN, the MoE in its latent space; MXFP8 products as bf16 products of values on the e4m3 grid (`ATH_P_E4M3`) | 19.4 |
+| `forward.c` | the forward pass on the CPU or a GPU: the three streams, Gated DeltaProduct, sparse attention (dense for the first `ix_topk` tokens), the dense FFN, the MoE in its latent space; MXFP8 products as bf16 products of values on the e4m3 grid (`ATH_P_E4M3`); the draft head, one guess per row | 19.4, 19.6 |
 | `text.c` | the pre-tokenizer (words split where the case changes, digits in groups of three from the right), the prompt of `mistral_common`'s v15, the output parser | 19.1 |
 
 Control tokens are written as `ATH_CONTROL_BYTE` and their name in rendered prompts and decoded output (`src/text/bpe.h`), so the text of a message cannot spell one.

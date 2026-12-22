@@ -46,6 +46,7 @@ typedef struct {
     int32_t n_experts, n_active, expert_inter, latent;
     double  routed_scale;
 
+    bool          has_draft;              /* params.json describes a draft head  */
     int32_t       qblock;                 /* columns per scale (FP8 and MXFP4)   */
     int32_t       n_blocks;
     ath_m5_block *block;                  /* [n_blocks]                          */
@@ -79,12 +80,22 @@ typedef struct {
     const ath_param *moe_read, *moe_norm, *router, *router_bias, *down, *up, *latent_norm;
     ath_m5_w        *ex_w1, *ex_w2;   /* [n_experts] each */
     int32_t          kv, ix_keys, conv_state, recurrent;
+    bool             kv_plain;        /* keys and values cached as they are, not in FP8 */
 } ath_m5_layer;
 
 typedef struct {
     ath_m5_config    c;
     ath_m5_layer    *layer;   /* [n_blocks] */
     const ath_param *embed, *head, *final_read, *final_norm;
+    /* The draft head (multi-token prediction), when the checkpoint has it:
+     * x = linear([norm_e(embed(t + 1)), norm_h(h_t)]), h the final norm's
+     * output, an attention block with a MoE on an ordinary residual, the
+     * routed experts fed from before the attention; norm, the main head */
+    int32_t          n_draft;   /* 0 or 1 */
+    ath_m5_layer     draft;
+    ath_m5_w         d_linear;
+    const ath_param *d_enorm, *d_hnorm, *d_norm;
+    int32_t          d_hidden;  /* state: its input waiting for the next token */
 } ath_m5_model;
 
 /* config.c */
@@ -97,6 +108,7 @@ ath_status ath_m5_bind(ath_model *m, ath_arena *a, ath_m5_model *q);
 /* forward.c */
 ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h, ath_arena *scratch,
                           const ath_exec *x);
+ath_status ath_m5_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, const ath_exec *x);
 
 /* text.c */
 extern const char ath_m5_pretokenize_regex[];

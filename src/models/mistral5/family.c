@@ -11,7 +11,7 @@
 static ath_status declare_states(ath_model *m, ath_arena *a, ath_m5_model *q)
 {
     const ath_m5_config *c = &q->c;
-    m->states = ath_arena_alloc(a, 2 * (size_t)c->n_blocks * sizeof *m->states, _Alignof(ath_state_spec));
+    m->states = ath_arena_alloc(a, (2 * (size_t)c->n_blocks + 3) * sizeof *m->states, _Alignof(ath_state_spec));
     if (!m->states)
         return ATH_ERR_NOMEM;
     const int64_t conv = c->gdp_heads * ((int64_t)c->gdp_k_dim * (1 + c->gdp_steps) + (int64_t)c->gdp_v_dim * c->gdp_steps);
@@ -28,6 +28,13 @@ static ath_status declare_states(ath_model *m, ath_arena *a, ath_m5_model *q)
             L->recurrent = STATE(.kind = ATH_STATE_RECURRENT, .layer = l,
                                  .fixed = (int64_t)c->gdp_heads * c->gdp_k_dim * c->gdp_v_dim);
         }
+    }
+    if (q->n_draft) {   /* the head's own caches, and its input (the main model's last output) */
+        q->draft.conv_state = q->draft.recurrent = -1;
+        q->draft.kv_plain = true;
+        q->draft.kv = STATE(.kind = ATH_STATE_KV, .layer = c->n_blocks, .per_token = 2 * (int64_t)c->head_dim);
+        q->draft.ix_keys = STATE(.kind = ATH_STATE_ROWS, .layer = c->n_blocks, .per_token = c->ix_dim);
+        q->d_hidden = STATE(.kind = ATH_STATE_HIDDEN, .layer = c->n_blocks, .fixed = c->hidden);
     }
 #undef STATE
     return ATH_OK;
@@ -46,7 +53,7 @@ static ath_status load(ath_model *m, ath_arena *a)
     m->n_experts = c->n_experts;
     m->n_experts_active = c->n_active;
     m->n_layers = c->n_blocks;
-    m->layers = ath_arena_alloc(a, (size_t)c->n_blocks * sizeof *m->layers, _Alignof(ath_layer));
+    m->layers = ath_arena_alloc(a, ((size_t)c->n_blocks + 1) * sizeof *m->layers, _Alignof(ath_layer));
     q->layer = ath_arena_zalloc(a, (size_t)c->n_blocks * sizeof *q->layer, _Alignof(ath_m5_layer));
     if (!m->layers || !q->layer)
         return ATH_ERR_NOMEM;
@@ -56,6 +63,9 @@ static ath_status load(ath_model *m, ath_arena *a)
                                    .ffn = b->ffn == ATH_M5_MOE ? "moe" : b->ffn == ATH_M5_DENSE ? "mlp" : "none",
                                    .n_experts = b->ffn == ATH_M5_MOE ? c->n_experts : 0};
     }
+    q->n_draft = m->n_draft_layers = c->has_draft && ath_ckpt_find(&m->ckpt, "mtp_linear.weight") ? 1 : 0;
+    if (q->n_draft)
+        m->layers[c->n_blocks] = (ath_layer){.mixer = "sparse_attention", .ffn = "moe", .n_experts = c->n_experts};
     m->graph_until = c->ix_topk;   /* attention over picked positions from here on */
     ATH_CHECK(ath_m5_bind(m, a, q));
     return declare_states(m, a, q);
@@ -68,6 +78,7 @@ const ath_family ath_family_mistral5 = {
     .match = ath_m5_match,
     .load = load,
     .forward = ath_m5_forward,
+    .draft = ath_m5_draft,
     .pretokenize_regex = ath_m5_pretokenize_regex,
     .tokenizer_json = "tekken.json",
     .stop_tokens = stop_tokens,
