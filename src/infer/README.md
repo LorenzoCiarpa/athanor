@@ -34,6 +34,8 @@ A recurrent state cannot be rolled back, so a prompt that begins with tokens alr
 
 Measured on Qwen3.6-35B-A3B, removed from the machine on 2026-12-22 (step 15); until Qwen4's experts are placed (step 17) tiering is tested on tiny checkpoints and at op level (`tests/README.md`, Step 15). A MoE model larger than the GPU (Qwen3.6-35B-A3B in Q8_0: 2.6 GB of attention, Gated DeltaNet, shared experts, embeddings and head, 34.2 GB of routed experts) keeps its routed experts in RAM and a share of them in VRAM. `tier.c` (`ath_placement`):
 
+Step 17, prompts (`ath_place_opts.stream_tokens`, 64 tokens or more): every routed expert runs on the GPU, the ones away from it copied from pinned memory into a ring of `ATH_PLACE_RING` (96) experts, reserved before the slots are counted; the tier links each layer to the next (`ath_moe_experts.next`) so that the ring copies the next layer's first experts while the attention between the two runs. On Qwen4-35B-A3B: 72 of 256 experts per layer in device memory, 24 GB copied per call (`src/ops/README.md`, `docs/STATUS.md`).
+
 | Where | Holds |
 | --- | --- |
 | VRAM, the engine's copies | every param but the routed experts |

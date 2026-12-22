@@ -642,6 +642,28 @@ ATH_TEST(gpu_moe_split)
             ATH_EXPECT(memcmp(sr.data, first.data, ath_tensor_nbytes(&sr)) == 0);
         ATH_EXPECT(moved == (places[pi] == 0 ? 2 * 3u : places[pi] == 1 ? 2 * 8u : 0u));   /* two passes */
     }
+    /* the next layer's first chunks copied ahead: here the layer itself
+     * (next = &ex), so the second call finds them in the ring and copies
+     * the rest; then the placement changes in between, and what was copied
+     * ahead is not used. The same bits each time. */
+    ex.next = &ex;
+    PLACE(e % 3 != 0);
+    uint64_t moved[3];
+    for (int r = 0; r < 3; r++) {
+        if (r == 2)
+            PLACE(false);
+        const uint64_t before = ath_moe_ws_streamed(ws);
+        ATH_EXPECT_OK(ath_memset(&g.d, yd.data, 0, ath_tensor_nbytes(&yd), ATH_STREAM_COMPUTE));
+        ATH_EXPECT_OK(ath_moe_experts_split(&g.d, &xd, &idd, &ex, ws, &hd, &yd));
+        ath_tensor sr = down(&g, &yd);
+        moved[r] = ath_moe_ws_streamed(ws) - before;
+        ATH_EXPECT(memcmp(sr.data, first.data, ath_tensor_nbytes(&sr)) == 0);
+    }
+    printf("    copied ahead: %llu, %llu, %llu experts copied\n", (unsigned long long)moved[0],
+           (unsigned long long)moved[1], (unsigned long long)moved[2]);
+    /* 2 passes of 3, then 3 ahead; 3 (the second pass), 3 ahead; 2 of 8, 4 ahead */
+    ATH_EXPECT(moved[0] == 9 && moved[1] == 6 && moved[2] == 20);
+    ex.next = NULL;
 #undef PLACE
     ath_moe_ws_free(ws);
     ath_pool_free(&pool);
@@ -1613,12 +1635,80 @@ ATH_TEST(gpu_qwen4_ops)
     gpu_close(&g);
 }
 
+/* Qwen4's sparse attention (step 17): the indexer's picks on the GPU are
+ * the reference's, ids and counts alike (the same scores to the bit),
+ * with ties among the scores (repeated compressed keys) and queries before
+ * and past the budget; attention over the picked keys within tolerance of
+ * the reference, split-K with the bits of the rows. The tiny shapes, then
+ * Qwen4-35B-A3B's. */
+static void sparse_case(ath_test *t_, gpu *g, ath_dtype dt, int64_t R, int64_t GB, int64_t groups, int64_t H,
+                        int64_t D, int64_t nh, int64_t nkv, int64_t hd, int64_t T, const int32_t *p)
+{
+    const int64_t S = groups * R, rs = GB * R + R - 1;
+    ath_tensor q = rand_t(g, dt, -1, 1, SHAPE(T, H, D)), comp = rand_t(g, dt, -1, 1, SHAPE(groups, D));
+    for (int64_t r = 3; r < groups; r += 7)   /* ties: some keys repeat an earlier one */
+        memcpy((char *)comp.data + (size_t)(r * D) * ath_dtype_size(dt),
+               (char *)comp.data + (size_t)((r / 3) * D) * ath_dtype_size(dt), (size_t)D * ath_dtype_size(dt));
+    ath_tensor pos = host(g, ATH_DTYPE_I32, SHAPE(T)), idx = host(g, ATH_DTYPE_I32, SHAPE(T, rs));
+    ath_tensor last = host(g, ATH_DTYPE_I32, SHAPE(T));
+    memcpy(pos.data, p, (size_t)T * sizeof *p);
+    memset(idx.data, 0, ath_tensor_nbytes(&idx));
+    ath_arena ha;
+    ath_arena_init(&ha, 0);
+    ATH_REQUIRE_OK(ath_index_select_ref(&q, &comp, &pos, R, GB, &ha, &idx, &last));
+    ath_tensor qd = up(g, &q), cd = up(g, &comp), pd = up(g, &pos), id = up(g, &idx), ld = up(g, &last);
+    ATH_EXPECT_OK(ath_index_select_gpu(&g->d, &qd, &cd, &pd, R, GB, &g->dev, &id, &ld));
+    ath_tensor gi = down(g, &id), gl = down(g, &ld);
+    int same = 0, sparse = 0;
+    for (int64_t t = 0; t < T; t++) {
+        const int32_t n = ((int32_t *)last.data)[t] + 1;
+        sparse += (p[t] + 1) / R > GB;
+        same += ((int32_t *)gl.data)[t] + 1 == n &&
+                memcmp((int32_t *)gi.data + t * rs, (int32_t *)idx.data + t * rs, (size_t)n * sizeof(int32_t)) == 0;
+    }
+    printf("    index_select %s, %lld groups, budget %lld: %d of %lld queries the reference's (%d sparse)\n",
+           dt_name(dt), (long long)groups, (long long)GB, same, (long long)T, sparse);
+    ATH_EXPECT(same == T);
+    ath_tensor qa = rand_t(g, dt, -1, 1, SHAPE(T, nh, hd)), k = rand_t(g, dt, -1, 1, SHAPE(S, nkv, hd));
+    ath_tensor v = rand_t(g, dt, -1, 1, SHAPE(S, nkv, hd)), want = host(g, dt, SHAPE(T, nh, hd));
+    const float scale = 1.0f / sqrtf((float)hd);
+    ATH_REQUIRE_OK(ath_attn_idx_ref(&qa, &k, &v, &idx, &last, scale, &want));
+    ath_tensor qad = up(g, &qa), kd = up(g, &k), vd = up(g, &v), out = up(g, &want), split = up(g, &want);
+    ATH_EXPECT_OK(ath_attn_idx_gpu(&g->d, &qad, &kd, &vd, &id, &ld, scale, NULL, &out));
+    char what[96];
+    snprintf(what, sizeof what, "attn_idx %lld queries, %lld keys, %s", (long long)T, (long long)rs, dt_name(dt));
+    expect_close(t_, g, what, &out, &want, 1e-5, 1);
+    if (T <= ATH_ATTN_SPLIT_MAX_T) {
+        ATH_EXPECT_OK(ath_attn_idx_gpu(&g->d, &qad, &kd, &vd, &id, &ld, scale, &g->dev, &split));
+        ATH_EXPECT(same_bits(g, &split, &out));
+    }
+    ath_arena_free(&ha);
+}
+
+ATH_TEST(gpu_sparse_attn)
+{
+    gpu g;
+    GPU_OR_SKIP(g);
+    static const int32_t tiny[] = {0, 1, 4, 5, 6, 9, 30, 31, 47, 63};
+    static int32_t prompt[40];
+    for (int i = 0; i < 40; i++)
+        prompt[i] = 2000 + 3 * i;
+    static const int32_t big[] = {2050, 2051, 3000, 4095};
+    for (int c = 0; c < 2; c++) {
+        const ath_dtype dt = c ? ATH_DTYPE_BF16 : ATH_DTYPE_F32;
+        sparse_case(t_, &g, dt, 2, 2, 32, 2, 8, 2, 1, 8, 10, tiny);               /* the tiny model's shapes */
+        sparse_case(t_, &g, dt, 4, 16, 1024, 4, 128, 8, 2, 64, 40, prompt);     /* a prompt past the budget */
+        sparse_case(t_, &g, dt, 4, 512, 1024, 4, 128, 16, 2, 256, 4, big);      /* Qwen4-35B-A3B, decode */
+    }
+    gpu_close(&g);
+}
+
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(gpu_argument_checks), ATH_TEST_ENTRY(gpu_embed),       ATH_TEST_ENTRY(gpu_matmul),      ATH_TEST_ENTRY(gpu_gemv), ATH_TEST_ENTRY(gpu_matmul_q8_0), ATH_TEST_ENTRY(gpu_matmul_q8_0_mma), ATH_TEST_ENTRY(gpu_moe), ATH_TEST_ENTRY(gpu_moe_split), ATH_TEST_ENTRY(gpu_matmul_n), ATH_TEST_ENTRY(gpu_matmul_swiglu), ATH_TEST_ENTRY(gpu_scatter_rows), ATH_TEST_ENTRY(gpu_sample), ATH_TEST_ENTRY(gpu_presence), ATH_TEST_ENTRY(gpu_kv_q8), ATH_TEST_ENTRY(gpu_attn_long),
     ATH_TEST_ENTRY(gpu_norms),           ATH_TEST_ENTRY(gpu_add_rmsnorm),           ATH_TEST_ENTRY(gpu_rope),        ATH_TEST_ENTRY(gpu_elementwise),
     ATH_TEST_ENTRY(gpu_attn),            ATH_TEST_ENTRY(gpu_attn_mma),    ATH_TEST_ENTRY(gpu_conv),        ATH_TEST_ENTRY(gpu_gdn_gates),
     ATH_TEST_ENTRY(gpu_gdn),             ATH_TEST_ENTRY(gpu_gdn_chunk),
-    ATH_TEST_ENTRY(gpu_qwen4_ops),
+    ATH_TEST_ENTRY(gpu_qwen4_ops),       ATH_TEST_ENTRY(gpu_sparse_attn),
 };
 
 int main(int argc, char **argv)

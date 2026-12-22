@@ -21,6 +21,7 @@
 #include "ops/q8_0.h"
 
 #include <math.h>
+#include <string.h>
 
 /* ---- router ---------------------------------------------------------------------- */
 
@@ -236,11 +237,14 @@ struct ath_moe_ws {
     int64_t           E;               /* experts per layer                                           */
     size_t            mb;              /* bytes of one expert matrix                                  */
     void             *xring;           /* device: ring_n experts, gate, up and down each               */
-    int32_t           ring_n;          /* two halves of ring_n / 2                                     */
+    int32_t           ring_n, ring_c;  /* experts, chunks                                              */
     int64_t           stream_min, stream_max;   /* tokens of a streamed pass: at least, at most        */
     int32_t          *order, *start, *count, *gid;   /* device: [stream_max k], [E], [E], [E]         */
     int32_t          *hgid;            /* host [E]: the experts in slots, then the others             */
-    ath_event         ring_ready[2], ring_free[2];
+    ath_event         ring_ready[ATH_MOE_RING_CHUNKS], ring_free[ATH_MOE_RING_CHUNKS];
+    const ath_moe_experts *pre_ex;     /* the layer whose first pre_n chunks were copied ahead, or NULL */
+    int32_t           pre_n, pre_away; /* those chunks, the layer's experts away                        */
+    int32_t          *pre_gid;         /* host: [E], its experts away when copied                       */
     uint64_t          streamed;        /* experts copied into the ring so far                          */
 };
 
@@ -280,7 +284,7 @@ void ath_moe_ws_free(ath_moe_ws *ws)
         ath_stream_sync(ws->d, ATH_STREAM_H2D);
         ath_stream_sync(ws->d, ATH_STREAM_COMPUTE);
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < ATH_MOE_RING_CHUNKS; i++) {
         ath_event_destroy(ws->d, &ws->ring_ready[i]);
         ath_event_destroy(ws->d, &ws->ring_free[i]);
     }
@@ -321,14 +325,17 @@ static void cpu_run(void *ctx)
 ath_status ath_moe_ws_stream(ath_moe_ws *ws, int64_t n_experts, size_t matrix_bytes, int32_t ring, int64_t min_tokens,
                              int64_t max_tokens, ath_arena *a)
 {
-    if (!ws || ws->xring || n_experts < 1 || !matrix_bytes || ring < 2 || ring % 2 || ring / 2 > 256 ||
-        min_tokens < 1 || max_tokens < 1)
+    const int32_t C = ring / 2 < 16 ? ring / 2 : 16;
+    if (!ws || ws->xring || n_experts < 1 || !matrix_bytes || ring < 2 || C < 1 || ring % C ||
+        ring / C > ATH_MOE_RING_CHUNKS || C > 256 || min_tokens < 1 || max_tokens < 1)
         return ATH_ERR_INVALID_ARG;
-    ws->E = n_experts, ws->mb = matrix_bytes, ws->ring_n = ring, ws->stream_min = min_tokens;
-    ws->stream_max = max_tokens;
+    ws->E = n_experts, ws->mb = matrix_bytes, ws->ring_n = ring, ws->ring_c = ring / C;
+    ws->stream_min = min_tokens, ws->stream_max = max_tokens;
     ws->hgid = ath_arena_alloc(a, (size_t)n_experts * sizeof *ws->hgid, 64);
-    if (!ws->hgid)
+    ws->pre_gid = ath_arena_alloc(a, (size_t)n_experts * sizeof *ws->pre_gid, 64);
+    if (!ws->hgid || !ws->pre_gid)
         return ATH_ERR_NOMEM;
+    ws->pre_ex = NULL;
     void *ix = NULL;
     const size_t ints = (size_t)(max_tokens * ws->k + 3 * n_experts);
     ath_status s = ath_dev_alloc(ws->d, (size_t)ring * 3 * matrix_bytes, &ws->xring);
@@ -340,13 +347,13 @@ ath_status ath_moe_ws_stream(ath_moe_ws *ws, int64_t n_experts, size_t matrix_by
         ws->count = ws->start + n_experts;
         ws->gid = ws->count + n_experts;
     }
-    for (int i = 0; i < 2 && s == ATH_OK; i++) {
+    for (int i = 0; i < ws->ring_c && s == ATH_OK; i++) {
         s = ath_event_create(ws->d, &ws->ring_ready[i], false);
         if (s == ATH_OK)
             s = ath_event_create(ws->d, &ws->ring_free[i], false);
     }
     if (s != ATH_OK) {
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < ATH_MOE_RING_CHUNKS; i++) {
             ath_event_destroy(ws->d, &ws->ring_ready[i]);
             ath_event_destroy(ws->d, &ws->ring_free[i]);
         }
@@ -372,31 +379,52 @@ ath_status ath_moe_ws_stream_min(ath_moe_ws *ws, int64_t min_tokens)
 
 /* Chunk c of the experts away from the device (hgid[first + c C …]) into
  * half c mod 2 of the ring, once the GPU is done with that half. */
-static ath_status ring_fill(ath_moe_ws *ws, const ath_moe_experts *ex, int32_t first, int32_t n_away, int32_t c)
+static ath_status ring_fill(ath_moe_ws *ws, const ath_moe_experts *ex, const int32_t *away, int32_t n_away,
+                           int32_t c)
 {
-    const int32_t C = ws->ring_n / 2, n = n_away - c * C < C ? n_away - c * C : C;
-    ATH_CHECK(ath_stream_wait(ws->d, ATH_STREAM_H2D, &ws->ring_free[c % 2]));
+    const int32_t C = ws->ring_n / ws->ring_c, sl = c % ws->ring_c;
+    const int32_t n = n_away - c * C < C ? n_away - c * C : C;
+    ATH_CHECK(ath_stream_wait(ws->d, ATH_STREAM_H2D, &ws->ring_free[sl]));
     for (int32_t g = 0; g < n; g++) {
-        const int32_t e = ws->hgid[first + c * C + g];
+        const int32_t e = away[c * C + g];
         for (int mx = 0; mx < 3; mx++)
-            ATH_CHECK(ath_copy(ws->d, (char *)ws->xring + ((size_t)((c % 2) * C + g) * 3 + (size_t)mx) * ws->mb,
+            ATH_CHECK(ath_copy(ws->d, (char *)ws->xring + ((size_t)(sl * C + g) * 3 + (size_t)mx) * ws->mb,
                                ex->host_tab[(int64_t)mx * ws->E + e], ws->mb, ATH_STREAM_H2D));
     }
     ws->streamed += (uint64_t)n;
-    return ath_event_record(ws->d, &ws->ring_ready[c % 2], ATH_STREAM_H2D);
+    return ath_event_record(ws->d, &ws->ring_ready[sl], ATH_STREAM_H2D);
+}
+
+/* Whether a layer's experts can stream through this working state. */
+static bool streams(const ath_moe_ws *ws, const ath_moe_experts *ex)
+{
+    return ws->xring && ex->host_tab && ex->n_experts == ws->E && ex->host_dtype == ex->dev_dtype &&
+           ath_dtype_bytes(ex->dev_dtype, ex->inter * ws->H) == ws->mb;
+}
+
+/* The experts of a layer away from the device, in order of ids. */
+static int32_t away_list(const ath_moe_experts *ex, int64_t E, int32_t *out)
+{
+    int32_t n = 0;
+    for (int64_t e = 0; e < E; e++)
+        if (!ex->on_dev[e])
+            out[n++] = (int32_t)e;
+    return n;
 }
 
 /* A prompt's routed experts all on the GPU (Strata's strategy for prompts):
  * the choices grouped by expert; the experts in slots computed over their
  * choices; the others copied from their host copies into the ring, chunk
  * after chunk on the copy stream, each chunk computed as soon as it is
- * there while the next ones copy. The kernels are ath_moe_experts_gpu's:
- * the bits do not depend on where an expert was (invariant 7). */
+ * there while the next ones copy; then the next layer's first chunks, so
+ * that its copies overlap the work between the two layers' experts. The
+ * kernels are ath_moe_experts_gpu's: the bits do not depend on where an
+ * expert was (invariant 7). */
 static ath_status stream_split(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
                                const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y)
 {
     const int64_t T = x->shape[0], k = ws->k, E = ws->E;
-    const int32_t C = ws->ring_n / 2;
+    const int32_t NC = ws->ring_c, C = ws->ring_n / NC;
     for (int64_t t0 = 0; t0 < T; t0 += ws->stream_max) {
         const int64_t n = T - t0 < ws->stream_max ? T - t0 : ws->stream_max;
         ath_tensor xc, ic, hc, yc;
@@ -405,20 +433,24 @@ static ath_status stream_split(const ath_device *d, const ath_tensor *x, const a
         ATH_CHECK(ath_tensor_slice(h, 0, t0, n, &hc));
         ATH_CHECK(ath_tensor_slice(y, 0, t0, n, &yc));
         ATH_CHECK(ath_moe_sort_launch(d, &ic, E, ws->count, ws->start, ws->order));
-        int32_t n_dev = 0, n_away = 0;
+        int32_t n_dev = 0;
         for (int64_t e = 0; e < E; e++)
             if (ex->on_dev[e])
                 ws->hgid[n_dev++] = (int32_t)e;
-        for (int64_t e = 0; e < E; e++)
-            if (!ex->on_dev[e])
-                ws->hgid[n_dev + n_away++] = (int32_t)e;
+        const int32_t *away = ws->hgid + n_dev, n_away = away_list(ex, E, ws->hgid + n_dev);
         /* from ordinary memory: consumed before the call returns */
         ATH_CHECK(ath_copy(d, ws->gid, ws->hgid, (size_t)E * sizeof(int32_t), ATH_STREAM_COMPUTE));
         /* the tensor cores when they fit; every expert of the pass the same way */
         const bool mma = ath_moe_experts_mma_fits(d, &xc, &hc, &yc, ex->dev_dtype, ex->inter);
         const int32_t chunks = (n_away + C - 1) / C;
-        for (int32_t c = 0; c < chunks && c < 2; c++)
-            ATH_CHECK(ring_fill(ws, ex, n_dev, n_away, c));
+        /* the chunks copied ahead by the layer before, if they are still this layer's */
+        int32_t ahead = 0;
+        if (t0 == 0 && ws->pre_ex == ex && ws->pre_away == n_away &&
+            memcmp(ws->pre_gid, away, (size_t)n_away * sizeof *away) == 0)
+            ahead = ws->pre_n;
+        ws->pre_ex = NULL, ws->pre_n = 0;
+        for (int32_t c = ahead; c < chunks && c < NC; c++)
+            ATH_CHECK(ring_fill(ws, ex, away, n_away, c));
         for (int32_t g0 = 0; g0 < n_dev; g0 += 256) {
             const int32_t G = n_dev - g0 < 256 ? n_dev - g0 : 256;
             ATH_CHECK(mma ? ath_moe_experts_mma_launch(d, &xc, k, ws->order, ws->start, ws->count, ws->gid + g0, G,
@@ -428,19 +460,28 @@ static ath_status stream_split(const ath_device *d, const ath_tensor *x, const a
                                                         &yc));
         }
         for (int32_t c = 0; c < chunks; c++) {
-            const int32_t g = n_away - c * C < C ? n_away - c * C : C;
-            ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->ring_ready[c % 2]));
-            const void *half = (char *)ws->xring + (size_t)((c % 2) * C) * 3 * ws->mb;
+            const int32_t g = n_away - c * C < C ? n_away - c * C : C, sl = c % NC;
+            ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->ring_ready[sl]));
+            const void *part = (char *)ws->xring + (size_t)(sl * C) * 3 * ws->mb;
             ATH_CHECK(mma ? ath_moe_experts_mma_launch(d, &xc, k, ws->order, ws->start, ws->count,
-                                                       ws->gid + n_dev + c * C, g, ex->dev_tab, half, ws->mb, E,
+                                                       ws->gid + n_dev + c * C, g, ex->dev_tab, part, ws->mb, E,
                                                        ex->inter, &hc, &yc)
                           : ath_moe_experts_list_launch(d, &xc, k, ws->order, ws->start, ws->count,
-                                                        ws->gid + n_dev + c * C, g, ex->dev_tab, half, ws->mb,
+                                                        ws->gid + n_dev + c * C, g, ex->dev_tab, part, ws->mb,
                                                         ex->dev_dtype, E, ex->inter, &hc, &yc));
-            ATH_CHECK(ath_event_record(d, &ws->ring_free[c % 2], ATH_STREAM_COMPUTE));
-            if (c + 2 < chunks)
-                ATH_CHECK(ring_fill(ws, ex, n_dev, n_away, c + 2));
+            ATH_CHECK(ath_event_record(d, &ws->ring_free[sl], ATH_STREAM_COMPUTE));
+            if (c + NC < chunks)
+                ATH_CHECK(ring_fill(ws, ex, away, n_away, c + NC));
         }
+    }
+    /* the next layer's first chunks, each as soon as its part of the ring is free */
+    const ath_moe_experts *nx = ex->next;
+    if (nx && streams(ws, nx)) {
+        const int32_t n_away = away_list(nx, E, ws->pre_gid), chunks = (n_away + C - 1) / C;
+        const int32_t m = chunks < NC ? chunks : NC;
+        for (int32_t c = 0; c < m; c++)
+            ATH_CHECK(ring_fill(ws, nx, ws->pre_gid, n_away, c));
+        ws->pre_ex = nx, ws->pre_n = m, ws->pre_away = n_away;
     }
     return ATH_OK;
 }
@@ -473,8 +514,7 @@ ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const
     const int64_t T = x->shape[0], H = x->shape[1], k = ids->ndim == 2 ? ids->shape[1] : 0;
     if (ex->host_tab && (k != ws->k || H != ws->H || ex->inter != ws->I))
         return ops_fail(ATH_ERR_INVALID_ARG, op, "the working state was made for other shapes");
-    if (ws->xring && ex->host_tab && T >= ws->stream_min && ex->n_experts == ws->E &&
-        ex->host_dtype == ex->dev_dtype && ath_dtype_bytes(ex->dev_dtype, ex->inter * H) == ws->mb) {
+    if (T >= ws->stream_min && streams(ws, ex)) {
         bool capturing = false;   /* a recorded pass would keep this pass's places */
         ATH_CHECK(ath_stream_capturing(d, ATH_STREAM_COMPUTE, &capturing));
         if (!capturing)

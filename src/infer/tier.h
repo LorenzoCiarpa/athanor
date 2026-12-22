@@ -50,7 +50,7 @@ typedef struct {
 
 #define ATH_PLACE_RESERVE ((uint64_t)2 << 30)   /* 2 GiB */
 #define ATH_PLACE_STREAM_TOKENS 64              /* below, the CPU's share is cheaper     */
-#define ATH_PLACE_RING 32                       /* experts in the ring: chunks of 16      */
+#define ATH_PLACE_RING 96                       /* experts in the ring: chunks of 16      */
 #define ATH_PLACE_STREAM_MAX 4096               /* tokens of one streamed pass at most    */
 
 typedef struct {

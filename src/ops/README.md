@@ -26,14 +26,14 @@ tests/test_ops.c      ref vs golden data; GPU vs ref; fast vs ref
 | `norm.c` | `ath_rmsnorm_ref` (plain or zero-centered: `w_offset` 0 or 1), `ath_rmsnorm_gated_ref` (SiLU gate), `ath_l2norm_ref` |
 | `rope.c` | `ath_rope_ref`: rotate-half on the first `rope_dim` dimensions of each head |
 | `act.c` | `ath_swiglu_ref`, `ath_sigmoid_mul_ref`, `ath_add_ref` |
-| `attn.c` | `ath_attn_ref`: causal softmax attention with grouped-query heads, the queries being the last T of S positions |
+| `attn.c` | `ath_attn_ref`: causal softmax attention with grouped-query heads, the queries being the last T of S positions; step 17: `ath_attn_idx_ref`, the same over keys picked per query (key j of query t at row idx[t][j]) |
 | `conv.c` | `ath_conv_ref`: causal depthwise conv1d over time with a `[K − 1, C]` running state, optional SiLU |
 | `gdn.c` | `ath_gdn_gates_ref` (decay and write strength), `ath_gdn_ref` (gated delta rule, recurrent form, state `[nv, dk, dv]` in f32; from step 10 it L2-normalizes q and k itself, with `ath_l2norm_ref`'s expression, and takes q, k, v as rows any stride apart) |
 | `sample.c` (step 5) | `ath_sample_ref`: the next token from the logits, below |
 | `dispatch.c` (step 8) | `ath_<op>(d, ...)`: the op on device d, or on the CPU without one |
 | `quant.c` (step 16) | `ath_q8_0_quantize` (GGML's Q8_0 bytes), `ath_fp8_dequant_ref` (an FP8 weight times its block scales, as the reference loads it), `ath_q8_0_from_fp8` (the two in one pass) |
 | `hc.c` (step 16) | Qwen4's residual of four branches: `ath_act_scaled_ref` (act(s · x) · m), `ath_hc_mix_ref`, `ath_hc_inject_ref`, `ath_ple_gate_ref` (the n-gram gate); `norm.c` adds `ath_rmsnorm_groups_ref` and `ath_rmsnorm_gated_act_ref` (sigmoid gate), `conv.c` `ath_conv_dilated_ref` |
-| `index.c` (step 16) | `ath_index_topk_ref`: the indexer of the sparse attention, the best groups of one query; `ath_ix_compress_ref`: the compressed key of every group the call's tokens complete (mean, norm, RoPE) |
+| `index.c` (step 16) | `ath_index_topk_ref`: the indexer of the sparse attention, the best groups of one query; `ath_ix_compress_ref`: the compressed key of every group the call's tokens complete (mean, norm, RoPE); step 17: `ath_index_select_ref` / `_gpu`, the picks of every query of a call as a list of tokens for `ath_attn_idx` (the GPU: `ix_scores`, a thread per group and query with the reference's chain of roundings, so the same scores to the bit; `ix_select`, a block per query, radix select of the budget-th largest score, then the ids in order by two scans: the reference's picks, ties included) |
 
 Conventions, stated once in `ops.h`:
 
@@ -170,6 +170,7 @@ An option beside the cache in the activation dtype (`--kv q8` in chat, bench and
 | `kv.c` | `ath_kv_store_ref` / `_gpu`: a group x as q = rint(x · (1/s)), s = max\|x\| / 127, each a single correctly rounded fp32 operation; rows by position, as `scatter_rows`. `ath_kv_load_ref` / `_gpu`: the first n rows read back, q · s rounded to the output's dtype |
 | `cuda/kv.cu` | `kv_store`, a warp per group (the largest magnitude by a warp reduction, exact in any order); `kv_load`, a thread per value. The CPU's bits |
 | `attn.c`, `cuda/attn.cu` | `ath_attn_q8_ref` / `_gpu`: attention over the int8 cache, every key and value read back as `kv_load` reads it (the kernels take keys and values through one descriptor, `kvsrc`), so the output is, bit for bit, attention over the read-back cache. On the GPU the decode kernels (rows and split-K), whatever the number of queries; the fast ones when g is a multiple of 8 (8 values under one scale per 8-byte load). A prompt of `ATH_ATTN_MMA_MIN_T` tokens or more reads its rows back into scratch with `kv_load` and runs the tensor-core kernel over them |
+| `attn.c`, `cuda/attn.cu` (step 17) | `ath_attn_idx_gpu`: Qwen4's sparse attention, the fast kernels (`fast_rows`, `fast_split`) with each query's list of rows in `kvsrc` (`idx`, `rs`); the launches depend on the list's length, not on the positions, so a decode step past the budget is recorded once |
 
 `tests/test_ops.c` (`kv_q8`) and `tests/test_gpu_ops.c` (`gpu_kv_q8`) check the stored values (within half a step of x, a zero group zero), the CPU's bits on the GPU, and attention over the int8 cache against attention over what it reads back as, bit for bit, for groups from 4 values to the whole row. Why groups of 32 and how far the cache moves the model's output: `tests/README.md`, KV cache in int8.
 

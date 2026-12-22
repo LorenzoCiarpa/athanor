@@ -296,6 +296,8 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
             .uses = t->uses + l * E,
         };
     }
+    for (int64_t l = 0; l + 1 < L; l++)   /* a pass runs the layers in order: the ring copies ahead */
+        t->layers[l].next = &t->layers[l + 1];
     if (st == ATH_OK)
         st = ath_copy(d, t->dev_tab, t->dev_host, (size_t)(L * 3 * E) * sizeof(void *), ATH_STREAM_H2D);
     if (st == ATH_OK)
