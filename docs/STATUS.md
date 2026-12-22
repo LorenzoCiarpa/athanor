@@ -6,6 +6,37 @@ This file is the overview. [`status_extended.md`](status_extended.md) goes one l
 
 ## Current step
 
+**Steps 16 and 17: Qwen4-35B-A3B, on the CPU and then on the GPU** (the gpu-only line, `docs/PLAN.md` §12). Started 2026-12-22 at the maintainer's request, after the optimization of Qwen3.5-0.8B's decode against llama.cpp (Log, 2026-12-22: −0.9%, −1.5% and −3.4% at depths 0, 4096 and 32,768, judged enough). Step 15's last items (15.3's night runs, 15.4) stay open beside it.
+
+The request: implement the architecture, optimize it for the RTX 5080 with the tensor cores, weights in Q8_0, the kernels; the experts do not fit in the device's memory, so a cache of the most used ones stays on the device for decoding, as Strata does.
+
+#### Decisions (2026-12-22, at the maintainer's request)
+
+- **Weights in Q8_0, the experts too.** The dense weights (bf16 in the checkpoint) and the routed experts (FP8 e4m3 with a scale per block of 128 × 128) are quantized to Q8_0 when the model is loaded: an expert's weight first as the reference dequantizes it (fp8 × scale, rounded to f32 then bf16), then GGML's Q8_0 (a block of 32: d = max |w| / 127 in f16, q = round(w / d)). This settles open decision 4 of `docs/PLAN.md` (§10) and replaces §12's plan of FP8 experts in the cpu-only line's order: in Q8_0 the experts take step 12's whole path (the canonical order, the same bits on the CPU and the GPU, Q8_0_R16 host copies, moves by DMA), since Qwen4's MoE has Qwen3.6-35B-A3B's shapes (256 experts of 512, 8 per token, a shared expert). The CPU reference keeps the checkpoint's own weights (bf16 and FP8 dequantized) for the golden data; Q8_0 is gated by KL against the reference, as step 14's weights were.
+- **The experts' cache, as Strata.** All experts in pinned host memory (Q8_0, about 34 GB of the machine's 59 GB); the most used of each layer on the device, as many as its free memory holds, chosen and moved between steps from the choices counted (step 12's placement); in a decode step the CPU computes the chosen experts that are not on the device, beside the GPU, with the same bits (step 12: 94 tokens/s on Qwen3.6-35B-A3B against Strata's 30). A prompt, as Strata does, brings each layer's experts to the device and runs them on the tensor cores.
+- **The tensor cores without quantizing activations.** Prompt matmuls against Q8_0 weights convert each int8 value to bf16 (exact) and use bf16 products with fp32 sums per block of 32, the block's scale applied after: the weights' values exactly, activations as the reference keeps them.
+- **The n-gram tables stay on the disk.** 16 tables of 10 million rows of 128 FP8 values (20 GB): mapped, a token reads 16 rows; on the GPU the rows are gathered by the CPU from inside the graph (as the experts' share), so a decode step needs no host round trip.
+
+#### Step 16 tasks (Qwen4 on the CPU: `docs/PLAN.md` §12, ported from steps C9 and C10 of the cpu-only line)
+
+- [ ] **16.1 FP8 and Q8_0 in the core and the ops.** e4m3 values, f16 rounding, `ath_q8_0_quantize_ref` (GGML's bytes), `ath_fp8_dequant_ref`.
+- [ ] **16.2 Qwen4's ops, references.** Grouped RMSNorm, the gated norm with a sigmoid gate, scaled activations, the residual's mix and injection, the n-gram gate, the dilated convolution, the indexer's top-k; their tests (from C9's).
+- [ ] **16.3 The family `qwen4`.** Config, binding (every one of the 64,361 tensors), state (n-gram ids, indexer keys and compressed keys), the forward pass composed from the ops' entry points (`ops.h`, dispatch) once for both devices; the draft head bound.
+- [ ] **16.4 Golden data and tests.** The tiny Qwen4 and the real checkpoint against `tests/golden/dump_qwen4.py`'s data (C9's criteria); Qwen3.5-0.8B unchanged.
+- [ ] **16.5 Text.** The chat encoding, the output parser, `ignore_merges`.
+- [ ] **16.6 Q8_0 weights.** Dense weights and experts quantized at load, the KL gate against the reference.
+
+#### Step 17 tasks (Qwen4 on the GPU)
+
+- [ ] **17.1 Kernels of the new ops** against their references.
+- [ ] **17.2 Sparse attention on the GPU**: the indexer, the top-k, attention over the chosen tokens.
+- [ ] **17.3 The n-gram layer on the GPU**, rows gathered by the CPU inside the graph.
+- [ ] **17.4 The experts' cache**: step 12's placement on Qwen4, sized from the device's free memory.
+- [ ] **17.5 Prompts on the tensor cores**: Q8_0 matmuls (dense and grouped experts), the experts streamed to the device.
+- [ ] **17.6 Measurements**: decode and prefill against the cpu-only line (15.4 tokens/s) and Strata.
+
+---
+
 **Step 15: two models** (the gpu-only line, `docs/PLAN.md` §12). Started 2026-12-22 on branch `gpu-only`, from `main` at the end of step 14, at the maintainer's request: the GPU line keeps two models, Qwen3.5-0.8B and Qwen4-35B-A3B (from its official FP8 checkpoint), and takes from the cpu-only line what it built for them (steps 16 to 18). Qwen3.5-9B and Qwen3.6-35B-A3B were removed from the machine the same day (44 GB); the step branches and the C branches were deleted, after checking that every commit is in `main` or `cpu-only`.
 
 Goal: everything green and documented with only those two models on the machine, before any code comes over from the cpu-only line. Steps 12 to 14 were gated on the removed models: the 35B carried the MoE and tiering tests (`ATH_MOE_DIR`) and the server's conformance runs, the 9B the Q8_0 GGUF path and the long-context gate (`test_long`).
