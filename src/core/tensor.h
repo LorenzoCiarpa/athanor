@@ -51,6 +51,13 @@ typedef enum {
      * blocks, one per lane of an AVX-512 register. The same values as Q8_0
      * (src/ops/moe_cpu.c repacks them); rows are whole groups. */
     ATH_DTYPE_Q8_0_R16,
+    /* MXFP4 (step 19), a whole matrix [M, K] as Mistral's checkpoints store
+     * it: first the elements of every row, two e2m1 values per byte (the even
+     * column in the low nibble), M K / 2 bytes; then one scale byte e per 32
+     * columns of a row, M K / 32 bytes, for 2^(e - 127). 17 bytes per 32
+     * elements on average, but a row's scales are not next to its elements:
+     * a view of a part of the rows does not exist (ath_tensor_slice). */
+    ATH_DTYPE_MXFP4,
     ATH_DTYPE_QUANT_LAST  = 127
 } ath_dtype;
 
@@ -58,6 +65,8 @@ typedef enum {
 #define ATH_Q8_0_BYTES 34           /* bytes per Q8_0 block: f16 + 32 i8 */
 #define ATH_Q8_0_R16_BLOCK 512      /* elements per Q8_0_R16 group       */
 #define ATH_Q8_0_R16_BYTES 544      /* bytes per Q8_0_R16 group          */
+#define ATH_MXFP4_BLOCK 32          /* elements that share an MXFP4 scale */
+#define ATH_MXFP4_BYTES 17          /* their bytes: 16, and the scale     */
 
 /* Bytes per element; 0 for block formats and for reserved or unknown values. */
 size_t      ath_dtype_size(ath_dtype dt);
@@ -110,7 +119,8 @@ bool    ath_tensor_is_contiguous(const ath_tensor *t);
 /* View of elements [start, start + len) along dimension dim. The view shares
  * memory with t; it is contiguous only if t is and dim is the outermost
  * dimension with more than one element. In a block format a slice of the
- * last dimension must start and end on block boundaries (ATH_ERR_INVALID_ARG). */
+ * last dimension must start and end on block boundaries, and an MXFP4 matrix
+ * has no views but itself (ATH_ERR_INVALID_ARG). */
 ath_status ath_tensor_slice(const ath_tensor *t, int32_t dim, int64_t start, int64_t len,
                             ath_tensor *out);
 

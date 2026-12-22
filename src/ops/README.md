@@ -34,6 +34,7 @@ tests/test_ops.c      ref vs golden data; GPU vs ref; fast vs ref
 | `quant.c` (step 16) | `ath_q8_0_quantize` (GGML's Q8_0 bytes), `ath_fp8_dequant_ref` (an FP8 weight times its block scales, as the reference loads it), `ath_q8_0_from_fp8` (the two in one pass) |
 | `hc.c` (step 16) | Qwen4's residual of four branches: `ath_act_scaled_ref` (act(s · x) · m), `ath_hc_mix_ref`, `ath_hc_inject_ref`, `ath_ple_gate_ref` (the n-gram gate); `norm.c` adds `ath_rmsnorm_groups_ref` and `ath_rmsnorm_gated_act_ref` (sigmoid gate), `conv.c` `ath_conv_dilated_ref` |
 | `index.c` (step 16) | `ath_index_topk_ref`: the indexer of the sparse attention, the best groups of one query; `ath_ix_compress_ref`: the compressed key of every group the call's tokens complete (mean, norm, RoPE); step 17: `ath_index_select_ref` / `_gpu`, the picks of every query of a call as a list of tokens for `ath_attn_idx` (the GPU: `ix_scores`, a thread per group and query with the reference's chain of roundings, so the same scores to the bit; `ix_select`, a block per query, radix select of the budget-th largest score, then the ids in order by two scans: the reference's picks, ties included) |
+| `mxfp4.h`, `mxfp4.c` (step 19) | MXFP4 weights against e4m3 activations (Mistral 5's experts): the canonical product, `ath_relu2_tanh`, and the CPU's row product with AVX-512 VNNI; below |
 
 Conventions, stated once in `ops.h`:
 
@@ -203,3 +204,16 @@ Backward functions for each op are added in phase 4 (T1) in the same files, with
 - Kernels are parameterized by shape; specializations for hot shapes (head dimension, group size) are instantiated by macros in one place per op.
 - Fused or model-specific kernels do not belong here: they go in `src/models/<family>/cuda/fused.cu`.
 - The `_ref` functions are the truth. Optimizations go in `_fast` or the kernels, never in `_ref`.
+
+## MXFP4 (step 19)
+
+`ath_matmul` with an `ATH_DTYPE_MXFP4` weight, and routed experts without a gate (up, down) in the same format. The activations are quantized to e4m3 in blocks of 32 inside the product, because the model was trained so. In a block everything is an integer (activations below 2^18 in units of 2^-9 of their scale, weights 0 to 12 in halves), so its sum is exact in int32 in any order; the sums between blocks follow Q8_0's 16 partial sums and tree (`mxfp4.h`).
+
+| Path | Where | Bits |
+| --- | --- | --- |
+| reference | `matmul.c` (`dot_mxfp4_ref`), `moe.c` (`ath_moe_expert_ref` with `gate` NULL) | canonical |
+| CPU | `mxfp4.c`: per 64 weights a byte shuffle and three `vpdpbusd`; read by `ath_matmul_fast` and `moe_cpu.c` | canonical |
+| GPU, decode | `cuda/mxfp4.cu`, `fp4_rows`: 32 rows per block, a half-warp each, 256 contiguous bytes of weights per load | canonical |
+| GPU, prompts | `cuda/mxfp4.cu`, `fp4_mma`: `mma` m16n8k32 with `block_scale`, e2m1 by e4m3, the scales as exponent bytes; needs `sm_120a`, for which the Makefile compiles this file alone | within a bf16 step; the same bits wherever an expert is |
+
+Measured once at the real sizes (768 and 4096, 10 experts of 512 per token, RTX 5080 and Ryzen 7 9800X3D, a download running; not a performance claim): decode 49 µs per layer on the GPU (682 GB/s of weights); the CPU 50 GB/s with 6 threads and 38 with 8; a prompt of 2048 tokens 4.3 ms per layer with every expert on the device, 30 ms with every expert streamed (57 GB/s: the bus).

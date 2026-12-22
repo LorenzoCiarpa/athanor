@@ -11,8 +11,8 @@
  */
 #include "ops/check.h"
 #include "ops/launch.h"
+#include "ops/mxfp4.h"
 #include "ops/ops.h"
-#include "ops/q8_0.h"
 
 static const char op[] = "matmul";
 
@@ -21,7 +21,10 @@ static ath_status check(const ath_tensor *x, const ath_tensor *w, const ath_tens
                         int64_t *N, int64_t *M, int64_t *K)
 {
     ATH_CHECK(ops_float(x, op, "x"));
-    ATH_CHECK(w && w->dtype == ATH_DTYPE_Q8_0 ? ops_tensor(w, ATH_DTYPE_Q8_0, op, "w") : ops_float(w, op, "w"));
+    if (w && (w->dtype == ATH_DTYPE_Q8_0 || w->dtype == ATH_DTYPE_MXFP4))
+        ATH_CHECK(ops_tensor(w, w->dtype, op, "w"));
+    else
+        ATH_CHECK(ops_float(w, op, "w"));
     ATH_CHECK(ops_float(out, op, "out"));
     if (x->ndim < 1 || w->ndim != 2 || out->ndim != x->ndim)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "shapes must be x [..., K], w [M, K], out [..., M]");
@@ -53,10 +56,43 @@ static float dot_q8_0_ref(const ath_tensor *x, int64_t r, const uint8_t *row, in
     return ath_q8_0_tree(P);
 }
 
+/* One output against row m of an MXFP4 matrix, in the canonical order
+ * (mxfp4.h): each block of x quantized, its integer sum, the partial sums. */
+static float dot_mxfp4_ref(const ath_tensor *x, int64_t r, const ath_tensor *w, int64_t m, int64_t K)
+{
+    const uint8_t *nib = (const uint8_t *)w->data + m * K / 2;
+    const uint8_t *scale = (const uint8_t *)w->data + w->shape[0] * K / 2 + m * K / ATH_MXFP4_BLOCK;
+    float P[ATH_FP4_LANES] = {0};
+    for (int64_t b = 0; b < K / ATH_MXFP4_BLOCK; b++) {
+        uint32_t amax = 0;
+        for (int i = 0; i < ATH_MXFP4_BLOCK; i++) {
+            const float v = fabsf(ld(x, r * K + b * ATH_MXFP4_BLOCK + i));
+            uint32_t u;
+            memcpy(&u, &v, sizeof u);
+            amax = u > amax ? u : amax;
+        }
+        const ath_fp4_sa sa = ath_fp4_block(amax);
+        int32_t S = 0;
+        for (int i = 0; i < ATH_MXFP4_BLOCK; i++) {
+            const int64_t k = b * ATH_MXFP4_BLOCK + i;
+            S += ath_fp4_act(ld(x, r * K + k), sa.inv) * ath_fp4_val((uint32_t)nib[k / 2] >> (4 * (k & 1)) & 15u);
+        }
+        P[b % ATH_FP4_LANES] = fmaf((float)S, sa.d * ath_fp4_scale(scale[b]), P[b % ATH_FP4_LANES]);
+    }
+    return ath_q8_0_tree(P);
+}
+
 ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *out)
 {
     int64_t N, M, K;
     ATH_CHECK(check(x, w, out, OPS_HOST, &N, &M, &K));
+
+    if (w->dtype == ATH_DTYPE_MXFP4) {
+        for (int64_t r = 0; r < N; r++)
+            for (int64_t m = 0; m < M; m++)
+                st(out, r * M + m, dot_mxfp4_ref(x, r, w, m, K));
+        return ATH_OK;
+    }
 
     if (w->dtype == ATH_DTYPE_Q8_0) {
         const size_t row = ath_dtype_bytes(ATH_DTYPE_Q8_0, K);
@@ -172,10 +208,34 @@ static void range_q8_0(const job *j, int64_t m0, int64_t m1)
     }
 }
 
+/* The same against MXFP4 weights (mxfp4.c): row r of x is quantized once
+ * by the thread, on its stack, then read by its rows of weights. */
+static void range_mxfp4(const job *j, int64_t m0, int64_t m1)
+{
+    const int64_t K = j->K;
+    const uint8_t *w = j->w->data, *s = w + j->M * K / 2;
+    const bool simd = ath_fp4_simd();
+    float xf[K + 1];
+    uint8_t act[ath_fp4_act_bytes(K) + 64];
+    uint8_t *a = act + (64 - (uintptr_t)act % 64) % 64;
+    for (int64_t r = 0; r < j->N; r++) {
+        for (int64_t k = 0; k < K; k++)
+            xf[k] = ld(j->x, r * K + k);
+        ath_fp4_prepare(xf, K, a);
+        for (int64_t m = m0; m < m1; m++)
+            st(j->out, r * j->M + m, ath_fp4_dot(w + m * K / 2, s + m * K / ATH_MXFP4_BLOCK, a, K, simd));
+    }
+}
+
 /* Task t of n: a contiguous range of blocks. */
 static void task(void *ctx, int32_t t, int32_t n)
 {
     const job *j = ctx;
+    if (j->w->dtype == ATH_DTYPE_MXFP4) {
+        const int64_t m0 = j->blocks * t / n * CHAINS, m1 = j->blocks * (t + 1) / n * CHAINS;
+        range_mxfp4(j, m0, m1 < j->M ? m1 : j->M);
+        return;
+    }
     if (j->w->dtype == ATH_DTYPE_Q8_0) {
         const int64_t b0 = j->blocks * t / n, b1 = j->blocks * (t + 1) / n;
         const int64_t m1 = b1 * CHAINS < j->M ? b1 * CHAINS : j->M;
@@ -210,6 +270,12 @@ ath_status ath_matmul_gpu(const ath_device *d, const ath_tensor *x, const ath_te
 {
     int64_t N, M, K;
     ATH_CHECK(check(x, w, out, OPS_GPU, &N, &M, &K));
+    if (w->dtype == ATH_DTYPE_MXFP4) {
+        if (K > ATH_MXFP4_MAX_K || (uintptr_t)w->data % 16)
+            return ops_fail(ATH_ERR_UNSUPPORTED, op, "MXFP4: at most %d columns, on a 16-byte boundary",
+                            ATH_MXFP4_MAX_K);
+        return N * M * K == 0 ? ATH_OK : ath_matmul_mxfp4_launch(d, x, w, out);
+    }
     return ath_matmul_launch(d, x, w, out);
 }
 
@@ -218,10 +284,16 @@ ath_status ath_matmul_n_gpu(const ath_device *d, const ath_tensor *x, int n, con
 {
     if (n < 1 || n > ATH_MATMUL_N_MAX || !w || !out)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "1 to %d weights", ATH_MATMUL_N_MAX);
+    bool fp4 = false;
     for (int i = 0; i < n; i++) {
         int64_t N, M, K;
         ATH_CHECK(check(x, w[i], out[i], OPS_GPU, &N, &M, &K));
+        fp4 = fp4 || w[i]->dtype == ATH_DTYPE_MXFP4;
     }
+    for (int i = 0; fp4 && i < n; i++)
+        ATH_CHECK(ath_matmul_gpu(d, x, w[i], out[i]));
+    if (fp4)
+        return ATH_OK;
     return ath_matmul_n_launch(d, x, n, w, out);
 }
 

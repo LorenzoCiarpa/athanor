@@ -83,11 +83,14 @@ ath_status ath_embed_gpu(const ath_device *d, const ath_tensor *table, const ath
 
 /* out = x · wᵀ: out[r, m] = Σ_k x[r, k] w[m, k], summed in order of k.
  * x [..., K]; w [M, K] (the layout of the checkpoint); out [..., M] with the
- * leading dimensions of x. x and out are f32 or bf16; w is f32, bf16 or
- * Q8_0 (step 12). A Q8_0 weight is summed in the canonical order of
+ * leading dimensions of x. x and out are f32 or bf16; w is f32, bf16,
+ * Q8_0 (step 12) or MXFP4 (step 19). A Q8_0 weight is summed in the canonical order of
  * src/ops/q8_0.h instead (blocks of 32 terms, 16 partial sums, a fixed
  * tree), which every implementation follows, the GPU's included: the same
- * bits on both sides (invariant 7, step 12). */
+ * bits on both sides (invariant 7, step 12). With an MXFP4 weight x is
+ * quantized to e4m3 in blocks of 32 as part of the product, and the sum has
+ * a canonical order too (src/ops/mxfp4.h): the same bits on both sides,
+ * except for prompts on the tensor cores (src/ops/cuda/mxfp4.cu). */
 ath_status ath_matmul_ref(const ath_tensor *x, const ath_tensor *w, ath_tensor *out);
 
 /* The same contract and the same bits as ath_matmul_ref, faster: several
@@ -480,7 +483,9 @@ ath_status ath_moe_route_gpu(const ath_device *d, const ath_tensor *logits, ath_
  * exponential (ath_q8_silu, src/ops/q8_0.h) so that the CPU and the GPU give
  * the same bits (invariant 7, step 12), h rounded to y's dtype. x [T, H],
  * gate and up [I, H], down [H, I], y [T, H]; x and y f32 or bf16, the
- * weights f32, bf16 or Q8_0. */
+ * weights f32, bf16, Q8_0 or MXFP4. Without a gate (NULL; step 19, Mistral
+ * 5) h = relu(16 tanh(u / 16))², u not rounded, by a canonical tanh
+ * (ath_relu2_tanh, src/ops/mxfp4.h). */
 ath_status ath_moe_expert_ref(const ath_tensor *x, const ath_tensor *gate, const ath_tensor *up,
                               const ath_tensor *down, ath_tensor *y);
 
@@ -492,7 +497,9 @@ ath_status ath_moe_expert_ref(const ath_tensor *x, const ath_tensor *gate, const
  * memory, 3 · n pointers, each expert's gate [I, H], then each expert's up
  * [I, H], then each expert's down [H, I], all of dtype wdt (Q8_0 or
  * Q8_0_R16: the canonical order, the reference's bits; f32 or bf16: within
- * tolerance); NULL for an expert not on the device. x [T, H], ids [T, k],
+ * tolerance); NULL for an expert not on the device. MXFP4 experts have no
+ * gate: their first n pointers are not read, up and down on 16-byte
+ * boundaries, H and I multiples of 32. x [T, H], ids [T, k],
  * h [T, k, I] working memory and y [T, k, H] of x's dtype. */
 ath_status ath_moe_experts_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
                                const void *const *tab, ath_dtype wdt, int64_t n_experts, int64_t inter, ath_tensor *h,
@@ -511,7 +518,9 @@ typedef struct ath_moe_experts {
     const void *const *dev_tab;                    /* device memory: 3n pointers, every gate,
                                                     * then every up, then every down; NULL where
                                                     * an expert is not on the device          */
-    ath_dtype          host_dtype;                 /* ATH_DTYPE_Q8_0_R16 or the dev_dtype       */
+    ath_dtype          host_dtype;                 /* ATH_DTYPE_Q8_0_R16, _MXFP4 (no gates: the
+                                                    * first n pointers are not read) or the
+                                                    * dev_dtype                                */
     const void *const *host_tab;                   /* host memory: 3n pointers in the same order;
                                                     * NULL when every expert is on the device */
     const uint8_t     *on_dev;                     /* host memory: [n], 1 where dev_tab has it  */
@@ -574,12 +583,13 @@ ath_status ath_moe_ws_create(ath_moe_ws **ws, const ath_device *d, ath_pool *poo
 void       ath_moe_ws_free(ath_moe_ws *ws);
 /* Step 17: let the working state stream a prompt's experts to the device
  * (ath_moe_experts_split): a ring of `ring` experts in device memory (two
- * halves, each a chunk; ring / 2 at most 256), each expert three matrices
- * of matrix_bytes (gate, up, down); passes of at least min_tokens tokens
- * stream, at most max_tokens at a time; host bookkeeping in a. Only for
- * experts whose host and device copies have the same dtype. */
-ath_status ath_moe_ws_stream(ath_moe_ws *ws, int64_t n_experts, size_t matrix_bytes, int32_t ring, int64_t min_tokens,
-                             int64_t max_tokens, ath_arena *a);
+ * halves, each a chunk; ring / 2 at most 256), each expert `matrices`
+ * matrices of matrix_bytes (3: gate, up, down; 2: up, down, MXFP4); passes
+ * of at least min_tokens tokens stream, at most max_tokens at a time; host
+ * bookkeeping in a. Only for experts whose host and device copies have the
+ * same dtype. */
+ath_status ath_moe_ws_stream(ath_moe_ws *ws, int64_t n_experts, size_t matrix_bytes, int32_t matrices, int32_t ring,
+                             int64_t min_tokens, int64_t max_tokens, ath_arena *a);
 /* The ring holds ring / C chunks of C = min(16, ring / 2) experts (at most
  * ATH_MOE_RING_CHUNKS): while a layer computes chunk c, chunks c + 1 … are
  * on their way; once its last chunks are computed, the first chunks of the

@@ -143,6 +143,25 @@ ath_status ath_moe_experts_mma_launch(const ath_device *d, const ath_tensor *x, 
                                       const int32_t *start, const int32_t *count, const int32_t *gid, int32_t G,
                                       const void *const *tab, const void *ring, size_t mb, int64_t n_experts,
                                       int64_t inter, ath_tensor *h, ath_tensor *y);
+/* MXFP4 (mxfp4.cu, step 19): the matmul and the experts without a gate in
+ * the canonical order; over a group's choices (ring: two matrices per
+ * expert, up and down, mb bytes each); and the prompt path on the tensor
+ * cores, whose activations ath_moe_fp4_quant_launch first quantizes into h
+ * (mma_fits: bf16, whole tiles, h's rows with room, an sm_120 GPU). */
+ath_status ath_matmul_mxfp4_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w, ath_tensor *out);
+ath_status ath_moe_fp4_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *ids, const void *const *tab,
+                              int64_t n_experts, int64_t inter, ath_tensor *h, ath_tensor *y);
+ath_status ath_moe_fp4_list_launch(const ath_device *d, const ath_tensor *x, int64_t k, const int32_t *order,
+                                   const int32_t *start, const int32_t *count, const int32_t *gid, int32_t G,
+                                   const void *const *tab, const void *ring, size_t mb, int64_t n_experts,
+                                   int64_t inter, ath_tensor *h, ath_tensor *y);
+bool       ath_moe_fp4_mma_fits(const ath_device *d, const ath_tensor *x, const ath_tensor *h, const ath_tensor *y,
+                                int64_t inter);
+ath_status ath_moe_fp4_quant_launch(const ath_device *d, const ath_tensor *x, int64_t k, int64_t inter, ath_tensor *h);
+ath_status ath_moe_fp4_mma_launch(const ath_device *d, const ath_tensor *x, int64_t k, const int32_t *order,
+                                  const int32_t *start, const int32_t *count, const int32_t *gid, int32_t G,
+                                  const void *const *tab, const void *ring, size_t mb, int64_t n_experts,
+                                  int64_t inter, ath_tensor *h, ath_tensor *y);
 ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, const void *const *tab,
                                 int64_t n_experts, const void *src, ath_tensor *y);
 

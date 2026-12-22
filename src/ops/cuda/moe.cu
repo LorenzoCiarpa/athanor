@@ -23,6 +23,7 @@
  * tree; within tolerance of the reference, not its bits.
  */
 #include "ops/cuda/mma.cuh"
+#include "ops/cuda/moe_list.cuh"
 #include "ops/cuda/q8_0.cuh"
 #include "ops/ops.h"
 
@@ -320,7 +321,6 @@ extern "C" ath_status ath_moe_experts_launch(const ath_device *d, const ath_tens
  * g at ring + 3 g · mb: gate, up, down). The dot products and roundings
  * are expert_up's and expert_down's: the same bits. */
 
-#define LIST_MAX 256        /* experts in a group at most */
 #define LIST_BLOCKS 1024    /* blocks of a list launch    */
 
 static __global__ void sort_count(const int32_t *ids, int64_t n, int64_t E, int32_t *count)
@@ -360,72 +360,6 @@ static __global__ void sort_place(const int32_t *ids, int64_t n, int64_t E, cons
             order[s + __popc(m & ((1u << lane) - 1u))] = (int32_t)i;
         s += __popc(m);
     }
-}
-
-typedef struct {
-    const int32_t     *order, *start, *count, *gid;   /* gid [G]: the group's experts */
-    int32_t            G;
-    const void *const *tab;                           /* slots: 3 n pointers          */
-    const char        *ring;                          /* or the ring: 3 G matrices    */
-    size_t             mb;                            /* bytes of one matrix          */
-    int64_t            n_experts;
-} list_args;
-
-/* The group's running counts pre[0 … G] and first choices st[0 … G) in
- * shared memory (warp 0: eight experts per lane, then a scan of the lanes). */
-static __device__ void list_prefix(const list_args &a, int32_t *pre, int32_t *st)
-{
-    if (threadIdx.x < 32) {
-        const int lane = threadIdx.x;
-        int32_t c[LIST_MAX / 32], tot = 0;
-#pragma unroll
-        for (int u = 0; u < LIST_MAX / 32; u++) {
-            const int g = lane * (LIST_MAX / 32) + u;
-            const int32_t e = g < a.G ? a.gid[g] : -1;
-            c[u] = e >= 0 && e < a.n_experts ? a.count[e] : 0;
-            if (g < a.G)
-                st[g] = e >= 0 && e < a.n_experts ? a.start[e] : 0;
-            tot += c[u];
-        }
-        int32_t inc = tot;
-        for (int o = 1; o < 32; o *= 2) {
-            const int32_t v = __shfl_up_sync(0xffffffffu, inc, o);
-            if (lane >= o)
-                inc += v;
-        }
-        int32_t run = inc - tot;
-#pragma unroll
-        for (int u = 0; u < LIST_MAX / 32; u++) {
-            const int g = lane * (LIST_MAX / 32) + u;
-            if (g <= a.G)
-                pre[g] = run;
-            run += c[u];
-        }
-        if (lane == 31)
-            pre[a.G] = inc;
-    }
-    __syncthreads();
-}
-
-/* The choice and the group index of row q of the group's choices. */
-static __device__ __forceinline__ int list_find(const int32_t *pre, int32_t G, int64_t q)
-{
-    int lo = 0, hi = G;
-    while (hi - lo > 1) {
-        const int mid = (lo + hi) / 2;
-        if (pre[mid] <= q)
-            lo = mid;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
-static __device__ __forceinline__ const void *list_w(const list_args &a, int g, int mx)
-{
-    if (a.ring)
-        return a.ring + ((size_t)g * 3 + (size_t)mx) * a.mb;
-    return a.tab[(int64_t)mx * a.n_experts + a.gid[g]];
 }
 
 static __global__ void __launch_bounds__(EX_WARPS * ATH_WARP)
@@ -516,45 +450,6 @@ expert_down_list(list_args a, const void *h, int hdt, int wdt, void *y, int ydt,
 #define E_THREADS 128
 #define E_SMEM (EM * ECR + EM * 4 * 4 + 2 * EN * EXR * 2)
 
-/* The group's running tile counts pre[0 … G], first choices st[] and choice
- * counts cnt[] (warp 0, as list_prefix). */
-static __device__ void tile_prefix(const list_args &a, int32_t *pre, int32_t *st, int32_t *cnt)
-{
-    if (threadIdx.x < 32) {
-        const int lane = threadIdx.x;
-        int32_t c[LIST_MAX / 32], tot = 0;
-#pragma unroll
-        for (int u = 0; u < LIST_MAX / 32; u++) {
-            const int g = lane * (LIST_MAX / 32) + u;
-            const int32_t e = g < a.G ? a.gid[g] : -1;
-            const int32_t n = e >= 0 && e < a.n_experts ? a.count[e] : 0;
-            c[u] = (n + EN - 1) / EN;
-            if (g < a.G) {
-                st[g] = e >= 0 && e < a.n_experts ? a.start[e] : 0;
-                cnt[g] = n;
-            }
-            tot += c[u];
-        }
-        int32_t inc = tot;
-        for (int o = 1; o < 32; o *= 2) {
-            const int32_t v = __shfl_up_sync(0xffffffffu, inc, o);
-            if (lane >= o)
-                inc += v;
-        }
-        int32_t run = inc - tot;
-#pragma unroll
-        for (int u = 0; u < LIST_MAX / 32; u++) {
-            const int g = lane * (LIST_MAX / 32) + u;
-            if (g <= a.G)
-                pre[g] = run;
-            run += c[u];
-        }
-        if (lane == 31)
-            pre[a.G] = inc;
-    }
-    __syncthreads();
-}
-
 #ifdef ATH_HAVE_MMA
 static __device__ __forceinline__ void k_cp_wait_one_e(void)
 {
@@ -577,7 +472,7 @@ ex_mma(list_args a, const uint16_t *x, uint16_t *out, int64_t k, int64_t I, int6
     float *sc = (float *)(esm + EM * ECR);                      /* [EM][4]       */
     uint16_t *xs = (uint16_t *)(esm + EM * ECR + EM * 16);      /* [2][EN][EXR]  */
     __shared__ int32_t pre[LIST_MAX + 1], st[LIST_MAX], cnt[LIST_MAX], ent[EN];
-    tile_prefix(a, pre, st, cnt);
+    tile_prefix(a, EN, pre, st, cnt);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wr = warp & 1, wn = warp >> 1, g8 = lane >> 2, c2 = (lane & 3) * 2;
     const int64_t K = UP ? H : I, MT = UP ? I / 64 : H / EM, steps = K / EKS;
@@ -784,7 +679,7 @@ extern "C" ath_status ath_moe_experts_mma_launch(const ath_device *d, const ath_
             return ath_gpu_launched("ex_mma (shared memory)");
         attr = true;
     }
-    const list_args a = {order, start, count, gid, G, tab, (const char *)ring, mb, n_experts};
+    const list_args a = {order, start, count, gid, G, tab, (const char *)ring, mb, 3, n_experts};
     const unsigned blocks = (unsigned)(2 * d->n_sm);
     ex_mma<true><<<blocks, E_THREADS, E_SMEM, k_stream(d)>>>(a, (const uint16_t *)x->data, (uint16_t *)h->data, k,
                                                              inter, H);
@@ -825,7 +720,7 @@ extern "C" ath_status ath_moe_experts_list_launch(const ath_device *d, const ath
     if (G > LIST_MAX)
         return ATH_ERR_INVALID_ARG;
     ATH_CHECK(ath_gpu_use(d));
-    const list_args a = {order, start, count, gid, G, tab, (const char *)ring, mb, n_experts};
+    const list_args a = {order, start, count, gid, G, tab, (const char *)ring, mb, 3, n_experts};
     const int64_t most = (T * k * (inter > H ? inter : H) + 2 * EX_WARPS - 1) / (2 * EX_WARPS);
     const unsigned blocks = (unsigned)(most < LIST_BLOCKS ? most : LIST_BLOCKS);
     expert_up_list<<<blocks, EX_WARPS * ATH_WARP, 0, k_stream(d)>>>(a, x->data, x->dtype, wdt, h->data, h->dtype, k,
@@ -845,7 +740,7 @@ static __global__ void merge_kernel(const int32_t *ids, const void *const *tab, 
     K_FOR(e, T * k * H) {
         const int64_t tc = e / H;
         const int32_t x = ids[tc];
-        if (x >= 0 && x < n_experts && tab[x] == NULL) {
+        if (x >= 0 && x < n_experts && tab[2 * n_experts + x] == NULL) {     /* the down projection: every format has one */
             if (es == 2)
                 ((uint16_t *)y)[e] = ((const uint16_t *)src)[e];
             else

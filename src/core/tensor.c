@@ -25,7 +25,7 @@ size_t ath_dtype_size(ath_dtype dt)
 
 bool ath_dtype_is_quant(ath_dtype dt)
 {
-    return dt == ATH_DTYPE_Q8_0 || dt == ATH_DTYPE_Q8_0_R16;
+    return dt == ATH_DTYPE_Q8_0 || dt == ATH_DTYPE_Q8_0_R16 || dt == ATH_DTYPE_MXFP4;
 }
 
 int64_t ath_dtype_block(ath_dtype dt)
@@ -34,6 +34,8 @@ int64_t ath_dtype_block(ath_dtype dt)
         return ATH_Q8_0_BLOCK;
     if (dt == ATH_DTYPE_Q8_0_R16)
         return ATH_Q8_0_R16_BLOCK;
+    if (dt == ATH_DTYPE_MXFP4)
+        return ATH_MXFP4_BLOCK;
     return ath_dtype_size(dt) ? 1 : 0;
 }
 
@@ -44,6 +46,8 @@ static size_t block_bytes(ath_dtype dt)
         return ATH_Q8_0_BYTES;
     if (dt == ATH_DTYPE_Q8_0_R16)
         return ATH_Q8_0_R16_BYTES;
+    if (dt == ATH_DTYPE_MXFP4)
+        return ATH_MXFP4_BYTES;
     return ath_dtype_size(dt);
 }
 
@@ -59,6 +63,8 @@ const char *ath_dtype_name(ath_dtype dt)
         return "q8_0";
     if (dt == ATH_DTYPE_Q8_0_R16)
         return "q8_0r16";
+    if (dt == ATH_DTYPE_MXFP4)
+        return "mxfp4";
     return (unsigned)dt < ATH_DTYPE_COUNT ? dtype_info[dt].name : "?";
 }
 
@@ -147,6 +153,8 @@ ath_status ath_tensor_slice(const ath_tensor *t, int32_t dim, int64_t start, int
         return ATH_ERR_INVALID_ARG;
     if (start < 0 || len < 0 || start > t->shape[dim] || len > t->shape[dim] - start)
         return ATH_ERR_RANGE;
+    if (t->dtype == ATH_DTYPE_MXFP4 && len != t->shape[dim])
+        return ATH_ERR_INVALID_ARG;            /* the scales are after the whole matrix */
     const int64_t block = ath_dtype_block(t->dtype);
     if (block > 1 && ((start * t->stride[dim]) % block || (len * t->stride[dim]) % block))
         return ATH_ERR_INVALID_ARG;

@@ -321,7 +321,7 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     if (st == ATH_OK)
         st = ath_moe_ws_create(&t->ws, d, &t->pool, t->o.cpu_tokens, m->n_experts_active, t->hidden, t->inter, a);
     if (st == ATH_OK && !all && q8 && t->o.stream_tokens > 0)
-        st = ath_moe_ws_stream(t->ws, E, xb, ATH_PLACE_RING, t->o.stream_tokens, ATH_PLACE_STREAM_MAX, a);
+        st = ath_moe_ws_stream(t->ws, E, xb, 3, ATH_PLACE_RING, t->o.stream_tokens, ATH_PLACE_STREAM_MAX, a);
     if (st != ATH_OK) {
         ath_place_close(t);
         return st;

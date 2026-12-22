@@ -59,12 +59,18 @@ LDLIBS := -lm -lpthread
 # the kernel's address in a function-local static, which C++ guards with
 # a lock from libstdc++; the binary is linked as C, without it. The value is
 # a constant, so two threads that set it at once set the same thing.
+comma := ,
 NVCCFLAGS := -std=c++17 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH) -Werror all-warnings \
              -Xcompiler -Wall,-Wextra,-Werror,-fno-exceptions,-fno-rtti,-fno-threadsafe-statics -Isrc -MMD -MP
 ifeq ($(DEBUG),1)
 NVCCFLAGS += -O0 -g -lineinfo -DATH_DEBUG -Xcompiler -fsanitize=address,-fsanitize=undefined,-fno-omit-frame-pointer
 else
 NVCCFLAGS += -O2 -lineinfo
+endif
+# The block-scaled matrix instructions of MXFP4 (src/ops/cuda/mxfp4.cu) are
+# specific to an architecture: that file alone is compiled for sm_120a.
+ifeq ($(CUDA_ARCH),120)
+$(BUILD)/obj/src/ops/cuda/mxfp4.o: NVCCFLAGS := $(subst compute_120$(comma)code=sm_120,compute_120a$(comma)code=sm_120a,$(NVCCFLAGS)) -DATH_ARCH_120A
 endif
 ifeq ($(GPU),cuda)
 LDLIBS += -L$(CUDA_HOME)/lib64 -lcublasLt -Wl,-rpath,$(CUDA_HOME)/lib64 \
@@ -104,7 +110,7 @@ TOOL_SRC := $(wildcard tools/*.c)
 TOOL_OBJ := $(TOOL_SRC:%.c=$(BUILD)/obj/%.o)
 TESTS    := $(BUILD)/test_core $(BUILD)/test_model $(BUILD)/test_ops $(BUILD)/test_golden \
             $(BUILD)/test_forward $(BUILD)/test_text $(BUILD)/test_backend $(BUILD)/test_gpu_ops \
-            $(BUILD)/test_engine $(BUILD)/test_net $(BUILD)/test_spec $(BUILD)/test_prefix $(BUILD)/test_long \
+            $(BUILD)/test_engine $(BUILD)/test_net $(BUILD)/test_spec $(BUILD)/test_prefix $(BUILD)/test_long $(BUILD)/test_mxfp4 \
             $(if $(filter qwen4,$(FAMILIES)),$(BUILD)/test_qwen4) \
             $(if $(filter mistral5,$(FAMILIES)),$(BUILD)/test_mistral5)
 

@@ -659,7 +659,7 @@ ATH_TEST(gpu_moe_split)
      * within tolerance of the reference, and the same bits with some, none
      * and all on the device (invariant 7) */
     const size_t mb = ath_tensor_nbytes(&gr[0]);
-    ATH_REQUIRE_OK(ath_moe_ws_stream(ws, E, mb, 4, 1, 2, &g.host));
+    ATH_REQUIRE_OK(ath_moe_ws_stream(ws, E, mb, 3, 4, 1, 2, &g.host));
     static const int places[3] = {0, 1, 2};
     ath_tensor first = host(&g, ATH_DTYPE_BF16, SHAPE(T, K, H));
     for (int pi = 0; pi < 3; pi++) {

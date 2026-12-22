@@ -18,12 +18,16 @@
  * quarters, then pairs, then neighbours: lane j adds lane j ^ h, the pairs
  * of the canonical tree.
  *
+ * MXFP4 experts (step 19) have two matrices, no gate, and are read as the
+ * checkpoint stores them: the activations are quantized once per token, then
+ * once per hidden row (mxfp4.c).
+ *
  * Without AVX-512 (or for Q8_0 host copies) the same operations run one lane
  * at a time; the tests compare both with the reference bit for bit.
  */
 #include "ops/check.h"
+#include "ops/mxfp4.h"
 #include "ops/ops.h"
-#include "ops/q8_0.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -135,6 +139,8 @@ typedef struct {
     float                 *h, *ht;        /* [n_items, I]: h, and h transposed                */
     ath_tensor            *y;
     bool                   r16, avx512;
+    uint8_t               *xa, *ha;       /* MXFP4: x per token and h per item, quantized     */
+    size_t                 xb, hb;        /* the bytes of one of each                         */
 } job;
 
 static float dot(const job *j, const uint8_t *row, const float *xt, int64_t K)
@@ -187,6 +193,68 @@ static void down_task(void *ctx, int32_t t, int32_t n)
     }
 }
 
+/* The same three phases for MXFP4 experts: h = act(w1 x) over the rows of
+ * w1, h quantized item by item, w2 h over the rows of w2. */
+static void fp4_up_task(void *ctx, int32_t t, int32_t n)
+{
+    const job *j = ctx;
+    const int64_t rows = j->n_groups * j->I, H = j->H, E = j->ex->n_experts;
+    for (int64_t r = rows * t / n; r < rows * (t + 1) / n; r++) {
+        const group *g = &j->gr[r / j->I];
+        const int64_t i = r % j->I;
+        const uint8_t *w = j->ex->host_tab[E + g->e], *s = w + j->I * H / 2;
+        for (int64_t m = g->first; m < g->first + g->n; m++)
+            j->h[m * j->I + i] = ath_round_to(
+                j->act, ath_relu2_tanh(ath_fp4_dot(w + i * H / 2, s + i * H / ATH_MXFP4_BLOCK,
+                                                   j->xa + (size_t)j->it[m].t * j->xb, H, j->avx512)));
+    }
+}
+
+static void fp4_mid_task(void *ctx, int32_t t, int32_t n)
+{
+    const job *j = ctx;
+    for (int64_t m = j->n_items * t / n; m < j->n_items * (t + 1) / n; m++)
+        ath_fp4_prepare(j->h + m * j->I, j->I, j->ha + (size_t)m * j->hb);
+}
+
+static void fp4_down_task(void *ctx, int32_t t, int32_t n)
+{
+    const job *j = ctx;
+    const int64_t rows = j->n_groups * j->H, I = j->I, k = j->y->shape[1];
+    for (int64_t r = rows * t / n; r < rows * (t + 1) / n; r++) {
+        const group *g = &j->gr[r / j->H];
+        const int64_t o = r % j->H;
+        const uint8_t *w = j->ex->host_tab[2 * j->ex->n_experts + g->e], *s = w + j->H * I / 2;
+        for (int64_t m = g->first; m < g->first + g->n; m++)
+            st(j->y, (j->it[m].t * k + j->it[m].c) * j->H + o,
+               ath_fp4_dot(w + o * I / 2, s + o * I / ATH_MXFP4_BLOCK, j->ha + (size_t)m * j->hb, I, j->avx512));
+    }
+}
+
+/* x is quantized here, by one thread: a token's 768 values. */
+static ath_status fp4_run(job *j, const ath_tensor *x, ath_pool *pool, ath_arena *a)
+{
+    const int64_t T = x->shape[0], H = j->H;
+    j->xb = ath_fp4_act_bytes(H), j->hb = ath_fp4_act_bytes(j->I);
+    j->avx512 = ath_fp4_simd();
+    float *xr = ath_arena_alloc(a, (size_t)H * sizeof(float), 64);
+    j->xa = ath_arena_alloc(a, (size_t)T * j->xb, 64);
+    j->h = ath_arena_alloc(a, (size_t)(j->n_items * j->I) * sizeof(float), 64);
+    j->ha = ath_arena_alloc(a, (size_t)j->n_items * j->hb, 64);
+    if (!xr || !j->xa || !j->h || !j->ha)
+        return ATH_ERR_NOMEM;
+    for (int64_t t = 0; t < T; t++) {
+        for (int64_t i = 0; i < H; i++)
+            xr[i] = ld(x, t * H + i);
+        ath_fp4_prepare(xr, H, j->xa + (size_t)t * j->xb);
+    }
+    const int32_t threads = ath_pool_threads(pool);
+    ath_pool_run(pool, threads, fp4_up_task, j);
+    ath_pool_run(pool, threads, fp4_mid_task, j);
+    ath_pool_run(pool, threads, fp4_down_task, j);
+    return ATH_OK;
+}
+
 static int cmp_item(const void *a, const void *b, void *ctx)
 {
     (void)ctx;
@@ -212,7 +280,9 @@ ath_status ath_moe_experts_cpu(const ath_tensor *x, const ath_tensor *ids, const
         y->shape[1] != k || y->shape[2] != H || H != ex->hidden)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "shapes must be x [T, H], ids [T, k], y [T, k, H]");
     ATH_CHECK(OPS_PLACE(op, OPS_HOST, x, ids, y));
-    const bool r16 = ex->host_dtype == ATH_DTYPE_Q8_0_R16;
+    const bool r16 = ex->host_dtype == ATH_DTYPE_Q8_0_R16, fp4 = ex->host_dtype == ATH_DTYPE_MXFP4;
+    if (fp4 && (H % ATH_MXFP4_BLOCK || I % ATH_MXFP4_BLOCK))
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "MXFP4 experts need H and I multiples of 32");
     if (r16 && (H % ATH_Q8_0_R16_BLOCK || I % ATH_Q8_0_R16_BLOCK))
         return ops_fail(ATH_ERR_INVALID_ARG, op, "Q8_0_R16 experts need H and I multiples of 512");
 
@@ -242,7 +312,7 @@ ath_status ath_moe_experts_cpu(const ath_tensor *x, const ath_tensor *ids, const
     if (n == 0)
         goto done;
 
-    if (!r16) {
+    if (!r16 && !fp4) {
         /* host copies in another dtype: the reference, item by item */
         for (int64_t m = 0; m < n && status == ATH_OK; m++) {
             ath_tensor xr, yr, gw, uw, dw, ycell;
@@ -281,7 +351,11 @@ ath_status ath_moe_experts_cpu(const ath_tensor *x, const ath_tensor *ids, const
         gr[ng - 1].n++;
     }
     job j = {.ex = ex, .it = it, .gr = gr, .n_items = n, .n_groups = ng, .I = I, .H = H, .act = x->dtype, .y = y,
-             .r16 = true};
+             .r16 = r16};
+    if (fp4) {
+        status = fp4_run(&j, x, pool, a);
+        goto done;
+    }
 #ifdef HAVE_X86
     /* ATH_CPU_NO_AVX512 set: the one-lane path, so that the tests compare both */
     j.avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
