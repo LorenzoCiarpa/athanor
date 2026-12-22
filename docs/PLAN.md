@@ -179,3 +179,28 @@ Not ported: the dense CPU fast paths (C1 to C5) and the CPU line's numerics as a
 | 18 | Speculative decoding on the GPU | `src/infer/spec.c`, the Gated DeltaNet kernels (the states after each token), `src/models/qwen4/` | Qwen4's MTP head on the GPU; no reruns, chains and the partial-vocabulary guess for both models; plain decoding's tokens; tokens/s before and after |
 
 After step 18: the optimization phase of `docs/proposals/optimization-phase.md`, on the two models.
+
+*Note, 2026-12-22, after 17.6 (`docs/results/2026-12-22-vs-strata-qwen4/`). Proposed, for the maintainer to choose from.*
+
+athanor reads 4096-token prompts 34% faster than Strata. It decodes 5% faster after a short prompt and 16 to 20% slower after long ones; its 16,384-token prompts are 6% slower. What closes the gaps, in order of expected gain for the effort.
+
+Each item is checked in 3 to 5 minutes, against Strata on the report's prompts, and keeps invariants 4 and 7. The gates of steps 17 and 18 are unchanged.
+
+| # | What | Main files | Check |
+| --- | --- | --- | --- |
+| A | Decode kernels across the whole GPU. The small `q8_gemv`s spread their block dots `s_b` over many blocks, then run the canonical chain of `fma`s on a few values (the same bits). The norm per row gets more blocks or is fused. The router puts the whole warp on its top-8. | `src/ops/cuda/matmul_q8_0.cu`, `norm.cu`, `moe.cu` | kernel time per token from 8.9 ms toward 7; tg128 after each prompt |
+| B | Slots that learn from the prompt. The bench reports where a decoded token's experts went. A streamed pass adds its counts (`ws->count`) to `uses`. After a prompt comes a larger update, with experts still in the ring promoted device to device. Moves run on the copy stream during passes. | `src/ops/moe.c`, `src/infer/tier.c`, `tools/bench.c` | tg128 after 4096 and 16,384 tokens toward Strata's 105 |
+| C | The bus as a second path for missing experts in decode (Strata's `ADAPT_FETCH`). Per layer, the most chosen missing experts are copied into the ring and computed on the GPU while the CPU computes the others, with the same bits. | `src/ops/moe.c`, `src/infer/tier.c` | the same |
+| D | Each layer's experts copied once for more tokens at long prompts: calls of 8192, or layer-major over chunks. | `src/ops/moe.c`, `src/infer/engine.c` | pp16384 above Strata's 3,199 |
+| E | Sparse attention on the tensor cores. | `src/ops/cuda/attn_mma.cu`, `attn.cu` | pp16384; `fast_rows`' 246 ms per 2048 queries |
+| F | Step 18 as planned, Qwen4's MTP head first: Strata decodes 88 to 128 with its own. | step 18's | step 18's gate |
+| G | The converted experts cached on disk: loads from about 62 s toward Strata's 15 to 24 s. | `src/infer/tier.c`, `src/core/file.c` | load time; the same bits as converting |
+
+Smaller items, any time:
+- lend slots to the prompt path instead of its own ring (about 2 experts per layer);
+- the n-gram table read from the SSD, as Strata does (−20 GB of RAM);
+- KV int8 on Qwen4;
+- 16.5's text golden;
+- FP8 experts served natively (about 4 more slots per layer).
+
+Per the order of competitors (step 15, Decisions), llama.cpp `de66854b` on the same GGUF is the next quick check on Qwen4. vLLM comes after.

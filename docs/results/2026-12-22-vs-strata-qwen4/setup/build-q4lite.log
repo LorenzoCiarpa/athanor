@@ -1,0 +1,5 @@
+mar 22 dic 2026, 17:58:07, CET
+-- strata: compiled geometry q4_lite (/home/ciarpa/opt/strata-main/engine/include/strata/core/geometries/q4_lite.hpp)
+                 from /home/ciarpa/opt/strata-main/engine/include/strata/core/geometry.hpp:14,
+/home/ciarpa/opt/strata-main/engine/src/core/layer.cpp: In function ‘bool strata::core::moe_layer(const WeightTable&, const ModelGeometry&, int64_t, int64_t, const MoEBuffers&, const float*, const float*, float*, void*, std::string&, const Doorbell*)’:
+/home/ciarpa/opt/strata-main/engine/src/core/layer.cpp: In function ‘bool strata::core::qsa_layer(const WeightTable&, const ModelGeometry&, int64_t, int64_t, int32_t, const QsaState&, const QsaBuffers&, const float*, float*, void*, std::string&, float*)’:

@@ -1,0 +1,109 @@
+18:08:52
+athanor bench: qwen4 on NVIDIA GeForce RTX 5080, context 16512, 2 runs after 1 warm-up
+pp16384            3000.1 tok/s  (min 2990.9, max 3009.3)  TTFT 5461.4 ms
+tg128@d16383         85.2 tok/s  (min 84.8, max 85.5)  11.738 ms/token
+report: docs/results/2026-12-22-vs-strata-qwen4/athanor/p16384.json
+	Command being timed: "build/cuda/athanor bench models/Qwen4-35B-A3B-FP8 --weights q8_0 --no-hash --json docs/results/2026-12-22-vs-strata-qwen4/athanor/p16384.json --prompt-ids docs/results/2026-12-22-vs-strata-qwen4/prompt-16384.ids -n 128 -r 2 --chunk 4096"
+	User time (seconds): 548.15
+	System time (seconds): 38.21
+	Percent of CPU this job got: 362%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 2:41.73
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 57415172
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 163158
+	Minor (reclaiming a frame) page faults: 10003545
+	Voluntary context switches: 429240
+	Involuntary context switches: 71558
+	Swaps: 0
+	File system inputs: 95135920
+	File system outputs: 24
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+EXIT 0
+MON 18:08:52 434 MiB avail=57918
+MON 18:08:54 4232 MiB avail=57613
+MON 18:08:56 4232 MiB avail=57561
+MON 18:08:58 4232 MiB avail=54243
+MON 18:09:00 4232 MiB avail=37376
+MON 18:09:02 4278 MiB avail=24181
+MON 18:09:04 4296 MiB avail=24624
+MON 18:09:06 4296 MiB avail=24643
+MON 18:09:08 4296 MiB avail=24648
+MON 18:09:10 4296 MiB avail=24665
+MON 18:09:12 4296 MiB avail=24674
+MON 18:09:14 4296 MiB avail=24682
+MON 18:09:16 4296 MiB avail=24693
+MON 18:09:18 4296 MiB avail=24695
+MON 18:09:20 4296 MiB avail=24718
+MON 18:09:22 4296 MiB avail=24720
+MON 18:09:25 4296 MiB avail=24730
+MON 18:09:27 4296 MiB avail=24753
+MON 18:09:29 4296 MiB avail=24763
+MON 18:09:31 4296 MiB avail=24778
+MON 18:09:33 4296 MiB avail=24783
+MON 18:09:35 4296 MiB avail=24781
+MON 18:09:37 4296 MiB avail=24787
+MON 18:09:39 4296 MiB avail=24782
+MON 18:09:41 4296 MiB avail=24793
+MON 18:09:43 4296 MiB avail=24770
+MON 18:09:45 4296 MiB avail=24780
+MON 18:09:47 4296 MiB avail=24703
+MON 18:09:49 4296 MiB avail=24746
+MON 18:09:51 4296 MiB avail=24979
+MON 18:09:53 4296 MiB avail=24930
+MON 18:09:55 4296 MiB avail=24969
+MON 18:09:57 4296 MiB avail=24945
+MON 18:09:59 4296 MiB avail=24951
+MON 18:10:01 4296 MiB avail=24952
+MON 18:10:03 4296 MiB avail=24795
+MON 18:10:05 4296 MiB avail=24832
+MON 18:10:07 4296 MiB avail=24937
+MON 18:10:09 4296 MiB avail=24940
+MON 18:10:11 4296 MiB avail=24940
+MON 18:10:13 4296 MiB avail=25010
+MON 18:10:16 4296 MiB avail=25038
+MON 18:10:18 4296 MiB avail=25035
+MON 18:10:20 4296 MiB avail=25027
+MON 18:10:22 14476 MiB avail=24966
+MON 18:10:24 14476 MiB avail=24888
+MON 18:10:26 14476 MiB avail=24866
+MON 18:10:28 14476 MiB avail=24889
+MON 18:10:30 14476 MiB avail=24870
+MON 18:10:32 14476 MiB avail=24893
+MON 18:10:34 14476 MiB avail=24950
+MON 18:10:36 15758 MiB avail=24685
+MON 18:10:38 15758 MiB avail=24690
+MON 18:10:40 15758 MiB avail=24685
+MON 18:10:42 15758 MiB avail=24682
+MON 18:10:44 15758 MiB avail=24696
+MON 18:10:46 15758 MiB avail=24657
+MON 18:10:48 15758 MiB avail=24678
+MON 18:10:50 15758 MiB avail=24681
+MON 18:10:52 15758 MiB avail=24693
+MON 18:10:54 15758 MiB avail=24682
+MON 18:10:56 15758 MiB avail=24673
+MON 18:10:58 15758 MiB avail=24665
+MON 18:11:00 15758 MiB avail=24658
+MON 18:11:02 15758 MiB avail=24667
+MON 18:11:04 15758 MiB avail=24656
+MON 18:11:06 15758 MiB avail=24639
+MON 18:11:08 15758 MiB avail=24655
+MON 18:11:10 15758 MiB avail=24638
+MON 18:11:12 15758 MiB avail=24585
+MON 18:11:14 15758 MiB avail=24623
+MON 18:11:16 15766 MiB avail=24648
+MON 18:11:18 15766 MiB avail=24621
+MON 18:11:20 15766 MiB avail=24616
+MON 18:11:22 15766 MiB avail=24611
+MON 18:11:24 15766 MiB avail=24612
+MON 18:11:26 15766 MiB avail=24584
+MON 18:11:28 15766 MiB avail=24578
+MON 18:11:30 15766 MiB avail=24576
+MON 18:11:32 6216 MiB avail=25059

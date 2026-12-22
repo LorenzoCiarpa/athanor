@@ -1,0 +1,11 @@
+mar 22 dic 2026, 17:56:17, CET
+wrote /home/ciarpa/opt/strata-q4/qwen4-35b-a3b-trunk40.gguf: 1021 tensors, trunk 40 (+1 MTP left out), 320 splits
+mar 22 dic 2026, 18:02:21, CET
+tokenizer/: vocab 248320, merges 247587, pre qwen4, specials {'tokenizer.ggml.eos_token_id': 248046, 'tokenizer.ggml.padding_token_id': 248044}
+index.txt: 901 tensors, 253 served natively, 0 in extra.bin, arena 0.72 GiB
+conversions.json: 403 tensors converted to the engine's form (80 exact, 323 rounded; max |err| 0.00781)
+compat-bf16: 323 tensors, 0.68 GiB; expert and PLE table bytes unchanged
+mar 22 dic 2026, 18:02:25, CET
+wrote /home/ciarpa/opt/strata-q4/expert-profile.bin: 10240 ranked pairs (0 from the base, 0 from the traces, 10240 filled in)
+mar 22 dic 2026, 18:02:25, CET
+PREP_DONE

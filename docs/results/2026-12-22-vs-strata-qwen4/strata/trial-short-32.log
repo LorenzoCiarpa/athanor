@@ -1,0 +1,97 @@
+CMD build-q4lite/strata --pack /home/ciarpa/opt/strata-q4/pack-trunk40 --native /home/ciarpa/opt/strata-q4/qwen4-35b-a3b-trunk40.gguf --native-dense-gguf /home/ciarpa/opt/strata-q4/qwen4-35b-a3b-trunk40.gguf --ple-gguf /home/ciarpa/Desktop/github/projects/athanor/models/Qwen4-35B-A3B-Q8_0-gguf/qwen4-35b-a3b-ple-q8_0.gguf --expert-profile /home/ciarpa/opt/strata-q4/expert-profile.bin --expert-cache auto --tokens-file /home/ciarpa/Desktop/github/projects/athanor/docs/results/2026-12-22-vs-strata-qwen4/prompt-short.ids --max-new 32 --prefill 4096 --max-context 32768 --kv fp16 --spec 2
+strata: sm_120 BW_SMALL (Blackwell): 23 speed switches on by default (STRATA_SM120_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off): HC_UPMIX Q80_ROWS1 EXP_MODE SIDE_MIXER DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_CPU_SHARE_NT PREFILL_NVFP4 KQP_CUDA KQP_CUDA_FAST HC_BF16TC K256_CPASYNC PF_GEMM_W8A8 PA_I8_TR DQ_FAST NV8211 Q4_D_PDL SMALL_UNR DF_PLE ADAPT_FETCH
+strata generate: PCIe probe: 31.6 GB/s host->device (best of 31.5 31.6) -> pcie_frac 0.55 (default 0.55)
+strata generate: native pack: /home/ciarpa/opt/strata-q4/pack-trunk40 experts (largest blob 3.34 MB), token embedding Q8_0 in mapped host memory (515 MiB, 0.2 s)
+strata generate: 100 MiB of weights loaded from /home/ciarpa/opt/strata-q4/pack-trunk40 in 0.0 s (413 canonical tensors skipped: served natively)
+strata: STRATA_HC_Q8=1: 0.34 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: 493 native projection matrices, 1787.66 MiB of weights, in 0.2 s
+strata generate: PLE direct read probe: 41851 rows/s (fine)
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /home/ciarpa/opt/strata-q4/expert-profile.bin: 10240 ranked pairs, built for 10240 slots
+strata generate: PLE on, table 160003584 rows of /home/ciarpa/Desktop/github/projects/athanor/models/Qwen4-35B-A3B-Q8_0-gguf/qwen4-35b-a3b-ple-q8_0.gguf
+strata generate: experimental native Q8_0 head, 540344320 bytes, in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 5080, compute capability 12.0
+strata: expert arena: MAP_HUGETLB unavailable (needed 16322 2 MiB pages, vm.nr_hugepages=0); transparent huge pages NOT requested: only 2 GiB of free 2 MiB blocks for a 31 GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 0 in 4990 ms (STRATA_PREFILL_WARM=0 skips)
+strata generate: expert arena read through the file cache (buffered (not Windows))
+strata generate: expert arena: cudaHostRegister PORTABLE ok; MAP_HUGETLB unavailable (needed 16322 2 MiB pages, vm.nr_hugepages=0); transparent huge pages NOT requested: only 2 GiB of free 2 MiB blocks for a 31 GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)
+strata generate: loaded 31.88 GiB at 3.26 GiB/s
+strata generate: GPU host-callback thread started before host-core pinning
+strata generate: CPU pool tasks/phase: 24 (automatic), participating threads: 8
+strata generate: CPU pool: 7 workers by default (8 physical cores, 8 logical processors; bounded by every physical core but the host's)
+strata generate: 7 pool workers on logical processors 1,2,3,4,5,6,7, the host thread on 0 (draining too) (--host-core first)
+strata generate: CPU workers on logical processors 1-7 (7 workers, one per physical core; host on 0)
+strata aux cpus: threads that are neither pool workers nor the host go to CPUs none spare (every CPU is the host's, a worker's or shares a core with a worker or has no known core) (off at start; a request's aux_cpus=1 turns it on)
+strata generate: expert cache auto: 10.62 GiB free, 700 MiB reserved (+0 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 3112 slots
+strata generate: expert cache 3112 slots, 9.69 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+startup queued=0 blocked=3112 bytes=10401349632 fill_ms=222.1953 waits=0 pinned=34228862976
+strata generate: pre-filled 3112 of 3112 slots from the profile in 0.2 s (46812 MB/s); slot 0 verified
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 7 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.90)
+strata generate: sampling greedy
+strata generate: token graph hit path: 3112 resident experts, decided on the device
+prefill: CPU share rule: the card's link reads 31.6 GB/s and 7128 of 10240 experts are not on it (23.8 GB, a stream floor of 755 ms), 7 pool workers: chunks up to 3072 tokens take the share, experts of up to 8 tokens go to the CPU. STRATA_PREFILL_CPU_SHARE_AUTO=0 keeps 3,072 and 8; STRATA_PREFILL_CPU_SHARE_MAX / _NT set them by hand.
+prefill: the CPU share is ON by default for prompt chunks up to 3072 tokens (the idle CPU takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, mean KL ~0.004 below 1024 tokens, ~0.011 at 1-3K). STRATA_PREFILL_CPU_SHARE=0 turns it off, STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps the old limit.
+strata: prompt kernels: chunks of 3072 tokens or more run 40 of 40 layers on the fused kernels; shorter chunks run 40 on the staged fused entry.
+strata generate: prompt path borrows 109 cache slots (0.34 GiB)
+strata prefill: chunk 256 tokens: STRATA_PF_HC_REGION on (the hyper-connection read's scratch is in the shared region);
+prefill gemm: W8A8 INT8 Tensor Core path active (STRATA_PF_GEMM_W8A8=1, per-row symmetric INT8, not bit-exact to FP16)
+strata prefill: QSA layers: norm + rope in one pass on, attention gate in the attention epilogue off
+strata generate: 109 lent slots refilled in 6.6 ms
+strata generate: prefill 37 tokens in 1 chunks, 181.0 ms (204.4 tok/s); experts streamed 1459 (1459 by DMA, host 2.2 ms), resident 956, on the CPU 974 (share 0.52); PLE 4.7 ms
+strata hc: CUDA0: the hyper-connection read runs as staged (the norm per token and stream, the down projection's activations staged ahead by cp.async); checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 for the earlier ones)
+strata verify: window up to 4 tokens, 67.7 MiB of device buffers
+strata generate: STRATA_ADAPT_FETCH=2: the PCIe share takes each layer's most-routed misses and admits those routed >= 1.00 and 0.50 more than a resident one; the tier's own copies are off
+strata verify: capturing the 1-token window (817 MiB of VRAM free)
+strata verify: captured the 1-token window (upload no error, sync no error) in 7.0 ms
+speculation              32 rounds of 4, drafts accepted 0 of 0 (0.000), 1.00 tokens per round
+suffix drafts            0 windows, drafts accepted 0 of 0
+accepted per round       0:32 1:0 2:0 3:0
+verify window            wait for rings 6.031  pool 12.733  host 1.324  commit 0.000 ms/round; CPU experts 2.17 distinct / 2.17 routed per layer
+pool multi               gate/up 13.973  quantize 0.000  down 0.000 ms/round; 28.0 GB/s over the rows phases; CPU pool call 11.425 ms/round
+dispatch                 plan 0.028  activation quantize 0.022  jobs 0.004  run 11.368 ms/round
+adaptive tier            190 experts swapped into the VRAM tier (every 2 rounds, 0.030 ms/round)
+fetch admission          719 experts admitted from the PCIe share (22.47 a round)
+pcie experts             0.57 distinct experts per layer read over PCIe (share 90/256 of the misses)
+prompt  : 248045 8678 198 24342 286 4879 369 716 310 974 13 248046 198 248045 846 198 4199 1503 264 5010 1898 1423 264 869 30 21134 303 264 2342 22157 13 248046 198 248045 74455 198 248068 248069
+output  : 32 5010 1898 13325 264 869 539 1118 4162 279 1328 1472 264 2972 8038 709 93868 864 31637 279 1328 1083 264 23311 1857 421 3387 310 264 3050 9167 318
+decode                   32 tokens in 641.7 ms  ->  49.87 tok/s
+prefill                  37 tokens in 188.0 ms  ->  196.85 tok/s  (time to first token 272.8 ms)
+	Command being timed: "build-q4lite/strata --pack /home/ciarpa/opt/strata-q4/pack-trunk40 --native /home/ciarpa/opt/strata-q4/qwen4-35b-a3b-trunk40.gguf --native-dense-gguf /home/ciarpa/opt/strata-q4/qwen4-35b-a3b-trunk40.gguf --ple-gguf /home/ciarpa/Desktop/github/projects/athanor/models/Qwen4-35B-A3B-Q8_0-gguf/qwen4-35b-a3b-ple-q8_0.gguf --expert-profile /home/ciarpa/opt/strata-q4/expert-profile.bin --expert-cache auto --tokens-file /home/ciarpa/Desktop/github/projects/athanor/docs/results/2026-12-22-vs-strata-qwen4/prompt-short.ids --max-new 32 --prefill 4096 --max-context 32768 --kv fp16 --spec 2"
+	User time (seconds): 10.12
+	System time (seconds): 11.14
+	Percent of CPU this job got: 122%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.34
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 36564668
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 2869
+	Minor (reclaiming a frame) page faults: 9162502
+	Voluntary context switches: 239385
+	Involuntary context switches: 3031
+	Swaps: 0
+	File system inputs: 70071920
+	File system outputs: 48
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+EXIT 0
+MON 18:04:39 434 MiB rss_free=57657
+MON 18:04:41 4600 MiB rss_free=46202
+MON 18:04:43 4600 MiB rss_free=25186
+MON 18:04:45 5026 MiB rss_free=21869
+MON 18:04:48 4942 MiB rss_free=21805
+MON 18:04:50 4942 MiB rss_free=21945
+MON 18:04:52 4942 MiB rss_free=22255
+MON 18:04:54 4942 MiB rss_free=22273
+MON 18:04:56 4036 MiB rss_free=34275

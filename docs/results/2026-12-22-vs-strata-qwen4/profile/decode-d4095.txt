@@ -1,0 +1,33 @@
+decode window 2534.0 ms, GPU busy 1144.8 ms (45%)
+  q8_gemv                                     557.6 ms   54272 launches
+  gemv_one                                     98.2 ms   28288 launches
+  expert_up                                    96.4 ms    5120 launches
+  norm_kernel                                  92.0 ms   10752 launches
+  route_kernel                                 70.1 ms    5120 launches
+  expert_down                                  54.7 ms    5120 launches
+  act_kernel                                   25.4 ms   36096 launches
+  fast_split                                   23.0 ms    1280 launches
+  gdn_kernel_128                               20.5 ms    3840 launches
+  ix_select                                    14.6 ms    1280 launches
+  ix_scores                                    14.3 ms    1280 launches
+  conv_one_kernel                              10.1 ms    3840 launches
+  mix_kernel                                   10.0 ms   10368 launches
+  inject_kernel                                 9.5 ms   10241 launches
+copies in decode: H2D 7130.9 MB in 133.6 ms, D2H 21.14 MB, n=22937
+
+('q8_gemv', 1024, 1, 1, 128) n/token=41.0 avg=21.6us total/token=885.9us
+('q8_gemv', 32, 1, 1, 128) n/token=81.0 avg=9.7us total/token=789.3us
+('expert_up', 512, 1, 1, 128) n/token=40.0 avg=18.8us total/token=753.3us
+('q8_gemv', 1, 1, 1, 128) n/token=80.0 avg=9.1us total/token=728.4us
+('norm_kernel', 4, 1, 1, 128) n/token=84.0 avg=8.6us total/token=718.6us
+('q8_gemv', 256, 1, 1, 128) n/token=81.0 avg=7.8us total/token=634.3us
+('q8_gemv', 31040, 1, 1, 128) n/token=1.0 avg=595.5us total/token=595.5us
+('route_kernel', 1, 1, 1, 128) n/token=40.0 avg=13.7us total/token=547.3us
+('gemv_one', 2048, 1, 1, 128) n/token=81.0 avg=5.8us total/token=469.9us
+('expert_down', 2048, 1, 1, 128) n/token=40.0 avg=10.7us total/token=427.4us
+('q8_gemv', 512, 1, 1, 128) n/token=30.0 avg=12.1us total/token=363.3us
+('q8_gemv', 64, 1, 1, 128) n/token=100.0 avg=3.3us total/token=325.6us
+('gemv_one', 16, 1, 1, 128) n/token=60.0 avg=1.9us total/token=115.1us
+('gemv_one', 128, 1, 1, 128) n/token=40.0 avg=2.8us total/token=111.7us
+('gemv_one', 1, 1, 1, 128) n/token=40.0 avg=1.8us total/token=70.2us
+('q8_gemv', 80, 1, 1, 128) n/token=10.0 avg=3.4us total/token=33.7us
