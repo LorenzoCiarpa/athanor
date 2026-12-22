@@ -23,7 +23,7 @@ Pre-alpha. Steps 1 to 10 and 12 to 14 done (11, the HIP build, waits for AMD har
 
 ## Supported models
 
-The Qwen hybrid line (Qwen3.5, Qwen3.6, Qwen3.8): Gated DeltaNet plus gated attention, dense from 0.8B to 27B and MoE from 35B-A3B upward. Run so far: Qwen3.5-0.8B (safetensors or GGUF, bf16) and Qwen3.6-35B-A3B (GGUF, Q8_0). Why this family and which sizes each stage targets: [docs/MODELS.md](docs/MODELS.md). Other families can be added later without touching the engine: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-models).
+The Qwen hybrid line (Qwen3.5, Qwen3.6, Qwen3.8): Gated DeltaNet plus gated attention, dense from 0.8B to 27B and MoE from 35B-A3B upward. Run so far: Qwen3.5-0.8B (safetensors or GGUF, bf16), Qwen3.6-35B-A3B (GGUF, Q8_0; step 12) and Qwen3.5-9B (GGUF, Q8_0; step 14). Since step 15 the `gpu-only` line keeps two models: Qwen3.5-0.8B and Qwen4-35B-A3B in FP8 (from step 16; [docs/PLAN.md](docs/PLAN.md), §12). Why this family and which sizes each stage targets: [docs/MODELS.md](docs/MODELS.md). Other families can be added later without touching the engine: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-models).
 
 ## Principles
 

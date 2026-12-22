@@ -29,6 +29,10 @@ replays them with ATH_MODEL_DIR and ATH_GOLDEN_DIR pointing here.
 
 writes tests/golden/data/qwen36-35b-a3b/{golden.safetensors,manifest.json}.
 About 8 GB of memory at the peak (one layer's experts in fp32), some minutes.
+
+Qwen3.6-35B-A3B left the machine on 2026-12-22 (step 15): this script stays as the
+record of how step 12's forward records were made, and tiny_moe.py imports
+its pins and its KL.
 """
 
 import argparse

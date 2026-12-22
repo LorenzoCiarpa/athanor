@@ -43,10 +43,10 @@ A prompt under a quarter of the snapshot's length (an agent's side request: Open
 ## Running it
 
 ```sh
-athanor serve models/Qwen3.6-35B-A3B --ctx 65536            # http://127.0.0.1:8080
+athanor serve models/Qwen3.5-0.8B --ctx 65536               # http://127.0.0.1:8080
 ```
 
-The server keeps two states of `--ctx` tokens on the GPU (state and snapshot: 1.31 GiB each at 64k for the 35B) and gives the experts the rest. When a second one does not fit (Qwen3.5-9B at 128k: 4 GiB each), there is no snapshot on the device and the snapshots go to host memory. The KV cache can be int8 (`--kv q8`, a scale per 32 values: 18 KiB per token on the 9B instead of 32). A prompt runs in pieces of `--chunk` tokens (4096), whose working memory grows with them at about the same speed: at 128k in bf16 on the 9B, `--chunk 1024`. Clients, with their configuration kept apart from the user's (as `tests/conformance/run.sh` does):
+The server keeps two states of `--ctx` tokens on the GPU (state and snapshot: 1.31 GiB each at 64k for Qwen3.6-35B-A3B, step 12) and gives the experts the rest. When a second one does not fit (Qwen3.5-9B at 128k: 4 GiB each), there is no snapshot on the device and the snapshots go to host memory. The KV cache can be int8 (`--kv q8`, a scale per 32 values: 18 KiB per token on the 9B instead of 32). A prompt runs in pieces of `--chunk` tokens (4096), whose working memory grows with them at about the same speed: at 128k in bf16 on the 9B, `--chunk 1024`. Clients, with their configuration kept apart from the user's (as `tests/conformance/run.sh` does):
 
 ```sh
 # Claude Code

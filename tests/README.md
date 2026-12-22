@@ -113,7 +113,7 @@ No tolerance: every Q8_0 kernel follows the canonical order of `src/ops/q8_0.h`,
 
 ### GGUF (step 12)
 
-`test_core`: `gguf_reads`, `gguf_rejects_bad_files` (files built in memory), `gguf_real_model` (the Qwen3.6-35B-A3B file when present). `test_model`: `qwen36_gguf_binds` (every tensor bound, per-expert views at the right offsets, the MTP block ignored; skipped without the file; `ATH_MOE_DIR` overrides `models/Qwen3.6-35B-A3B`). `test_forward`: `gguf_matches_safetensors`, Qwen3.5-0.8B from llama.cpp's bf16 GGUF against its safetensors (`docs/contract/qwen36-35b-a3b.md`, Verification): CPU bf16 the same bits, CPU f32 within 1e-4 (2.4e-5), GPU f32 within 1e-4 (6.0e-6), GPU bf16 the same greedy token wherever the top-2 margin exceeds 0.5 (logits up to 0.116 apart: CUDA's expf in A = −exp(A_log) moves some decays by an ulp, the converter's torch exp others). It needs a directory with the 0.8B's `config.json` and tokenizer beside the GGUF of step 9 (`convert_hf_to_gguf.py models/Qwen3.5-0.8B --outtype bf16`), by default `models/Qwen3.5-0.8B-gguf` (`ATH_GGUF_DIR`): for example symbolic links to `../Qwen3.5-0.8B/{config.json,tokenizer.json,tokenizer_config.json,vocab.json,merges.txt,chat_template.jinja}` and to the `.gguf` file.
+`test_core`: `gguf_reads`, `gguf_rejects_bad_files` (files built in memory), `gguf_real_model` (a real file: Qwen3.5-0.8B's bf16 GGUF in `ATH_GGUF_DIR`, its tensor count, dtypes, shapes and name order; until step 15 the Q8_0 file of Qwen3.6-35B-A3B). `test_model`: `qwen35_gguf_binds` (the same 0.8B GGUF: every tensor bound, none ignored or unused, the MTP block as the draft head). Until step 15 this was `qwen36_gguf_binds` on Qwen3.6-35B-A3B's Q8_0 GGUF (per-expert views of the fused expert tensors at the right offsets); since that model left the machine (2026-12-22) the GGUF expert views are bound by no test (Step 15, below). `test_forward`: `gguf_matches_safetensors`, Qwen3.5-0.8B from llama.cpp's bf16 GGUF against its safetensors (`docs/contract/qwen36-35b-a3b.md`, Verification): CPU bf16 the same bits, CPU f32 within 1e-4 (2.4e-5), GPU f32 within 1e-4 (6.0e-6), GPU bf16 the same greedy token wherever the top-2 margin exceeds 0.5 (logits up to 0.116 apart: CUDA's expf in A = −exp(A_log) moves some decays by an ulp, the converter's torch exp others). It needs a directory with the 0.8B's `config.json` and tokenizer beside the GGUF of step 9 (`convert_hf_to_gguf.py models/Qwen3.5-0.8B --outtype bf16`), by default `models/Qwen3.5-0.8B-gguf` (`ATH_GGUF_DIR`): for example symbolic links to `../Qwen3.5-0.8B/{config.json,tokenizer.json,tokenizer_config.json,vocab.json,merges.txt,chat_template.jinja}` and to the `.gguf` file.
 
 ### MoE (step 12)
 
@@ -154,7 +154,7 @@ Step 10: the GPU forward records with the prompt kernels (attention on the tenso
 
 ### Forward records of the MoE models (step 12)
 
-Two more sets of forward records, in `forward_golden`'s layout, replayed by pointing `ATH_MODEL_DIR` and `ATH_GOLDEN_DIR` at them:
+Two more sets of forward records, in `forward_golden`'s layout, replayed by pointing `ATH_MODEL_DIR` and `ATH_GOLDEN_DIR` at them. Qwen3.6-35B-A3B was removed from the machine on 2026-12-22 (step 15): its records cannot be replayed any more and stay here as step 12's measurements.
 
 - **Qwen3.6-35B-A3B** (`tests/golden/moe.py`, `tests/golden/data/qwen36-35b-a3b/`, 445 MiB, not committed): transformers 5.24.0's modules run one layer at a time over the GGUF, dequantized exactly, with the converter's transforms undone. There are 4 prompts (prose, chat, code, Italian), 234 positions, prompt positions only. `ATH_FORWARD_GPU_ONLY=1`: the CPU's reference ops would take hours on this model.
   - GPU bf16: pooled KL 1.811e-3 against the bf16 reference's 2.970e-3 (ratio 0.61); 0 greedy differences at the 180 positions above the noise (0.718).
@@ -164,6 +164,8 @@ Two more sets of forward records, in `forward_golden`'s layout, replayed by poin
   - bf16: the greedy token is right above the noise; the KL is reported, not gated (`ATH_FORWARD_NO_KL_GATE=1`). On random weights it is chance whether athanor's rounding or the reference's lands closer to fp32: the ratio measured 0.14 to 1.65 over five seeds.
 
 ### Forward records of Qwen3.5-9B (step 14)
+
+Qwen3.5-9B was removed from the machine on 2026-12-22 (step 15): these records cannot be replayed any more and stay here as step 14's measurements, with the reason for its f32 tolerances.
 
 `tests/golden/gguf.py` is `moe.py`'s method for a dense GGUF: Qwen3.5-9B in Q8_0 (`docs/contract/qwen35-9b.md`), one layer at a time over the dequantized weights, the same 4 prompts and 234 positions; `tests/golden/data/qwen35-9b/` (514 MiB, not committed). Both devices run it (the CPU in about 9 minutes, the GPU in seconds). Measured 2026-11-26:
 
@@ -220,17 +222,34 @@ Keys survive one scale per row; values do not: a few large values in a row coars
 
 ### Long context (step 14)
 
-`tests/test_long.c`, opt-in (`ATH_LONG=1`, minutes): a real model at a context that a prompt fills (`ATH_LONG_CTX`, default 131,072; `ATH_MODEL_DIR`). The prompt is some 5,800 short notes, with a passphrase a tenth of the way in and the question at the end. For the KV cache in bf16 and in int8:
+`tests/test_long.c`, opt-in (`ATH_LONG=1`, minutes): a real model at a context that a prompt fills (`ATH_LONG_CTX`, default 131,072; `ATH_MODEL_DIR`, by default Qwen3.5-0.8B: the gate's model since step 15, after Qwen3.5-9B left the machine). The prompt is some 5,800 short notes, with a passphrase a tenth of the way in and the question at the end. For the KV cache in bf16 and in int8:
 - the greedy answer names the passphrase;
-- the prompt in pieces of `ATH_LONG_CHUNK` and of 5/8 of it (whole chunks of 64) gives the same state and the same logits, bit for bit;
-- the int8 cache against the bf16 one at that depth: the bf16 answer's tokens fed to both, mean KL at most the bf16 noise (3.8e-4, the 9B's bf16 reference against fp32 on the forward records);
+- the prompt in pieces of `ATH_LONG_CHUNK` and of 5/8 of it (whole chunks of 64) gives the same state and the same logits, bit for bit, when every matmul is athanor's own (Q8_0 weights, as the 9B); with bf16 weights the prompt's products go to cuBLASLt, which chooses its algorithm from the number of rows (`engine_pieces`, Engine below), so the pieces are held to the same greedy token and the last logits within the bf16 noise (since step 15);
+- the int8 cache against the bf16 one at that depth: the bf16 answer's tokens fed to both, mean KL at most the bf16 noise (`BF16_NOISE`, 3.8e-4: the bf16 reference against fp32 on the forward records, the smaller of the 9B's and the 0.8B's 5.0e-4);
 - reported: prefill and decode times, device memory, the snapshot's size at 8k, 32k, 64k and the full length, the time to copy it out, write it and read it back.
 
 Qwen3.5-9B, 2026-11-26 (`docs/results/2026-11-26-step14-long-context/`): a prompt of 130,524 tokens, found with both caches, the same bits for pieces of 1024 and 640, int8 against bf16 KL 1.1e-5 with 24 of 24 greedy tokens.
 
+Qwen3.5-0.8B, 2026-12-22 (step 15): the same prompt of 130,524 tokens, found with both caches; prefill 8.0 s (about 16,400 tokens/s), decode at that depth 96.0 (bf16 KV) and 86.7 (int8) tokens/s, 4.39 and 3.88 GiB of device memory in use. Pieces of 2560 against 4096: KL 2.7e-5 (bf16) and 6.4e-6 (int8), the same greedy token (the bits differ: cuBLASLt). int8 against bf16 KL 9.2e-5 with 24 of 24 greedy tokens. Snapshots at the full length 1,803 MiB (bf16) and 1,022 MiB (int8), written in 0.33 and 0.20 s, read back in 0.44 and 0.26 s.
+
 ```
-ATH_LONG=1 ATH_LONG_CHUNK=1024 ATH_MODEL_DIR=models/Qwen3.5-9B ./build/cuda/test_long
+ATH_LONG=1 ATH_LONG_CHUNK=1024 ATH_MODEL_DIR=models/Qwen3.5-9B ./build/cuda/test_long   # step 14, the 9B
+ATH_LONG=1 ./build/cuda/test_long                                                     # since step 15, the 0.8B
 ```
+
+### Step 15: tests without the removed models
+
+On 2026-12-22 Qwen3.5-9B and Qwen3.6-35B-A3B left the machine (`docs/PLAN.md` §12). Before that, nothing in `make test` or `make cuda test` failed without them: the tests that read them were skipped. What changed, and why:
+
+| Test | Before | Since step 15 | Why |
+| --- | --- | --- | --- |
+| `test_core` `gguf_real_model` | Qwen3.6-35B-A3B's Q8_0 GGUF (`ATH_MOE_DIR`) | Qwen3.5-0.8B's bf16 GGUF (`ATH_GGUF_DIR`) | the only real GGUF left; Q8_0 blocks stay covered by `gguf_reads` on files built in memory |
+| `test_model` `qwen36_gguf_binds` | the same 35B file | `qwen35_gguf_binds`, the 0.8B GGUF | the GGUF binder on a real file; the per-expert views of fused GGUF expert tensors are bound by no test until that path goes (step 17) |
+| `test_engine` `engine_moe_placement` | the 35B by default | only with `ATH_MOE_DIR` set to a MoE checkpoint with Q8_0 experts; skipped otherwise | tiering places only Q8_0 experts and none is left (the tiny MoE checkpoint is bf16); the split between CPU and GPU experts keeps its op-level test (`gpu_moe_split`); placement returns on Qwen4 at step 17 |
+| `test_long` | the gate on Qwen3.5-9B | the gate on Qwen3.5-0.8B (the default `ATH_MODEL_DIR`) | the long-context machinery keeps a real model at 131,072 tokens |
+| forward records of the 9B and the 35B | replayed by hand | not replayable; kept above as measurements | their models are gone |
+
+Until Qwen4 runs on the GPU (step 17), the MoE and tiering paths are tested on tiny checkpoints (`tests/tiny.h`, `tests/golden/tiny_moe.py`) and at op level only.
 
 ## Engine
 

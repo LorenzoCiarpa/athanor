@@ -1,5 +1,7 @@
 # Contract: Qwen3.5-9B (Q8_0 GGUF)
 
+> **Removed from the machine on 2026-12-22 (step 15).** This contract stays as the record of step 14. Its forward records (`tests/golden/gguf.py`) can no longer be replayed; the long-context gate runs on Qwen3.5-0.8B since step 15 (`tests/README.md`, Step 15).
+
 The model of step 14's gate: a long context on a model that only just fits the GPU. Its math is the [0.8B contract](qwen35-0.8b.md)'s: the same classes (`Qwen3_5*`, transformers 5.24.0), a dense MLP, larger dimensions. Its bf16 weights (17.9 GB) do not fit the 16 GB GPU, so athanor runs Unsloth's Q8_0 GGUF (`docs/STATUS.md`, step 14 decisions). How llama.cpp's converter stores the tensors, and how athanor reads them back, is recorded in the [Qwen3.6-35B-A3B contract](qwen36-35b-a3b.md); this file lists what differs.
 
 ## Checkpoint

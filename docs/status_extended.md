@@ -26,6 +26,7 @@ How to read it:
   - [Step 12: MoE and tiering](#step-12-moe-and-tiering)
   - [Step 13: server and MTP](#step-13-server-and-mtp)
   - [Step 14: long context](#step-14-long-context)
+  - [Step 15: two models](#step-15-two-models)
 - [Files by step](#files-by-step)
 
 ---
@@ -1446,6 +1447,23 @@ Commits `0ed1c91` (128k), `2a5b862` (the shared part), `28d6685` (serve and chat
 | `docs/results/2026-11-26-step14-long-context/` | New | The report: 128k (`long/`), benchmarks and the A/B against step 13's build (`bench/`), `serve` and `chat` resuming from disk (`serve/`, `chat/`) |
 | `src/ops/README.md`, `src/infer/README.md`, `src/net/README.md`, `tools/README.md`, `tests/README.md` | Changed | The int8 cache, prefix snapshots, the server's snapshots and options, the tests and tolerances |
 | `docs/ARCHITECTURE.md`, `docs/PLAN.md`, `docs/program/PROGRAM.md`, `README.md`, `docs/STATUS.md` | Changed | Step 14's contract additions, the format's refinement, row 9, the status |
+
+### Step 15: two models
+
+Branch `gpu-only`, from `main` at the end of step 14. The GPU line keeps Qwen3.5-0.8B and Qwen4-35B-A3B; Qwen3.5-9B and Qwen3.6-35B-A3B left the machine on 2026-12-22 (`docs/PLAN.md` §12, `STATUS.md` step 15).
+
+#### 15.1–15.2 Scope, tests without the removed models
+
+| File | Kind | What it is for |
+| --- | --- | --- |
+| `tests/test_core.c` | Changed | `gguf_real_model` on Qwen3.5-0.8B's bf16 GGUF (`ATH_GGUF_DIR`): tensor count, dtypes, shapes, name order |
+| `tests/test_model.c` | Changed | `qwen36_gguf_binds` replaced by `qwen35_gguf_binds` (the 0.8B GGUF: every tensor bound, none ignored, the MTP block as the draft head) |
+| `tests/test_engine.c` | Changed | `engine_moe_placement` only with `ATH_MOE_DIR` (no default path), token ids within the vocabulary |
+| `tests/test_long.c` | Changed | The 0.8B by default; pieces bit for bit only when every matmul is athanor's own (`own_matmuls`), else the same greedy token within the bf16 noise (`BF16_NOISE`) |
+| `tests/README.md` | Changed | Step 15's table of changed tests; the removed models' records kept as measurements; the 0.8B's long-context numbers |
+| `tests/golden/moe.py`, `gguf.py` | Changed | Docstrings: the models are gone, the scripts stay as the record |
+| `docs/MODELS.md`, `docs/contract/qwen35-9b.md`, `qwen36-35b-a3b.md`, `README.md` | Changed | The two models of the gpu-only line; the removed models' contracts marked |
+| `src/core/README.md`, `src/infer/README.md`, `src/net/README.md`, `tools/README.md` | Changed | Examples on models still on the machine; the 35B's measurements marked as such |
 
 ---
 

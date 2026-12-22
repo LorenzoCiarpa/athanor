@@ -32,7 +32,7 @@ A recurrent state cannot be rolled back, so a prompt that begins with tokens alr
 
 ## MoE placement (step 12)
 
-A MoE model larger than the GPU (Qwen3.6-35B-A3B in Q8_0: 2.6 GB of attention, Gated DeltaNet, shared experts, embeddings and head, 34.2 GB of routed experts) keeps its routed experts in RAM and a share of them in VRAM. `tier.c` (`ath_placement`):
+Measured on Qwen3.6-35B-A3B, removed from the machine on 2026-12-22 (step 15); until Qwen4's experts are placed (step 17) tiering is tested on tiny checkpoints and at op level (`tests/README.md`, Step 15). A MoE model larger than the GPU (Qwen3.6-35B-A3B in Q8_0: 2.6 GB of attention, Gated DeltaNet, shared experts, embeddings and head, 34.2 GB of routed experts) keeps its routed experts in RAM and a share of them in VRAM. `tier.c` (`ath_placement`):
 
 | Where | Holds |
 | --- | --- |

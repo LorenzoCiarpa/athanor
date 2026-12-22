@@ -2,6 +2,10 @@
 
 athanor supports one family: the **Qwen hybrid line** (Qwen3.5, Qwen3.6, Qwen3.8). This file records why, which sizes each phase targets, and the op contract every kernel must match.
 
+## The models on the machine (step 15)
+
+Since 2026-12-22 the `gpu-only` line works on two checkpoints: **Qwen3.5-0.8B** (dense, bf16, safetensors and llama.cpp's GGUF; [contract](contract/qwen35-0.8b.md)) and **Qwen4-35B-A3B** in FP8 (MoE; its contract and CPU path come from the `cpu-only` line at step 16, the GPU at step 17: [PLAN.md](PLAN.md), §12). Qwen3.5-9B and Qwen3.6-35B-A3B, the models of steps 12 and 14, left the machine that day; their contracts stay as the record of those steps. The targets below are the family's phase targets, not models on the machine.
+
 ## Why this family
 
 | Criterion | Qwen hybrid line |

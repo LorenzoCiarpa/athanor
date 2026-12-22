@@ -473,8 +473,9 @@ static bool moe_run(ath_test *t_, const ath_model *m, int32_t slots, float *logi
     ath_arena scratch;
     ath_arena_init(&scratch, 0);
     int32_t prompt[NP];
+    const int64_t ids = m->vocab_size < 151000 ? m->vocab_size : 151000;
     for (int i = 0; i < NP; i++)
-        prompt[i] = (int32_t)((i * 7919 + 13) % 151000);
+        prompt[i] = (int32_t)((i * 7919 + 13) % ids);
     ath_state s;
     bool ok = ath_engine_state(&e, &s, ATH_DTYPE_BF16, NP + NG + 1, a) == ATH_OK;
     ath_tensor l = f32_tensor(logits, NP, m->vocab_size);
@@ -501,19 +502,23 @@ static bool moe_run(ath_test *t_, const ath_model *m, int32_t slots, float *logi
 
 /* The same logits, bit for bit, whatever the number of experts in device
  * memory: none (every expert on the CPU), some, as many as fit; the slots
- * change between the decoder's steps. Skipped without the GGUF
- * (ATH_MOE_DIR, default models/Qwen3.6-35B-A3B). */
+ * change between the decoder's steps. On a MoE checkpoint with Q8_0 experts
+ * named by ATH_MOE_DIR (tiering places only those). Until step 15 it ran by
+ * default on Qwen3.6-35B-A3B's Q8_0 GGUF, removed from the machine on
+ * 2026-12-22; no such checkpoint is left, so it is skipped until Qwen4's
+ * experts are placed (step 17). The split between CPU and GPU experts keeps
+ * its op-level test (test_gpu_ops, gpu_moe_split). */
 ATH_TEST(engine_moe_placement)
 {
     GPU_OR_SKIP();
-    const char *dir = getenv("ATH_MOE_DIR") ? getenv("ATH_MOE_DIR") : "models/Qwen3.6-35B-A3B";
-    char p[1024];
-    if (ath_path_join(p, sizeof p, dir, "Qwen3.6-35B-A3B-Q8_0.gguf") != ATH_OK || !ath_file_exists(p))
-        ATH_SKIP("no Qwen3.6-35B-A3B GGUF");
+    const char *dir = getenv("ATH_MOE_DIR");
+    if (!dir || !*dir)
+        ATH_SKIP("set ATH_MOE_DIR to a MoE checkpoint with Q8_0 experts (none on this machine; Qwen4 at step 17)");
     ath_arena a;
     ath_arena_init(&a, 0);
     ath_model m;
     ATH_REQUIRE_OK(ath_model_open(&m, &a, dir));
+    ATH_REQUIRE(m.n_experts > 0);
     const int64_t n = (40 + 12) * (int64_t)m.vocab_size;
     float *want = ath_arena_alloc(&a, (size_t)n * sizeof(float), 64), *got = ath_arena_alloc(&a, (size_t)n * sizeof(float), 64);
     ATH_REQUIRE(want && got);

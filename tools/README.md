@@ -28,12 +28,12 @@ Planned usage (flags are illustrative until each step lands):
 
 ```
 athanor inspect models/Qwen3.5-0.8B --roles
-athanor chat    models/Qwen3.5-9B --format q4
-athanor serve   models/Qwen3.6-35B-A3B --ctx 65536 --port 8080
-athanor bench   decode models/Qwen3.5-9B --ctx 0,4k,32k --batch 1,4
-athanor quant   plan models/Qwen3.5-9B --budget 5.5G --calib data/calib.txt
+athanor chat    models/Qwen3.5-0.8B --format q4
+athanor serve   models/Qwen4-35B-A3B-FP8 --ctx 65536 --port 8080
+athanor bench   decode models/Qwen3.5-0.8B --ctx 0,4k,32k --batch 1,4
+athanor quant   plan models/Qwen4-35B-A3B-FP8 --budget 5.5G --calib data/calib.txt
 athanor ablit   search models/Qwen3.5-2B --trials 200
-athanor train   run models/Qwen3.5-9B --regime hotcold --data data/sft.jsonl
+athanor train   run models/Qwen3.5-0.8B --regime hotcold --data data/sft.jsonl
 ```
 
 ## `athanor inspect` (steps 1 and 2)
@@ -126,7 +126,7 @@ athanor serve <model_dir> [--host 127.0.0.1] [--port 8080] [--ctx 65536] [--expe
 The model behind the HTTP APIs of coding agents: Anthropic Messages (`/v1/messages`, Claude Code), OpenAI Responses (`/v1/responses`, Codex CLI) and OpenAI Chat Completions (`/v1/chat/completions`, OpenCode and most clients), streamed or whole, with tool calls; `/v1/models`. One request at a time; the server never runs a tool. `src/net/README.md` has the endpoints, how requests become messages, the prompt's snapshots and the clients' configuration; `tests/conformance/` runs a task set through the three harnesses.
 
 ```
-$ athanor serve models/Qwen3.6-35B-A3B --ctx 65536
+$ athanor serve models/Qwen3.6-35B-A3B --ctx 65536          # step 13, on a model removed at step 15
 athanor serve: loading models/Qwen3.6-35B-A3B
 athanor serve: Qwen3.6-35B-A3B on NVIDIA GeForce RTX 5080, context 65536; listening on http://127.0.0.1:8080 (Ctrl-C stops)
 serve: messages stream think: prompt 13025 (0 cached) in 56.72 s, 114 out in 2.74 s (41.5/s), tool_calls

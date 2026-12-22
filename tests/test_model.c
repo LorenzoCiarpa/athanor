@@ -494,40 +494,34 @@ ATH_TEST(qwen35_real_model)
 
 /* ---- runner -------------------------------------------------------------------- */
 
-/* Qwen3.6-35B-A3B from its Q8_0 GGUF (step 12), when the file is there
- * (ATH_MOE_DIR, default models/Qwen3.6-35B-A3B): every tensor bound, the
- * per-expert views of the fused GGUF tensors, the MTP block as the draft
- * head (step 13). */
-ATH_TEST(qwen36_gguf_binds)
+/* Qwen3.5-0.8B from its bf16 GGUF (ATH_GGUF_DIR, default
+ * models/Qwen3.5-0.8B-gguf): every tensor bound, none ignored or unused,
+ * the MTP block (blk.24) as the draft head. Until step 15 this test bound
+ * the Q8_0 GGUF of Qwen3.6-35B-A3B (qwen36_gguf_binds), removed from the
+ * machine on 2026-12-22. Since then the per-expert views of fused GGUF
+ * expert tensors (blk.N.ffn_*_exps) are bound by no test: the MoE binding
+ * left is the safetensors one (qwen35_bind_moe, views of gate_up_proj on a
+ * tiny checkpoint). The GGUF MoE path goes with Qwen3.6's at step 17. */
+ATH_TEST(qwen35_gguf_binds)
 {
-    const char *dir = getenv("ATH_MOE_DIR") ? getenv("ATH_MOE_DIR") : "models/Qwen3.6-35B-A3B";
+    const char *dir = getenv("ATH_GGUF_DIR") ? getenv("ATH_GGUF_DIR") : "models/Qwen3.5-0.8B-gguf";
     char p[1024];
-    if (ath_path_join(p, sizeof p, dir, "Qwen3.6-35B-A3B-Q8_0.gguf") != ATH_OK || !ath_file_exists(p))
-        ATH_SKIP("no Qwen3.6-35B-A3B GGUF");
+    if (ath_path_join(p, sizeof p, dir, "model.gguf") != ATH_OK || !ath_file_exists(p))
+        ATH_SKIP("no GGUF directory (tests/README.md, GGUF: models/Qwen3.5-0.8B-gguf or $ATH_GGUF_DIR)");
     ath_arena a;
     ath_arena_init(&a, 0);
     ath_model m;
     ATH_REQUIRE_OK(ath_model_open(&m, &a, dir));
     ATH_EXPECT(m.ckpt.format == ATH_CKPT_GGUF);
+    ATH_EXPECT_EQ_INT(m.ckpt.n_tensors, 299);
     ATH_EXPECT_EQ_INT(m.n_bound, m.ckpt.n_tensors);
-    ATH_EXPECT_EQ_INT(m.n_experts, 256);
-    ATH_EXPECT_EQ_INT(m.n_experts_active, 8);
-    ATH_EXPECT_EQ_INT(count_role(&m, ATH_ROLE_EXPERT_IN), 40 * 2 * 256);
-    ATH_EXPECT_EQ_INT(count_role(&m, ATH_ROLE_EXPERT_OUT), 40 * 256);
-    ATH_EXPECT_EQ_INT(count_role(&m, ATH_ROLE_ROUTER), 40);
+    ATH_EXPECT_EQ_INT(m.n_params, 335);
+    ATH_EXPECT_EQ_INT(m.n_experts, 0);
     ATH_EXPECT_EQ_INT(count_flag(&m, ATH_P_UNUSED), 0);
     ATH_EXPECT_EQ_INT(m.n_ignored, 0);
     ATH_EXPECT_EQ_INT(m.n_draft_layers, 1);
-    /* blk.40: eh_proj, enorm, hnorm, shared_head_norm; attention; MoE */
-    ATH_EXPECT_EQ_INT(count_flag(&m, ATH_P_DRAFT), 4 + 8 + 5 + 3 * 256);
-    const ath_param *fc = find_param(&m, "blk.40.nextn.eh_proj.weight", -1);
-    ATH_EXPECT(fc && fc->t.shape[0] == 2048 && fc->t.shape[1] == 4096 && (fc->flags & ATH_P_DRAFT));
-    const ath_param *e = find_param(&m, "blk.7.ffn_down_exps.weight", 255);
-    ATH_REQUIRE(e);
-    ATH_EXPECT(e->t.dtype == ATH_DTYPE_Q8_0 && e->t.shape[0] == 2048 && e->t.shape[1] == 512);
-    const ath_ckpt_tensor *full = ath_ckpt_find(&m.ckpt, "blk.7.ffn_down_exps.weight");
-    ATH_REQUIRE(full);
-    ATH_EXPECT((const char *)e->t.data == (const char *)full->t.data + (size_t)255 * 2048 * 512 / 32 * 34);
+    const ath_param *fc = find_param(&m, "blk.24.nextn.eh_proj.weight", -1);
+    ATH_EXPECT(fc && fc->t.shape[0] == 1024 && fc->t.shape[1] == 2048 && (fc->flags & ATH_P_DRAFT));
     const ath_param *conv = find_param(&m, "blk.0.ssm_conv1d.weight", -1);
     ATH_EXPECT(conv && conv->t.ndim == 3 && conv->t.shape[1] == 1 && conv->t.shape[2] == 4);
     ath_model_close(&m);
@@ -546,7 +540,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(qwen35_bind_rejects),
     ATH_TEST_ENTRY(model_open_errors),
     ATH_TEST_ENTRY(qwen35_real_model),
-    ATH_TEST_ENTRY(qwen36_gguf_binds),
+    ATH_TEST_ENTRY(qwen35_gguf_binds),
 };
 
 int main(int argc, char **argv)

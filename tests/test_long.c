@@ -1,12 +1,14 @@
 /* test_long.c: a long context on a real model, on the GPU (step 14).
  *
- * Opt-in, minutes per run: ATH_LONG=1. The model is ATH_MODEL_DIR (the
- * gate's is Qwen3.5-9B), the context ATH_LONG_CTX tokens (default 131072),
+ * Opt-in, minutes per run: ATH_LONG=1. The model is ATH_MODEL_DIR (step
+ * 14's gate ran on Qwen3.5-9B, removed from the machine on 2026-12-22;
+ * since step 15 the gate is on Qwen3.5-0.8B, the Makefile's default), the
+ * context ATH_LONG_CTX tokens (default 131072),
  * the prompt's pieces ATH_LONG_CHUNK tokens (default 4096; the second
  * chunking is 5/8 of it, both whole chunks of 64), the KV dtypes
  * ATH_LONG_KV (bf16, q8, or both by default).
  *
- *   ATH_LONG=1 ATH_MODEL_DIR=models/Qwen3.5-9B ./build/cuda/test_long
+ *   ATH_LONG=1 ./build/cuda/test_long
  *
  * One prompt fills the context: some 5,000 short notes, the tenth part of
  * the way in one that gives a passphrase, and at the end the question. For
@@ -110,6 +112,29 @@ static double kl(const float *p, const float *q, int64_t n)
     return k;
 }
 
+/* The bf16 noise: the bf16 reference's KL against fp32 on the forward
+ * records, 3.8e-4 on Qwen3.5-9B and 5.0e-4 on the 0.8B; the smaller of the
+ * two bounds both comparisons below. */
+#define BF16_NOISE 3.8e-4
+
+/* Whether every matmul of the forward pass is athanor's own kernel: the
+ * weights in Q8_0, as step 14's Qwen3.5-9B. With bf16 or f32 weights a
+ * prompt's products go to cuBLASLt, which chooses its algorithm from the
+ * number of rows (test_engine.c, engine_pieces), so pieces of other sizes
+ * may differ in the last bits. */
+static bool own_matmuls(const ath_model *m)
+{
+    for (uint32_t i = 0; i < m->n_params; i++) {
+        const ath_param *p = &m->params[i];
+        const bool mm = p->role == ATH_ROLE_MIX_IN || p->role == ATH_ROLE_MIX_OUT || p->role == ATH_ROLE_MLP_IN ||
+                        p->role == ATH_ROLE_MLP_OUT || p->role == ATH_ROLE_LM_HEAD ||
+                        (p->role == ATH_ROLE_EMBED && m->tie_embeddings);
+        if (mm && p->t.dtype != ATH_DTYPE_Q8_0)
+            return false;
+    }
+    return true;
+}
+
 typedef struct {
     ath_engine      *e;
     const ath_model *m;
@@ -204,6 +229,9 @@ ATH_TEST(long_context)
     const int32_t N = (int32_t)ids.n;
     ATH_REQUIRE(N <= C - ANSWER_TOKENS - 8);
     printf("    %s: a prompt of %d tokens (%d notes), context %d\n", model_dir(), N, notes, C);
+    const bool own = own_matmuls(&m);
+    printf("    pieces held to %s\n", own ? "the same bits (every matmul athanor's own: Q8_0 weights)"
+                                         : "the bf16 noise (the prompt's products by cuBLASLt)");
 
     ath_engine *e = ath_arena_zalloc(&a, sizeof *e, _Alignof(ath_engine));
     ATH_REQUIRE(e);
@@ -287,14 +315,24 @@ ATH_TEST(long_context)
                 printf("    %s KV: snapshot at %6d tokens: %8.1f MiB, copied out in %.3f s\n", kn, i < 3 ? at[i] : N,
                    (double)sb[i] / 1048576.0, ss[i]);
 
-        /* the same prompt in pieces of chunk2: the same state and logits */
+        /* the same prompt in pieces of chunk2: the same state and logits,
+         * bit for bit when every matmul is athanor's own (Q8_0 weights);
+         * with cuBLASLt's products the same greedy token and the last
+         * logits within the bf16 noise (step 15: the gate moved from the
+         * 9B in Q8_0 to the 0.8B in bf16) */
         ATH_REQUIRE_OK(ath_state_reset(&s, &m));
         ATH_REQUIRE_OK(prefill(&c, &s, ids.ids, N, chunk2, lastb, at, 0, NULL, NULL, NULL, 0));
         ATH_REQUIRE_OK(ath_state_snap_save(&s, &m, snap2, bytes));
         const bool same_state = memcmp(snap, snap2, bytes) == 0, same_logits = memcmp(last, lastb, (size_t)V * 4) == 0;
-        printf("    %s KV: pieces of %d against %d: state %s, logits %s\n", kn, chunk2, chunk1,
-               same_state ? "the same bits" : "DIFFER", same_logits ? "the same bits" : "DIFFER");
-        ATH_EXPECT(same_state && same_logits);
+        const double piece_kl = kl(last, lastb, V);
+        const bool same_token = argmax(last, V) == argmax(lastb, V);
+        printf("    %s KV: pieces of %d against %d: state %s, logits %s (KL %.3e, %s greedy token)\n", kn, chunk2,
+               chunk1, same_state ? "the same bits" : "differ", same_logits ? "the same bits" : "differ", piece_kl,
+               same_token ? "the same" : "ANOTHER");
+        if (own)
+            ATH_EXPECT(same_state && same_logits);
+        else
+            ATH_EXPECT(same_token && piece_kl <= BF16_NOISE);
 
         /* the bf16 answer's tokens from the prompt's end */
         ATH_REQUIRE_OK(ath_state_snap_load(&s, &m, N, 0, snap, bytes));
@@ -319,11 +357,9 @@ ATH_TEST(long_context)
             printf("    int8 against bf16 KV at depth %d: mean KL %.3e (max %.3e) over %d positions, the same greedy "
                    "token at %d\n",
                    N, sum / ANSWER_TOKENS, worst, ANSWER_TOKENS, same);
-            /* the bound: the bf16 noise, the bf16 reference's KL against fp32
-             * on the forward records (3.8e-4 on Qwen3.5-9B, 5.0e-4 on the
-             * 0.8B): the int8 cache moves the output less than bf16 rounding
-             * does */
-            ATH_EXPECT(sum / ANSWER_TOKENS <= 3.8e-4);
+            /* the bound: the bf16 noise (BF16_NOISE): the int8 cache moves
+             * the output less than bf16 rounding does */
+            ATH_EXPECT(sum / ANSWER_TOKENS <= BF16_NOISE);
         }
 
         /* the snapshot on disk: written, read back */

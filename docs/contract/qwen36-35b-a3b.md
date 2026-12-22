@@ -1,5 +1,7 @@
 # Contract: Qwen3.6-35B-A3B (Q8_0 GGUF)
 
+> **Removed from the machine on 2026-12-22 (step 15).** This contract stays as the record of step 12. Its GGUF section still describes llama.cpp's transforms that `src/models/qwen35` undoes for any GGUF of the family, Qwen3.5-0.8B's included; the expert placement it measured returns on Qwen4 at step 17 (`tests/README.md`, Step 15).
+
 The model of step 12's gate. Its math is that of [Qwen3.5-35B-A3B](qwen35-35b-a3b.md): the same architecture class, the same dimensions, and the MoE block contract recorded there. Everything else follows the [0.8B contract](qwen35-0.8b.md). The weights are not the Hugging Face checkpoint. They are Unsloth's Q8_0 GGUF, the file Strata runs (`docs/STATUS.md`, step 12 decisions). This file therefore records what llama.cpp's converter did to the tensors, and how athanor reads them back.
 
 ## Checkpoint

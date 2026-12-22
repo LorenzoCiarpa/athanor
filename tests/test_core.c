@@ -1188,28 +1188,32 @@ ATH_TEST(gguf_rejects_bad_files)
     tmpdir_remove(&d);
 }
 
-/* The GGUF of step 12, if it is there (ATH_MOE_DIR, default models/Qwen3.6-35B-A3B). */
+/* A real GGUF file: Qwen3.5-0.8B in bf16 (ATH_GGUF_DIR, default
+ * models/Qwen3.5-0.8B-gguf; tests/README.md, GGUF). Until step 15 this was
+ * the Q8_0 GGUF of Qwen3.6-35B-A3B, removed from the machine on 2026-12-22;
+ * Q8_0 blocks are read by gguf_reads from files built in memory. */
 ATH_TEST(gguf_real_model)
 {
-    const char *dir = getenv("ATH_MOE_DIR") ? getenv("ATH_MOE_DIR") : "models/Qwen3.6-35B-A3B";
+    const char *dir = getenv("ATH_GGUF_DIR") ? getenv("ATH_GGUF_DIR") : "models/Qwen3.5-0.8B-gguf";
     char p[1024];
-    if (ath_path_join(p, sizeof p, dir, "Qwen3.6-35B-A3B-Q8_0.gguf") != ATH_OK || !ath_file_exists(p)) {
-        ATH_SKIP("no Qwen3.6-35B-A3B GGUF");
+    if (ath_path_join(p, sizeof p, dir, "model.gguf") != ATH_OK || !ath_file_exists(p)) {
+        ATH_SKIP("no GGUF directory (tests/README.md, GGUF: models/Qwen3.5-0.8B-gguf or $ATH_GGUF_DIR)");
     }
     ath_arena a;
     ath_arena_init(&a, 0);
     ath_ckpt c;
     ATH_REQUIRE_OK(ath_ckpt_open(&c, &a, dir));
     ATH_EXPECT(c.format == ATH_CKPT_GGUF);
-    ATH_EXPECT_EQ_U64(c.n_tensors, 753);
-    const ath_gguf_kv *kv = ath_gguf_get(&c.gguf, "qwen35moe.expert_count");
-    ATH_EXPECT(kv && kv->type == ATH_GGUF_U32 && kv->v.u == 256);
-    const ath_ckpt_tensor *t = ath_ckpt_find(&c, "blk.0.ffn_gate_exps.weight");
+    ATH_EXPECT_EQ_U64(c.n_tensors, 299);
+    const ath_gguf_kv *kv = ath_gguf_get(&c.gguf, "general.architecture");
+    ATH_EXPECT(kv && kv->type == ATH_GGUF_STRING);
+    const ath_ckpt_tensor *t = ath_ckpt_find(&c, "blk.0.attn_qkv_gate.weight");
     ATH_REQUIRE(t != NULL);
-    ATH_EXPECT(t->t.dtype == ATH_DTYPE_Q8_0 && t->t.ndim == 3 && t->t.shape[0] == 256 && t->t.shape[1] == 512 &&
-               t->t.shape[2] == 2048);
+    ATH_EXPECT(t->t.dtype == ATH_DTYPE_BF16 && t->t.ndim == 2 && t->t.shape[0] == 8192 && t->t.shape[1] == 1024);
+    t = ath_ckpt_find(&c, "blk.0.ssm_conv1d.weight");
+    ATH_EXPECT(t && t->t.dtype == ATH_DTYPE_F32 && t->t.shape[0] == 6144 && t->t.shape[1] == 4);
     t = ath_ckpt_find(&c, "token_embd.weight");
-    ATH_EXPECT(t && t->t.shape[0] == 248320 && t->t.shape[1] == 2048);
+    ATH_EXPECT(t && t->t.shape[0] == 248320 && t->t.shape[1] == 1024);
     for (uint32_t i = 1; i < c.n_tensors; i++)
         ATH_EXPECT(ath_safetensors_name_cmp(c.tensors[i - 1].name, c.tensors[i].name) < 0);
     ath_ckpt_close(&c);

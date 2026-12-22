@@ -32,9 +32,9 @@ Through `ath_ckpt`, whatever the format:
 
 ```c
 ath_ckpt c;
-ATH_CHECK(ath_ckpt_open(&c, &a, "models/Qwen3.6-35B-A3B"));   /* safetensors, or the one .gguf file */
-const ath_ckpt_tensor *t = ath_ckpt_find(&c, "blk.0.ffn_gate_exps.weight");
-/* t->t: q8_0 [256, 512, 2048], data in the mapping; t->bytes, t->offset in the file */
+ATH_CHECK(ath_ckpt_open(&c, &a, "models/Qwen3.5-0.8B-gguf"));   /* safetensors, or the one .gguf file */
+const ath_ckpt_tensor *t = ath_ckpt_find(&c, "blk.0.attn_qkv_gate.weight");
+/* t->t: bf16 [8192, 1024], data in the mapping; t->bytes, t->offset in the file */
 ath_ckpt_close(&c);
 ```
 

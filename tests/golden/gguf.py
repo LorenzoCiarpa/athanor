@@ -24,6 +24,9 @@ ATH_GOLDEN_DIR pointing at them.
     tests/golden/.venv/bin/python tests/golden/gguf.py models/Qwen3.5-9B
 
 writes tests/golden/data/qwen35-9b/{golden.safetensors,manifest.json}.
+
+Qwen3.5-9B left the machine on 2026-12-22 (step 15): this script stays as the
+record of how step 14's forward records were made.
 """
 
 import argparse
