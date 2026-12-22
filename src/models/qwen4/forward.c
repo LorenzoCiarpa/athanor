@@ -52,6 +52,10 @@ typedef struct {
     float                    eps;
     ath_tensor               pos;   /* i32 [T]: P, P + 1, ... where the pass runs */
     const int32_t           *ids;   /* [T] the token ids in host memory      */
+    /* GPU: each n-gram layer's rows [T, ple_dim] on the device, queued at the
+     * start of the pass (ple_queue) */
+    ath_tensor               ple_rows[ATH_QWEN4_MAX_PLE];
+    bool                     ple_pending;   /* queued, not yet waited for */
 } fwd;
 
 /* ---- tensors ------------------------------------------------------------------- */
@@ -483,28 +487,22 @@ static void ngram_tokens(const ath_qwen4_config *c, const int32_t *hist, int64_t
     }
 }
 
-/* The rows of the call's n-grams, gathered by the CPU from the tables in
- * host memory into e [T, ple_dim] (host memory): each head's row times the
- * tables' scale (FP8Embedding: the row in the scale's dtype, times it). The
- * ids state (host memory on every device) gives the ids before the call and
- * takes its last ngram − 1. */
-static ath_status ngram_rows(fwd *f, const ath_qwen4_ple *p, ath_tensor *e)
+/* The rows of T n-grams, gathered from the tables in host memory into out
+ * [T, ple_dim] (act): each head's row times the tables' scale (FP8Embedding:
+ * the row in the scale's dtype, times it). The ids state gives the ids
+ * before them (end of text before the first token, !cont) and takes their
+ * last ngram − 1; hist holds T + ngram ids. */
+static void ngram_fill(const ath_qwen4_config *c, const ath_qwen4_ple *p, int32_t *state, bool cont,
+                       const int32_t *ids, int64_t T, ath_dtype act, void *out, int32_t *hist)
 {
-    const ath_qwen4_config *c = f->c;
-    const int64_t T = f->T, D = c->ple_dim;
+    const int64_t D = c->ple_dim;
     const int32_t N = c->ngram, heads = (N - 1) * c->heads_per_ngram;
     const int64_t dh = D / heads;
-    const ath_dtype act = f->act;
-    int32_t *hist = ath_arena_alloc(f->a, (size_t)(T + N) * sizeof *hist, 64);
-    if (!hist)
-        return ATH_ERR_NOMEM;
-    int32_t *state = f->s->buf[p->ids_state];
     for (int32_t i = 0; i < N - 1; i++)
-        hist[i] = f->P > 0 ? state[i] : c->eos;
-    memcpy(hist + N - 1, f->ids, (size_t)T * sizeof *hist);
+        hist[i] = cont ? state[i] : c->eos;
+    memcpy(hist + N - 1, ids, (size_t)T * sizeof *hist);
     for (int32_t i = 0; i < N - 1; i++)
         state[i] = hist[T + i];
-    ATH_CHECK(htmp(f, e, act, 2, T, D, 0));
     const float scale = p->table_scale
                             ? ath_round_to(act, ath_load_f32(p->table_scale->t.data, p->table_scale->t.dtype, 0))
                             : 1.0f;
@@ -524,11 +522,182 @@ static ath_status ngram_rows(fwd *f, const ath_qwen4_ple *p, ath_tensor *e)
                     const float v = sh->dtype == ATH_DTYPE_F8_E4M3
                                         ? ath_f8e4m3_to_f32(((const uint8_t *)sh->data)[row * dh + j]) * scale
                                         : ath_load_f32(sh->data, sh->dtype, row * dh + j);
-                    ath_store_f32(e->data, act, t * D + hd * dh + j, v);
+                    ath_store_f32(out, act, t * D + hd * dh + j, v);
                 }
             }
         }
     }
+}
+
+/* The CPU's pass: the call's rows into e [T, ple_dim] (host memory). */
+static ath_status ngram_rows(fwd *f, const ath_qwen4_ple *p, ath_tensor *e)
+{
+    int32_t *hist = ath_arena_alloc(f->a, (size_t)(f->T + f->c->ngram) * sizeof *hist, 64);
+    if (!hist || !f->ids)
+        return hist ? ATH_ERR_INVALID_ARG : ATH_ERR_NOMEM;
+    ATH_CHECK(htmp(f, e, f->act, 2, f->T, f->c->ple_dim, 0));
+    ngram_fill(f->c, p, f->s->buf[p->ids_state], f->P > 0, f->ids, f->T, f->act, e->data, hist);
+    return ATH_OK;
+}
+
+/* ---- the n-gram rows on a GPU (step 17) ----------------------------------------------
+ * The CPU gathers them inside the device's stream, so that a pass needs no
+ * ids in host memory (a device batch: the decoder's recorded steps): the
+ * ids and the first position to pinned memory, the rows on a thread of the
+ * runtime (ath_host_call), back to the device. On the side stream from the
+ * start of the pass, so that they overlap the layers before the first
+ * n-gram layer, which waits for them. In pieces of at most WS_TOKENS
+ * tokens, one after the other on the stream: the ids state goes from each
+ * to the next. The ids state is the CPU's while a pass is queued: copy or
+ * reset a state after its passes have finished (ath_model_forward with
+ * logits on the host waits for them). */
+
+enum { WS_TOKENS = 256, WS_RING = 8 };
+
+typedef struct q4_ws q4_ws;
+
+typedef struct {
+    q4_ws    *ws;
+    int32_t   T;                               /* the piece's tokens */
+    ath_dtype act;
+    int32_t  *ids_state[ATH_QWEN4_MAX_PLE];    /* each n-gram layer's, host memory */
+} ple_job;
+
+struct q4_ws {
+    const ath_device      *d;
+    const ath_qwen4_model *q;
+    int32_t               *in;       /* pinned [WS_TOKENS + 1]: the piece's ids, then its first position */
+    void                  *rows;     /* pinned [n_ple][WS_TOKENS][ple_dim] f32-sized */
+    int32_t               *hist;     /* [WS_TOKENS + ngram]                          */
+    ath_event              ready, done;
+    ath_arena              kept;     /* the jobs of recorded passes, for the engine's life */
+    ple_job                ring[WS_RING];
+    int32_t                next;
+};
+
+static void *ws_rows(const q4_ws *ws, int32_t i)
+{
+    return (char *)ws->rows + (size_t)i * WS_TOKENS * (size_t)ws->q->c.ple_dim * sizeof(float);
+}
+
+static void ple_run(void *ctx)
+{
+    const ple_job *j = ctx;
+    const q4_ws *ws = j->ws;
+    const ath_qwen4_config *c = &ws->q->c;
+    const bool cont = ws->in[WS_TOKENS] > 0;
+    for (int32_t i = 0; i < c->n_ple; i++)
+        ngram_fill(c, &ws->q->ple[i], j->ids_state[i], cont, ws->in, j->T, j->act, ws_rows(ws, i), ws->hist);
+}
+
+/* A job that lasts as long as the work that runs it (as src/ops/moe.c's):
+ * kept for ever when a graph records it, otherwise a slot of the ring. */
+static ath_status ws_job(q4_ws *ws, ple_job **out)
+{
+    bool capturing = false;
+    ATH_CHECK(ath_stream_capturing(ws->d, ATH_STREAM_COMPUTE, &capturing));
+    if (capturing) {
+        *out = ath_arena_alloc(&ws->kept, sizeof **out, _Alignof(ple_job));
+        return *out ? ATH_OK : ATH_ERR_NOMEM;
+    }
+    if (ws->next == WS_RING) {
+        ATH_CHECK(ath_stream_sync(ws->d, ATH_STREAM_D2H));
+        ws->next = 0;
+    }
+    *out = &ws->ring[ws->next++];
+    return ATH_OK;
+}
+
+/* Every n-gram layer's rows for the call into f->ple_rows, after the ids
+ * (device) and the positions are ready on the compute stream. */
+static ath_status ple_queue(fwd *f, const ath_tensor *ids)
+{
+    q4_ws *ws = f->x->family_ws;
+    const ath_qwen4_config *c = f->c;
+    if (!ws || ws->d != f->dev) {
+        ath_log(ATH_LOG_ERROR, "qwen4: a pass on a GPU needs the engine's working state (ath_exec.family_ws)");
+        return ATH_ERR_INVALID_ARG;
+    }
+    const ath_device *d = f->dev;
+    const int64_t T = f->T, D = c->ple_dim;
+    const size_t es = ath_dtype_size(f->act);
+    for (int32_t i = 0; i < c->n_ple; i++)
+        ATH_CHECK(tmp(f, &f->ple_rows[i], f->act, 2, T, D, 0));
+    ATH_CHECK(ath_event_record(d, &ws->ready, ATH_STREAM_COMPUTE));
+    ATH_CHECK(ath_stream_wait(d, ATH_STREAM_D2H, &ws->ready));
+    for (int64_t t0 = 0; t0 < T; t0 += WS_TOKENS) {
+        const int64_t n = T - t0 < WS_TOKENS ? T - t0 : WS_TOKENS;
+        ple_job *j;
+        ATH_CHECK(ws_job(ws, &j));
+        *j = (ple_job){.ws = ws, .T = (int32_t)n, .act = f->act};
+        for (int32_t i = 0; i < c->n_ple; i++)
+            j->ids_state[i] = f->s->buf[f->q->ple[i].ids_state];
+        ATH_CHECK(ath_copy(d, ws->in, (const int32_t *)ids->data + t0, (size_t)n * sizeof(int32_t), ATH_STREAM_D2H));
+        ATH_CHECK(ath_copy(d, ws->in + WS_TOKENS, (const int32_t *)f->pos.data + t0, sizeof(int32_t), ATH_STREAM_D2H));
+        ATH_CHECK(ath_host_call(d, ATH_STREAM_D2H, ple_run, j));
+        for (int32_t i = 0; i < c->n_ple; i++)
+            ATH_CHECK(ath_copy(d, (char *)f->ple_rows[i].data + (size_t)(t0 * D) * es, ws_rows(ws, i),
+                               (size_t)(n * D) * es, ATH_STREAM_D2H));
+    }
+    ATH_CHECK(ath_event_record(d, &ws->done, ATH_STREAM_D2H));
+    f->ple_pending = true;
+    return ATH_OK;
+}
+
+/* A pass that fails before its first n-gram layer still joins the side
+ * stream back (a recording needs every stream it forked joined). */
+static ath_status ple_join(fwd *f, ath_status st)
+{
+    if (f->ple_pending) {
+        const q4_ws *ws = f->x->family_ws;
+        ath_stream_wait(f->dev, ATH_STREAM_COMPUTE, &ws->done);
+        f->ple_pending = false;
+    }
+    return st;
+}
+
+void ath_qwen4_ws_close(void *p)
+{
+    q4_ws *ws = p;
+    if (!ws)
+        return;
+    if (ws->d) {
+        ath_stream_sync(ws->d, ATH_STREAM_D2H);   /* no job may still be running */
+        ath_event_destroy(ws->d, &ws->ready);
+        ath_event_destroy(ws->d, &ws->done);
+        ath_pinned_free(ws->d, ws->in);
+        ath_pinned_free(ws->d, ws->rows);
+    }
+    ath_arena_free(&ws->kept);
+    memset(ws, 0, sizeof *ws);
+}
+
+ath_status ath_qwen4_ws_open(const ath_model *m, const ath_device *d, ath_arena *a, void **out)
+{
+    const ath_qwen4_model *q = m->family_data;
+    *out = NULL;
+    if (q->c.n_ple == 0)
+        return ATH_OK;
+    q4_ws *ws = ath_arena_zalloc(a, sizeof *ws, _Alignof(q4_ws));
+    int32_t *hist = ath_arena_alloc(a, (size_t)(WS_TOKENS + q->c.ngram) * sizeof *hist, 64);
+    if (!ws || !hist)
+        return ATH_ERR_NOMEM;
+    ws->d = d, ws->q = q, ws->hist = hist;
+    ath_arena_init(&ws->kept, 0);
+    void *in = NULL;
+    ath_status st = ath_pinned_alloc(d, (WS_TOKENS + 1) * sizeof(int32_t), &in);
+    ws->in = in;
+    if (st == ATH_OK)
+        st = ath_pinned_alloc(d, (size_t)q->c.n_ple * WS_TOKENS * (size_t)q->c.ple_dim * sizeof(float), &ws->rows);
+    if (st == ATH_OK)
+        st = ath_event_create(d, &ws->ready, false);
+    if (st == ATH_OK)
+        st = ath_event_create(d, &ws->done, false);
+    if (st != ATH_OK) {
+        ath_qwen4_ws_close(ws);
+        return st;
+    }
+    *out = ws;
     return ATH_OK;
 }
 
@@ -539,19 +708,16 @@ static ath_status ngram_rows(fwd *f, const ath_qwen4_ple *p, ath_tensor *e)
 static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
 {
     const ath_qwen4_config *c = f->c;
-    const int64_t T = f->T, G = c->hc, H = c->hidden, HC = G * H, D = c->ple_dim;
+    const int64_t T = f->T, G = c->hc, H = c->hidden, HC = G * H;
     const ath_dtype act = f->act;
-    if (!f->ids) {
-        ath_log(ATH_LOG_ERROR, "qwen4: the n-gram embeddings need the token ids in host memory (a device batch: "
-                "step 17)");
-        return ATH_ERR_UNSUPPORTED;
-    }
-    ath_tensor eh, e;
-    ATH_CHECK(ngram_rows(f, p, &eh));
-    e = eh;
-    if (f->dev) {   /* to the device: a copy from ordinary memory consumes its source before it returns */
-        ATH_CHECK(tmp(f, &e, act, 2, T, D, 0));
-        ATH_CHECK(ath_copy(f->dev, e.data, eh.data, ath_tensor_nbytes(&eh), ATH_STREAM_COMPUTE));
+    ath_tensor e;
+    if (f->dev) {   /* queued at the start of the pass (ple_queue) */
+        const q4_ws *ws = f->x->family_ws;
+        ATH_CHECK(ath_stream_wait(f->dev, ATH_STREAM_COMPUTE, &ws->done));
+        f->ple_pending = false;
+        e = f->ple_rows[p - f->q->ple];
+    } else {
+        ATH_CHECK(ngram_rows(f, p, &e));
     }
     ath_tensor key, keyn, value, query, gv, gvn, cv, conv_state;
     ATH_CHECK(tmp(f, &key, act, 2, T, HC, 0));
@@ -633,12 +799,14 @@ ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *
             f.pos = pos_host;
         }
     }
+    if (f.dev && c->n_ple > 0)
+        ATH_CHECK(ple_queue(&f, &ids));
     /* the embedding into every branch */
-    ATH_CHECK(tmp(&f, &e, f.act, 2, T, H, 0));
-    ATH_CHECK(ath_embed(f.dev, W(&f, q->embed), &ids, &e));
-    ATH_CHECK(tmp(&f, &X, f.act, 2, T, G * H, 0));
+    ATH_CHECK(ple_join(&f, tmp(&f, &e, f.act, 2, T, H, 0)));
+    ATH_CHECK(ple_join(&f, ath_embed(f.dev, W(&f, q->embed), &ids, &e)));
+    ATH_CHECK(ple_join(&f, tmp(&f, &X, f.act, 2, T, G * H, 0)));
     for (int64_t g = 0; g < G; g++)
-        ATH_CHECK(put_cols(&f, &e, g * H, &X));
+        ATH_CHECK(ple_join(&f, put_cols(&f, &e, g * H, &X)));
 
     for (int32_t l = 0; l < c->n_layers; l++) {
         if (h && h->on_residual)
@@ -649,7 +817,7 @@ ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *
         if (f.dev)
             ath_dev_arena_reset(f.da, dmark);   /* the next layer's work comes after on the stream */
         ath_arena_reset(scratch, mark);
-        ATH_CHECK(st);
+        ATH_CHECK(ple_join(&f, st));
     }
     if (h && h->on_residual)
         h->on_residual(h->u, c->n_layers, &X);

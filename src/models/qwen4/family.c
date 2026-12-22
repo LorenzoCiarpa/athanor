@@ -78,6 +78,9 @@ static ath_status load(ath_model *m, ath_arena *a)
         L->ple = L->kv = L->conv_state = L->recurrent = L->ix_keys = L->ix_tail = -1;
     }
     ATH_CHECK(ath_qwen4_bind(m, a, q));
+    /* a token at position P attends densely while (P + 1) / ratio <= budget / ratio
+     * (forward.c, attention): the first sparse position */
+    m->graph_until = c->ix_ratio * (c->ix_budget / c->ix_ratio + 1) - 1;
     return declare_states(m, a, q);
 }
 
@@ -86,6 +89,8 @@ const ath_family ath_family_qwen4 = {
     .match = ath_qwen4_match,
     .load = load,
     .forward = ath_qwen4_forward,
+    .ws_open = ath_qwen4_ws_open,
+    .ws_close = ath_qwen4_ws_close,
     .pretokenize_regex = ath_qwen4_pretokenize_regex,
     .tokenizer_json = "tokenizer-compat/tokenizer.json",
     .pretokenize = ath_qwen4_pretokenize,

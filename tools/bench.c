@@ -77,6 +77,8 @@ void ath_cmd_bench_usage(FILE *out)
             "                        the host (step 8), not with the decoder's graph\n"
             "  --kv <bf16|q8>        the KV cache in bf16 (default) or in int8 with a scale per 32\n"
             "                        values (step 14)\n"
+            "  --weights <bf16|q8_0> on a GPU, the dense matmul weights as in the checkpoint\n"
+            "                        (default) or quantized to Q8_0 at load (step 16)\n"
             "  --mtp                 decode speculatively with the model's draft head (multi-token\n"
             "                        prediction, step 13): tg tests also report the guesses kept\n"
             "  --no-hash             do not hash the weight files for the report\n",
@@ -94,6 +96,7 @@ typedef struct {
     bool        hash, direct;
     bool        mtp;        /* decode with the draft head (step 13) */
     bool        kv8;        /* the KV cache in int8 (step 14) */
+    bool        q8;         /* the dense weights in Q8_0 on a GPU (step 16) */
 } options;
 
 typedef struct {
@@ -464,13 +467,15 @@ static ath_status write_report(const bench *b, const options *o, const result *r
     ATH_CHECK(ath_buf_printf(j,
                              ",\n  \"workload\": {\"tokens\": \"pseudo-random ids (ath_rng, seed %llu)\", "
                              "\"batch\": 1, \"prompt_chunk\": %d, \"context\": %d, \"activations\": \"bf16\", "
-                             "\"sampling\": \"greedy\", \"decode\": \"%s\", \"device\": \"%s\"}",
+                             "\"sampling\": \"greedy\", \"decode\": \"%s\", \"device\": \"%s\", \"kv_cache\": \"%s\", "
+                             "\"dense_weights\": \"%s\"}",
                              (unsigned long long)o->seed, o->chunk, b->st.capacity,
                              b->spec      ? "speculative: the draft head's guess verified in one pass with the "
                                             "next token, forward calls from the host, ath_sample_ref (step 13)"
                              : b->decoder ? "decoder: one recorded graph per token, the choice on the GPU (step 9)"
                                           : "one forward call per token, logits to the host, ath_sample_ref (step 8)",
-                             b->e ? "gpu" : "cpu"));
+                             b->e ? "gpu" : "cpu", o->kv8 ? "int8" : "bf16",
+                             b->e && b->e->n_q8 ? "q8_0" : "as in the checkpoint"));
     if (o->prompt_ids) {
         ATH_CHECK(ath_buf_puts(j, ",\n  \"prompt_ids\": "));
         ATH_CHECK(ath_json_write_str(j, o->prompt_ids, strlen(o->prompt_ids)));
@@ -571,6 +576,8 @@ static int parse(int argc, char **argv, options *o)
             o->mtp = true, takes = false;
         else if (!strcmp(a, "--kv") && v && (!strcmp(v, "bf16") || !strcmp(v, "q8")))
             o->kv8 = !strcmp(v, "q8");
+        else if (!strcmp(a, "--weights") && v && (!strcmp(v, "bf16") || !strcmp(v, "q8_0")))
+            o->q8 = !strcmp(v, "q8_0");
         else if (!strcmp(a, "--no-hash"))
             o->hash = false, takes = false;
         else if (a[0] != '-' && !o->model)
@@ -650,7 +657,7 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
             ath_device_close(&probe);
         }
         b.e = ath_arena_zalloc(a, sizeof *b.e, _Alignof(ath_engine));
-        const ath_place_opts po = {.slots = o.experts, .draft = o.mtp};
+        const ath_place_opts po = {.slots = o.experts, .draft = o.mtp, .dense_q8 = o.q8};
         st = b.e ? ath_engine_open_tier(b.e, &b.m, 0, &po, a) : ATH_ERR_NOMEM;
         if (st == ATH_OK) {
             b.exec = b.e->exec;

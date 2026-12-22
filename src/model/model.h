@@ -249,6 +249,10 @@ typedef struct {
     uint32_t          n_states;
 
     void             *family_data;       /* family-private (parsed config); opaque     */
+    int32_t           graph_until;       /* a decode step recorded at a position below this
+                                          * one is not replayed at it or later: the pass
+                                          * changes there (Qwen4: sparse attention, step
+                                          * 17); 0: a recording stays valid               */
 } ath_model;
 
 /* The state of one sequence: in host memory (ath_state_init) or in the
@@ -283,6 +287,9 @@ typedef struct {
      * param order, are its gate, up and down projections: the tables list them so. */
     const ath_moe_experts *experts;
     ath_moe_ws            *moe_ws;
+    /* dev: the family's working state on the device (ath_family.ws_open, step 17), which
+     * the engine opens; NULL if the family needs none */
+    void                  *family_ws;
 } ath_exec;
 
 /* Tokens appended to the sequence of a state by one forward call. */
@@ -366,6 +373,13 @@ struct ath_family {
      * caller's. NULL if the family has no draft head. */
     ath_status (*draft)(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch,
                         const ath_exec *x);
+    /* The family's working state for passes on device d (step 17: Qwen4's
+     * n-gram rows, which the CPU gathers inside the device's stream), host
+     * bookkeeping in a; the engine opens it after the weights, passes it in
+     * ath_exec.family_ws and closes it after a device sync. NULL if the
+     * family needs none. */
+    ath_status (*ws_open)(const ath_model *m, const ath_device *d, ath_arena *a, void **ws);
+    void       (*ws_close)(void *ws);
 
     /* ---- text (step 5); NULL if the family has none ---- */
 

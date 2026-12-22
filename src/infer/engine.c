@@ -136,12 +136,14 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
         if (st != ATH_OK)
             e->tier = NULL;
     }
+    if (st == ATH_OK && m->family->ws_open)
+        st = m->family->ws_open(m, &e->dev, a, &e->family_ws);
     if (st != ATH_OK) {
         ath_engine_close(e);
         return st;
     }
     e->draft = tier && tier->draft && m->n_draft_layers > 0;
-    e->exec = (ath_exec){.dev = &e->dev, .weights = e->weights, .scratch = &e->scratch};
+    e->exec = (ath_exec){.dev = &e->dev, .weights = e->weights, .scratch = &e->scratch, .family_ws = e->family_ws};
     if (e->tier) {
         e->exec.experts = e->tier->layers;
         e->exec.moe_ws = e->tier->ws;
@@ -157,6 +159,8 @@ void ath_engine_close(ath_engine *e)
         return;
     if (e->dev.stream[0])
         ath_device_sync(&e->dev);
+    if (e->family_ws && e->m && e->m->family->ws_close)
+        e->m->family->ws_close(e->family_ws);
     ath_place_close(e->tier);
     ath_dev_arena_free(&e->scratch);
     ath_dev_arena_free(&e->state_mem);
@@ -259,9 +263,14 @@ ath_status ath_decoder_step(ath_decoder *dc, int32_t token, double u, int32_t *n
     dc->hio->token = token;
     dc->hio->pos = s->n_past;
     dc->hio->u = u;
-    if (dc->steps == 1 && !dc->g.exec) {
-        /* the second step: record it, then run the recording. ath_model_forward
-         * advances n_past while recording, for the work the launch does. */
+    const int32_t until = e->m->graph_until;
+    if (dc->g.exec && until > 0 && dc->g_pos < until && s->n_past >= until)
+        ath_graph_destroy(&e->dev, &dc->g);   /* the pass changes here: record it again */
+    if (dc->steps >= 1 && !dc->g.exec) {
+        /* the second step (or the first past graph_until): record it, then run
+         * the recording. ath_model_forward advances n_past while recording,
+         * for the work the launch does. */
+        dc->g_pos = s->n_past;
         ATH_CHECK(ath_graph_begin(&e->dev, ATH_STREAM_COMPUTE));
         ath_status st = queue_step(dc);
         ath_status end = ath_graph_end(&e->dev, ATH_STREAM_COMPUTE, &dc->g);

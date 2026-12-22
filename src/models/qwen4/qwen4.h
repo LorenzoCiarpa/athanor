@@ -127,5 +127,10 @@ ath_status ath_qwen4_parse(ath_parse_state *st, const char *piece, size_t n, ath
 /* forward.c */
 ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                              ath_arena *scratch, const ath_exec *x);
+/* The working state of passes on a GPU (ath_family.ws_open, step 17): the
+ * pinned memory and the jobs through which the CPU gathers the n-gram rows
+ * inside the device's stream. */
+ath_status ath_qwen4_ws_open(const ath_model *m, const ath_device *d, ath_arena *a, void **ws);
+void       ath_qwen4_ws_close(void *ws);
 
 #endif /* ATH_MODELS_QWEN4_H */

@@ -39,6 +39,7 @@ typedef struct {
     uint32_t         n_copied;       /* params copied                                 */
     uint32_t         n_q8;           /* of them, quantized to Q8_0 on the way (step 16) */
     ath_placement        *tier;           /* the routed experts of a MoE model (step 12)   */
+    void            *family_ws;      /* the family's working state (step 17), or NULL */
     bool             draft;          /* the draft head is on the device (step 13)     */
     ath_exec         exec;           /* pass &exec to ath_model_forward               */
 } ath_engine;
@@ -118,6 +119,7 @@ typedef struct {
                                       * presence penalty (ath_decoder_forget clears it) */
     ath_arena       scratch;         /* host working memory of the forward calls      */
     ath_graph       g;
+    int32_t         g_pos;           /* the position g was recorded at                */
     int64_t         steps;           /* steps run so far                              */
 } ath_decoder;
 
