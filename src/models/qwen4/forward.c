@@ -461,9 +461,16 @@ static void ngram_tokens(const ath_qwen4_config *c, const int32_t *hist, int64_t
  * [T, ple_dim] (act): each head's row times the tables' scale (FP8Embedding:
  * the row in the scale's dtype, times it). The ids state gives the ids
  * before them (end of text before the first token, !cont) and takes their
- * last ngram − 1; hist holds T + ngram ids. */
+ * last ngram − 1; hist holds T + ngram ids, rows T · heads.
+ *
+ * Every row of the call first, its page asked for without waiting
+ * (ath_ckpt_prefetch; the cpu-only line's C11), then the gather: the tables
+ * (20 GB for Qwen4-35B-A3B) stay on the disk, read where they lie, and the
+ * reads of the rows that are not cached run together instead of one page
+ * fault after another (a fresh 4096-token prompt: 65,536 rows, 94,074 major
+ * faults and a TTFT of 15 s before). */
 static void ngram_fill(const ath_qwen4_config *c, const ath_qwen4_ple *p, int32_t *state, bool cont,
-                       const int32_t *ids, int64_t T, ath_dtype act, void *out, int32_t *hist)
+                       const int32_t *ids, int64_t T, ath_dtype act, void *out, int32_t *hist, int64_t *rows)
 {
     const int64_t D = c->ple_dim;
     const int32_t N = c->ngram, heads = (N - 1) * c->heads_per_ngram;
@@ -486,27 +493,37 @@ static void ngram_fill(const ath_qwen4_config *c, const ath_qwen4_ple *p, int32_
             for (int32_t i = 0; i < c->heads_per_ngram; i++, hd++) {
                 int64_t r = (int64_t)mixed % p->size[hd];
                 r = (r < 0 ? r + p->size[hd] : r) + p->offset[hd];
+                rows[t * heads + hd] = r;
                 const ath_tensor *sh = &p->shards[r / p->shard_rows]->t;
-                const int64_t row = r % p->shard_rows;
-                for (int64_t j = 0; j < dh; j++) {
-                    const float v = sh->dtype == ATH_DTYPE_F8_E4M3
-                                        ? ath_f8e4m3_to_f32(((const uint8_t *)sh->data)[row * dh + j]) * scale
-                                        : ath_load_f32(sh->data, sh->dtype, row * dh + j);
-                    ath_store_f32(out, act, t * D + hd * dh + j, v);
-                }
+                const size_t es = ath_dtype_size(sh->dtype);
+                ath_ckpt_prefetch(p->ckpt, (const uint8_t *)sh->data + (size_t)(r % p->shard_rows * dh) * es,
+                                  (size_t)dh * es);
             }
         }
     }
+    for (int64_t t = 0; t < T; t++)
+        for (int32_t hd = 0; hd < heads; hd++) {
+            const int64_t r = rows[t * heads + hd];
+            const ath_tensor *sh = &p->shards[r / p->shard_rows]->t;
+            const int64_t row = r % p->shard_rows;
+            for (int64_t j = 0; j < dh; j++) {
+                const float v = sh->dtype == ATH_DTYPE_F8_E4M3
+                                    ? ath_f8e4m3_to_f32(((const uint8_t *)sh->data)[row * dh + j]) * scale
+                                    : ath_load_f32(sh->data, sh->dtype, row * dh + j);
+                ath_store_f32(out, act, t * D + hd * dh + j, v);
+            }
+        }
 }
 
 /* The CPU's pass: the call's rows into e [T, ple_dim] (host memory). */
 static ath_status ngram_rows(fwd *f, const ath_qwen4_ple *p, ath_tensor *e)
 {
     int32_t *hist = ath_arena_alloc(f->a, (size_t)(f->T + f->c->ngram) * sizeof *hist, 64);
-    if (!hist || !f->ids)
-        return hist ? ATH_ERR_INVALID_ARG : ATH_ERR_NOMEM;
+    int64_t *rows = ath_arena_alloc(f->a, (size_t)f->T * 32 * sizeof *rows, 64);
+    if (!hist || !rows || !f->ids)
+        return hist && rows ? ATH_ERR_INVALID_ARG : ATH_ERR_NOMEM;
     ATH_CHECK(htmp(f, e, f->act, 2, f->T, f->c->ple_dim, 0));
-    ngram_fill(f->c, p, f->s->buf[p->ids_state], f->P > 0, f->ids, f->T, f->act, e->data, hist);
+    ngram_fill(f->c, p, f->s->buf[p->ids_state], f->P > 0, f->ids, f->T, f->act, e->data, hist, rows);
     return ATH_OK;
 }
 
@@ -539,6 +556,7 @@ struct q4_ws {
     int32_t               *in;       /* pinned [WS_TOKENS + 1]: the piece's ids, then its first position */
     void                  *rows;     /* pinned [n_ple][WS_TOKENS][ple_dim] f32-sized */
     int32_t               *hist;     /* [WS_TOKENS + ngram]                          */
+    int64_t               *picked;   /* [WS_TOKENS][32]: the piece's table rows      */
     ath_event              ready, done;
     ath_arena              kept;     /* the jobs of recorded passes, for the engine's life */
     ple_job                ring[WS_RING];
@@ -557,7 +575,8 @@ static void ple_run(void *ctx)
     const ath_qwen4_config *c = &ws->q->c;
     const bool cont = ws->in[WS_TOKENS] > 0;
     for (int32_t i = 0; i < c->n_ple; i++)
-        ngram_fill(c, &ws->q->ple[i], j->ids_state[i], cont, ws->in, j->T, j->act, ws_rows(ws, i), ws->hist);
+        ngram_fill(c, &ws->q->ple[i], j->ids_state[i], cont, ws->in, j->T, j->act, ws_rows(ws, i), ws->hist,
+                   ws->picked);
 }
 
 /* A job that lasts as long as the work that runs it (as src/ops/moe.c's):
@@ -650,9 +669,10 @@ ath_status ath_qwen4_ws_open(const ath_model *m, const ath_device *d, ath_arena 
         return ATH_OK;
     q4_ws *ws = ath_arena_zalloc(a, sizeof *ws, _Alignof(q4_ws));
     int32_t *hist = ath_arena_alloc(a, (size_t)(WS_TOKENS + q->c.ngram) * sizeof *hist, 64);
-    if (!ws || !hist)
+    int64_t *picked = ath_arena_alloc(a, (size_t)WS_TOKENS * 32 * sizeof *picked, 64);
+    if (!ws || !hist || !picked)
         return ATH_ERR_NOMEM;
-    ws->d = d, ws->q = q, ws->hist = hist;
+    ws->d = d, ws->q = q, ws->hist = hist, ws->picked = picked;
     ath_arena_init(&ws->kept, 0);
     void *in = NULL;
     ath_status st = ath_pinned_alloc(d, (WS_TOKENS + 1) * sizeof(int32_t), &in);

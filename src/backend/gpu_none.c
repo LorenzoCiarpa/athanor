@@ -151,6 +151,12 @@ ath_status ath_event_sync(const ath_device *d, const ath_event *e)
     return ATH_ERR_UNSUPPORTED;
 }
 
+ath_status ath_event_done(const ath_device *d, const ath_event *e, bool *done)
+{
+    (void)d, (void)e, (void)done;
+    return ATH_ERR_UNSUPPORTED;
+}
+
 ath_status ath_event_elapsed(const ath_device *d, const ath_event *start, const ath_event *end, float *ms)
 {
     (void)d, (void)start, (void)end, (void)ms;

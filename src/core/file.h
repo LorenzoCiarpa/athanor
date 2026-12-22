@@ -31,6 +31,14 @@ ath_status ath_file_open(ath_file *f, const char *path);
  * extends past the end of the file. Retries short reads and EINTR. */
 ath_status ath_file_pread(const ath_file *f, void *dst, size_t n, uint64_t off);
 
+/* Ask the kernel to read the pages that hold any of [p, p + n) into the
+ * page cache, without waiting (madvise(MADV_WILLNEED); the cpu-only line's
+ * step C11, ported 2026-12-22): for a few scattered rows read where they
+ * lie, so that their reads from the disk run together instead of one page
+ * fault after another (Qwen4's n-gram tables: 16 rows of 128 bytes per
+ * token out of 20 GB). Ranges outside the mapping are ignored. */
+void ath_file_prefetch(const ath_file *f, const void *p, size_t n);
+
 /* Unmap and close. Safe on a closed or zero-initialized-then-failed file. */
 void ath_file_close(ath_file *f);
 

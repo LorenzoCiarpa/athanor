@@ -4,7 +4,7 @@ Device runtimes. The GPU runtime landed in step 6, for CUDA, written once for NV
 
 | File | Content | Step |
 | --- | --- | --- |
-| `backend.h` | the interface: devices and their properties, device and pinned host memory, copies, memset, three streams per device, events for ordering and timing, the device arena; the matmul library's handle and workspace in `ath_device` (step 7); `ath_copy_2d`, strided copies (step 8); `ath_host_call`, host work queued in a stream, which graphs record as host nodes, and `ath_stream_capturing` (step 12) | 6, 7, 8, 12 |
+| `backend.h` | the interface: devices and their properties, device and pinned host memory, copies, memset, three streams per device, events for ordering and timing, the device arena; the matmul library's handle and workspace in `ath_device` (step 7); `ath_copy_2d`, strided copies (step 8); `ath_host_call`, host work queued in a stream, which graphs record as host nodes, and `ath_stream_capturing` (step 12); `ath_event_done`, an event polled without waiting (2026-12-22, the tier's moves) | 6, 7, 8, 12 |
 | `cuda/gpu.cu` | the CUDA implementation (HIP through `compat.h`), in the C subset of CUDA C++ with C linkage; built by `make cuda`; creates the cuBLASLt handle and workspace with the device (step 7) | 6, 7 |
 | `cuda/gpu.h` | private to GPU code (`.cu` files): runtime errors mapped to a status (`ath_gpu_fail`, `ATH_GPU_CHECK`), the device made current, its streams, the check after a kernel launch (`ath_gpu_launched`) | 7 |
 | `gpu_none.c` | the same interface in a build without a GPU backend (`make`): no devices, every call `ATH_ERR_UNSUPPORTED` | 6 |

@@ -204,3 +204,5 @@ Smaller items, any time:
 - FP8 experts served natively (about 4 more slots per layer).
 
 Per the order of competitors (step 15, Decisions), llama.cpp `de66854b` on the same GGUF is the next quick check on Qwen4. vLLM comes after.
+
+Note of 2026-12-22, after items A and B (`docs/STATUS.md`). A is done: decode after 4096 tokens 89.3 to 107.6, after 16,384 85.2 to 103.0, after 38 tokens 77.8 to 93.2. B is done in part: moves no longer stop the device (a fresh engine decodes after 4096 tokens at 67.6 instead of 56.9); the prompt's choices made the slots worse and are not counted. B's promotion from the ring was not tried: it would place the experts the prompt chose, which is what made decoding worse. What is left for a fresh engine is the counts: decoded tokens learn the slots in about 128 tokens. Two ways, for later: keep the counts across runs (a profile beside G's cache, as Strata's pack has one), and counts that age without losing small values and moves that need a margin (sixteenths alone moved more and decoded slower). After 38 tokens the CPU still computes 1.19 experts per layer and token: C (the bus as a second path) is the item for that.

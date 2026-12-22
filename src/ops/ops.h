@@ -518,6 +518,9 @@ typedef struct ath_moe_experts {
     uint32_t          *uses;                       /* host memory: [n] choices counted by the
                                                     * CPU's pass (the placement's statistics),
                                                     * or NULL                                  */
+    uint64_t          *stats;                      /* 2026-12-22, host memory: [2] the choices
+                                                    * the CPU's pass saw and those it computed
+                                                    * (away from the device), added to; or NULL */
     const struct ath_moe_experts *next;            /* step 17: the next MoE layer of the pass,
                                                     * whose first streamed experts are copied
                                                     * as this layer's ring frees, or NULL     */

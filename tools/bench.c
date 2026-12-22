@@ -71,6 +71,7 @@ void ath_cmd_bench_usage(FILE *out)
             "                        greedily after them, as other engines measure a given prompt\n"
             "  --experts <n>         MoE: routed experts per layer kept in device memory\n"
             "                        (default: as many as fit; the rest run on the CPU)\n"
+            "  --moves <n>           MoE: experts moved into the slots per layer and update (default 2)\n"
             "  --seed <n>            seed of the token ids (default 1)\n"
             "  --json <file>         write the report there\n"
             "  --direct              decode with one forward call per token and the logits on\n"
@@ -92,6 +93,7 @@ typedef struct {
     int32_t     n_prompts, n_depths;
     int32_t     gen, reps, warmup, chunk, threads;
     int32_t     experts;    /* MoE: routed experts per layer in device memory; -1 as many as fit */
+    int32_t     moves;      /* MoE: the tier's moves per layer and update; 0 its default */
     uint64_t    seed;
     bool        hash, direct;
     bool        mtp;        /* decode with the draft head (step 13) */
@@ -108,6 +110,7 @@ typedef struct {
     double  ttft[MAX_REPS];
     int32_t runs;
     double  kept;        /* --mtp: the share of passes whose guess was kept           */
+    double  cpu_experts; /* MoE decode: routed experts per layer and token the CPU computed */
 } result;
 
 typedef struct {
@@ -127,6 +130,7 @@ typedef struct {
     ath_spec     sp;
     bool         spec;         /* tg through sp (--mtp) */
     uint64_t     passes, kept; /* sp's counts over a test's measured runs */
+    uint64_t     ex_seen, ex_cpu; /* the tier's choices while decoding, over the measured runs */
     uint64_t     dev_used_before, dev_used_peak;
 } bench;
 
@@ -230,6 +234,8 @@ static ath_status run_tg(bench *b, const options *o, int64_t depth, double *secs
     if (b->e)   /* a pass without logits returns once queued: the prompt must be done first */
         ATH_CHECK(ath_stream_sync(&b->e->dev, ATH_STREAM_COMPUTE));
     int32_t tok = b->ids[depth];
+    const ath_placement *tier = b->e ? b->e->tier : NULL;
+    const uint64_t s0 = tier ? tier->stats[0] : 0, c0 = tier ? tier->stats[1] : 0;
     double t0 = now_s();
     for (int32_t i = 0; b->decoder && i < o->gen; i++)
         ATH_CHECK(ath_decoder_step(&b->dc, tok, 0.0, &tok));
@@ -239,6 +245,10 @@ static ath_status run_tg(bench *b, const options *o, int64_t depth, double *secs
         ATH_CHECK(ath_sample_ref(&b->logits, &b->greedy, 0.0, b->scratch, &tok));
     }
     *secs = now_s() - t0;
+    if (tier) {   /* the decoder's last step has returned its token: its CPU share is counted */
+        b->ex_seen += tier->stats[0] - s0;
+        b->ex_cpu += tier->stats[1] - c0;
+    }
     return ATH_OK;
 }
 
@@ -264,7 +274,7 @@ static ath_status run_test(bench *b, const options *o, result *r)
     for (int32_t i = 0; i < o->warmup + o->reps; i++) {
         double secs = 0, ttft = 0;
         if (i == o->warmup)
-            b->passes = b->kept = 0;
+            b->passes = b->kept = b->ex_seen = b->ex_cpu = 0;
         ATH_CHECK(r->decode ? run_tg(b, o, r->depth, &secs) : run_pp(b, o, r->n, &secs, &ttft));
         note_memory(b);
         if (i >= o->warmup) {
@@ -280,6 +290,10 @@ static ath_status run_test(bench *b, const options *o, result *r)
     if (r->decode && b->spec) {
         r->kept = b->passes ? (double)b->kept / (double)b->passes : 0;
         printf("  %.3f ms/token, %.0f%% of the guesses kept\n", 1e3 / med, 100 * r->kept);
+    } else if (r->decode && b->ex_seen) {
+        r->cpu_experts = (double)b->ex_cpu / (double)b->ex_seen * (double)b->m.n_experts_active;
+        printf("  %.3f ms/token, %.2f of %d experts per layer on the CPU\n", 1e3 / med, r->cpu_experts,
+               (int)b->m.n_experts_active);
     } else if (r->decode)
         printf("  %.3f ms/token\n", 1e3 / med);
     else {
@@ -513,6 +527,8 @@ static ath_status write_report(const bench *b, const options *o, const result *r
             ATH_CHECK(write_stats(j, "ms_per_token", r->s, r->runs, 1e3 / (double)r->n, false));
             if (b->spec)
                 ATH_CHECK(ath_buf_printf(j, ", \"guesses_kept\": %.4f", r->kept));
+            if (r->cpu_experts > 0)
+                ATH_CHECK(ath_buf_printf(j, ", \"cpu_experts_per_layer\": %.3f", r->cpu_experts));
         }
         ATH_CHECK(ath_buf_puts(j, "}"));
     }
@@ -564,6 +580,8 @@ static int parse(int argc, char **argv, options *o)
             o->experts = (int32_t)x;
         else if (!strcmp(a, "--prompt-ids") && v)
             o->prompt_ids = v;
+        else if (!strcmp(a, "--moves") && v && parse_int(v, 1, 1 << 20, &x))
+            o->moves = (int32_t)x;
         else if (!strcmp(a, "--seed") && v && parse_int(v, 0, INT64_MAX, &x))
             o->seed = (uint64_t)x;
         else if (!strcmp(a, "--device") && v && (!strcmp(v, "cpu") || !strcmp(v, "gpu")))
@@ -657,7 +675,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
             ath_device_close(&probe);
         }
         b.e = ath_arena_zalloc(a, sizeof *b.e, _Alignof(ath_engine));
-        const ath_place_opts po = {.slots = o.experts, .draft = o.mtp, .dense_q8 = o.q8};
+        const ath_place_opts po = {
+            .slots = o.experts, .draft = o.mtp, .dense_q8 = o.q8, .moves = o.moves};
         st = b.e ? ath_engine_open_tier(b.e, &b.m, 0, &po, a) : ATH_ERR_NOMEM;
         if (st == ATH_OK) {
             b.exec = b.e->exec;

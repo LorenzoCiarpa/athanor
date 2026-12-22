@@ -17,6 +17,16 @@
  * experts too small for Q8_0_R16's groups of 512 (the tiny test models) are
  * dequantized to bf16 instead (ath_fp8_dequant_ref, the CPU forward pass's
  * values) and, as bf16 experts, must all fit in device memory.
+ *
+ * A move in flight (2026-12-22): the new expert already holds the slot
+ * (slot_of, in_slot) but is not yet on the device (on_dev 0, no address in
+ * the tables); the expert it replaced is away from then on. The copies of
+ * one update go on the copy stream layer after layer, each layer's
+ * followed by its event, so its experts are put in by the first update
+ * that finds its event done; the table goes to the device on the compute
+ * stream, before the next pass. A spare block per layer, so that the
+ * expert going out stays until its successor is there, cost two slots per
+ * layer at the same rate of moves and decoded slower (docs/STATUS.md).
  */
 #include "infer/tier.h"
 
@@ -226,7 +236,10 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     t->uses = ath_arena_zalloc(a, (size_t)(L * E) * sizeof *t->uses + 1, _Alignof(uint32_t));
     t->slot_of = ath_arena_alloc(a, (size_t)(L * E) * sizeof *t->slot_of + 1, _Alignof(int32_t));
     t->in_slot = ath_arena_alloc(a, (size_t)(L * (slots ? slots : 1)) * sizeof *t->in_slot, _Alignof(int32_t));
-    if (!t->layers || !t->dev_host || !t->host_tab || !t->on_dev || !t->uses || !t->slot_of || !t->in_slot)
+    t->copied = ath_arena_zalloc(a, (size_t)L * sizeof *t->copied, _Alignof(ath_event));
+    t->moving = ath_arena_zalloc(a, (size_t)L, 1);
+    if (!t->layers || !t->dev_host || !t->host_tab || !t->on_dev || !t->uses || !t->slot_of || !t->in_slot ||
+        !t->copied || !t->moving)
         return ATH_ERR_NOMEM;
     for (int64_t i = 0; i < L * E; i++)
         t->slot_of[i] = -1;
@@ -252,9 +265,12 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
                     (double)t->host_bytes / 1073741824.0, ath_dtype_name(dt), now_s() - t0);
         }
     }
-    /* slots, filled with the first experts of each layer */
+    /* slots, filled with the first experts of each layer; an event per
+     * layer for its moves */
     if (st == ATH_OK && slots > 0)
         st = ath_dev_alloc(d, (size_t)(L * slots) * t->expert_bytes, &t->slot_mem);
+    for (int64_t l = 0; st == ATH_OK && !all && l < L; l++)
+        st = ath_event_create(d, &t->copied[l], false);
     if (st == ATH_OK)
         st = ath_dev_alloc(d, (size_t)(L * 3 * E) * sizeof(void *), &t->dev_tab);
     for (int32_t l = 0; st == ATH_OK && l < L; l++) {
@@ -293,7 +309,7 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
             .n_experts = E, .inter = t->inter, .hidden = t->hidden, .dev_dtype = lay,
             .dev_tab = (const void *const *)((void **)t->dev_tab + (size_t)l * 3 * E), .host_dtype = lay,
             .host_tab = all ? NULL : t->host_tab + (size_t)l * 3 * E, .on_dev = t->on_dev + l * E,
-            .uses = t->uses + l * E,
+            .uses = t->uses + l * E, .stats = t->stats,
         };
     }
     for (int64_t l = 0; l + 1 < L; l++)   /* a pass runs the layers in order: the ring copies ahead */
@@ -316,57 +332,94 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     return ATH_OK;
 }
 
+/* Put in the experts of layer l whose copies have finished: those holding
+ * a slot that are not on the device yet. */
+static void put_in(ath_placement *t, int32_t l)
+{
+    const int64_t E = t->n_experts;
+    const size_t mb = t->expert_bytes / 3;
+    for (int32_t e = 0; e < E; e++) {
+        const int32_t s = t->slot_of[l * E + e];
+        if (s < 0 || t->on_dev[l * E + e])
+            continue;
+        for (int mx = 0; mx < 3; mx++)
+            t->dev_host[((size_t)l * 3 + (size_t)mx) * E + (size_t)e] = slot_addr(t, l, s, mx, mb);
+        t->on_dev[l * E + e] = 1;
+        t->moved++;
+    }
+    t->moving[l] = 0;
+}
+
+/* Start up to opts.moves moves in layer l: the most chosen expert away from
+ * the device into the slot of the least chosen one on it, while the first
+ * is chosen more. The one going out leaves the tables now; the one coming
+ * in is copied on the copy stream. Sets *started if it started any. */
+static ath_status start_moves(ath_placement *t, int32_t l, bool *started)
+{
+    const int64_t E = t->n_experts;
+    const size_t mb = t->expert_bytes / 3;
+    const uint32_t *u = t->uses + (size_t)l * E;
+    int32_t n = 0;
+    for (; n < t->o.moves; n++) {
+        int32_t best = -1, worst = -1;
+        for (int32_t e = 0; e < E; e++) {
+            if (t->slot_of[l * E + e] < 0) {
+                if (best < 0 || u[e] > u[best])
+                    best = e;
+            } else if (t->on_dev[l * E + e] && (worst < 0 || u[e] < u[worst])) {
+                worst = e;
+            }
+        }
+        if (best < 0 || worst < 0 || u[best] <= u[worst] + 1)
+            break;
+        const int32_t s = t->slot_of[l * E + worst];
+        for (int mx = 0; mx < 3; mx++) {
+            t->dev_host[((size_t)l * 3 + (size_t)mx) * E + (size_t)worst] = NULL;
+            ATH_CHECK(ath_copy(t->d, slot_addr(t, l, s, mx, mb),
+                               t->host_tab[((size_t)l * 3 + (size_t)mx) * E + (size_t)best], mb, ATH_STREAM_H2D));
+        }
+        t->on_dev[l * E + worst] = 0;
+        t->slot_of[l * E + worst] = -1;
+        t->slot_of[l * E + best] = s;
+        t->in_slot[l * t->slots + s] = best;
+    }
+    if (n) {
+        ATH_CHECK(ath_event_record(t->d, &t->copied[l], ATH_STREAM_H2D));
+        t->moving[l] = 1;
+        *started = true;
+    }
+    return ATH_OK;
+}
+
 ath_status ath_place_update(ath_placement *t)
 {
     if (!t || !t->m)
         return ATH_ERR_INVALID_ARG;
-    if (t->slots == t->n_experts || t->slots == 0 || ++t->passes % t->o.period)
+    if (t->slots == t->n_experts || t->slots == 0)
         return ATH_OK;
-    const int64_t E = t->n_experts;
-    const size_t mb = t->expert_bytes / 3;
-    bool changed = false;
-    for (int32_t l = 0; l < t->n_layers; l++) {
-        if (!t->layers[l].host_tab)
+    const int64_t E = t->n_experts, L = t->n_layers;
+    bool changed = false, busy = false;
+    for (int32_t l = 0; l < L; l++) {   /* the moves whose copies have finished */
+        if (!t->moving[l])
             continue;
-        uint32_t *u = t->uses + (size_t)l * E;
-        for (int32_t mv = 0; mv < t->o.moves; mv++) {
-            /* the most chosen expert away from the device, the least chosen in a slot */
-            int32_t best = -1, worst = -1;
-            for (int32_t e = 0; e < E; e++) {
-                if (t->slot_of[l * E + e] < 0) {
-                    if (best < 0 || u[e] > u[best])
-                        best = e;
-                } else if (worst < 0 || u[e] < u[worst]) {
-                    worst = e;
-                }
-            }
-            if (best < 0 || worst < 0 || u[best] <= u[worst] + 1)
-                break;
-            const int32_t s = t->slot_of[l * E + worst];
-            for (int mx = 0; mx < 3; mx++) {
-                const size_t iw = ((size_t)l * 3 + (size_t)mx) * E + (size_t)worst;
-                const size_t ib = ((size_t)l * 3 + (size_t)mx) * E + (size_t)best;
-                t->dev_host[iw] = NULL;
-                ATH_CHECK(ath_copy(t->d, slot_addr(t, l, s, mx, mb), t->host_tab[ib], mb, ATH_STREAM_H2D));
-                t->dev_host[ib] = slot_addr(t, l, s, mx, mb);
-            }
-            t->on_dev[l * E + worst] = 0;
-            t->on_dev[l * E + best] = 1;
-            t->slot_of[l * E + worst] = -1;
-            t->slot_of[l * E + best] = s;
-            t->in_slot[l * t->slots + s] = best;
-            t->moved++;
+        bool done = false;
+        ATH_CHECK(ath_event_done(t->d, &t->copied[l], &done));
+        if (done) {
+            put_in(t, l);
             changed = true;
         }
-        for (int32_t e = 0; e < E; e++)   /* age the counts: recent choices weigh more */
-            u[e] -= u[e] / 4;
+        busy = busy || !done;
     }
+    const bool due = ++t->passes % t->o.period == 0;
+    for (int32_t l = 0; l < L && due && !busy; l++)
+        if (t->layers[l].host_tab)
+            ATH_CHECK(start_moves(t, l, &changed));
+    for (int64_t i = 0; due && i < L * E; i++)   /* age the counts: recent choices weigh more */
+        t->uses[i] -= t->uses[i] / 4;
     if (!changed)
         return ATH_OK;
-    /* the table after the copies, before the next pass */
-    ATH_CHECK(ath_copy(t->d, t->dev_tab, t->dev_host, (size_t)(t->n_layers * 3 * E) * sizeof(void *),
-                       ATH_STREAM_H2D));
-    return ath_stream_sync(t->d, ATH_STREAM_H2D);
+    /* the table, before the next pass: the experts taken out and put in */
+    return ath_copy(t->d, t->dev_tab, t->dev_host, (size_t)(L * 3 * E) * sizeof(void *), ATH_STREAM_COMPUTE);
 }
 
 void ath_place_close(ath_placement *t)
@@ -375,6 +428,8 @@ void ath_place_close(ath_placement *t)
         return;
     ath_device_sync(t->d);
     ath_moe_ws_free(t->ws);
+    for (int32_t l = 0; t->copied && l < t->n_layers; l++)
+        ath_event_destroy(t->d, &t->copied[l]);
     ath_dev_free(t->d, t->slot_mem);
     ath_dev_free(t->d, t->dev_tab);
     ath_pinned_free(t->d, t->host_mem);

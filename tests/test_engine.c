@@ -505,15 +505,17 @@ static bool moe_run(ath_test *t_, const ath_model *m, int32_t slots, float *logi
  * change between the decoder's steps. On a MoE checkpoint with Q8_0 experts
  * named by ATH_MOE_DIR (tiering places only those). Until step 15 it ran by
  * default on Qwen3.6-35B-A3B's Q8_0 GGUF, removed from the machine on
- * 2026-12-22; no such checkpoint is left, so it is skipped until Qwen4's
- * experts are placed (step 17). The split between CPU and GPU experts keeps
- * its op-level test (test_gpu_ops, gpu_moe_split). */
+ * 2026-12-22. Qwen4-35B-A3B's FP8 checkpoint qualifies (its experts become
+ * Q8_0 on the way): 0 of 12,912,640 logits differ with the moves under way
+ * between steps (2026-12-22, item B; about 5 minutes, so not by default).
+ * The split between CPU and GPU experts keeps its op-level test
+ * (test_gpu_ops, gpu_moe_split). */
 ATH_TEST(engine_moe_placement)
 {
     GPU_OR_SKIP();
     const char *dir = getenv("ATH_MOE_DIR");
     if (!dir || !*dir)
-        ATH_SKIP("set ATH_MOE_DIR to a MoE checkpoint with Q8_0 experts (none on this machine; Qwen4 at step 17)");
+        ATH_SKIP("set ATH_MOE_DIR to a MoE checkpoint with Q8_0 or FP8 experts (models/Qwen4-35B-A3B-FP8)");
     ath_arena a;
     ath_arena_init(&a, 0);
     ath_model m;

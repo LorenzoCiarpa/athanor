@@ -303,6 +303,7 @@ static ath_status bind_ple(binder *b, int32_t index, ath_qwen4_ple *p, ath_arena
     const int64_t H = (int64_t)c->hc * c->hidden, h = c->hidden, d = c->ple_dim, dh = d / heads;
     int64_t total;
     p->layer = l;
+    p->ckpt = &b->m->ckpt;
     ngram_constants(c, index, p, &total);
     const int64_t padded = (total + c->ngram_divisor - 1) / c->ngram_divisor * c->ngram_divisor;
     if (padded % c->ngram_parts) {

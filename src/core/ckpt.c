@@ -124,6 +124,16 @@ const ath_ckpt_tensor *ath_ckpt_find(const ath_ckpt *c, const char *name)
     return NULL;
 }
 
+void ath_ckpt_prefetch(const ath_ckpt *c, const void *p, size_t n)
+{
+    if (!c)
+        return;
+    if (c->format == ATH_CKPT_GGUF)
+        ath_file_prefetch(&c->gguf.file, p, n);
+    else
+        ath_safetensors_prefetch(&c->st, p, n);
+}
+
 void ath_ckpt_close(ath_ckpt *c)
 {
     if (c->format == ATH_CKPT_GGUF)

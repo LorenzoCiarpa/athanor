@@ -235,6 +235,10 @@ ath_status ath_moe_experts_cpu(const ath_tensor *x, const ath_tensor *ids, const
             if (!ex->on_dev[e])
                 it[n++] = (item){t, c, e};
         }
+    if (ex->stats) {
+        ex->stats[0] += (uint64_t)(T * k);
+        ex->stats[1] += (uint64_t)n;
+    }
     if (n == 0)
         goto done;
 

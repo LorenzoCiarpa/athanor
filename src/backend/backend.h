@@ -149,6 +149,9 @@ ath_status ath_event_record(const ath_device *d, ath_event *e, ath_stream s);
 ath_status ath_stream_wait(const ath_device *d, ath_stream s, const ath_event *e);
 /* Wait on the host for the work before event e. */
 ath_status ath_event_sync(const ath_device *d, const ath_event *e);
+/* Whether the work before event e has finished, without waiting
+ * (2026-12-22: the tier's moves, src/infer/tier.c). */
+ath_status ath_event_done(const ath_device *d, const ath_event *e, bool *done);
 
 /* ---- host work in a stream (step 12) ---------------------------------------
  * Run fn(ctx) on a thread of the runtime when the work queued on stream s

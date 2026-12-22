@@ -379,6 +379,18 @@ ath_status ath_event_sync(const ath_device *d, const ath_event *e)
     return ATH_OK;
 }
 
+ath_status ath_event_done(const ath_device *d, const ath_event *e, bool *done)
+{
+    if (!e || !e->handle || !done)
+        return ATH_ERR_INVALID_ARG;
+    ATH_CHECK(ath_gpu_use(d));
+    const cudaError_t r = cudaEventQuery((cudaEvent_t)e->handle);
+    if (r != cudaSuccess && r != cudaErrorNotReady)
+        ATH_GPU_CHECK(r);
+    *done = r == cudaSuccess;
+    return ATH_OK;
+}
+
 ath_status ath_event_elapsed(const ath_device *d, const ath_event *start, const ath_event *end, float *ms)
 {
     if (!start || !end || !ms || !start->handle || !end->handle || !start->timing || !end->timing)

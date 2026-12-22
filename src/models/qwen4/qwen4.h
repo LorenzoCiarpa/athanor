@@ -93,6 +93,7 @@ typedef struct {
 typedef struct {
     int32_t           layer;
     const ath_param **shards;          /* [ngram_parts], rows of ple_dim / heads */
+    const ath_ckpt   *ckpt;            /* the shards' files, for the rows' prefetch */
     int64_t           shard_rows;      /* rows per shard                         */
     const ath_param  *table_scale;     /* FP8: the tables' scale; NULL in bf16   */
     int64_t           mult[8];         /* [ngram]                                */

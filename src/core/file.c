@@ -97,6 +97,18 @@ ath_status ath_file_pread(const ath_file *f, void *dst, size_t n, uint64_t off)
     return ATH_OK;
 }
 
+void ath_file_prefetch(const ath_file *f, const void *p, size_t n)
+{
+    if (!f || !f->data || !p || !n)
+        return;
+    const uintptr_t lo = (uintptr_t)f->data, hi = lo + f->size, b = (uintptr_t)p, e = b + n;
+    if (b < lo || e > hi || e < b)
+        return;
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t b2 = b / page * page, e2 = (e + page - 1) / page * page;
+    madvise((void *)b2, e2 - b2, MADV_WILLNEED);
+}
+
 void ath_file_close(ath_file *f)
 {
     if (f->data)

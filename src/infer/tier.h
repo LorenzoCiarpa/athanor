@@ -16,6 +16,15 @@
  * memory that the kernels read and the host flags the CPU reads; no pass
  * is running then, so a captured decode step simply sees the new places.
  *
+ * Since 2026-12-22 (PLAN §12, item B) the device never waits for a move. A
+ * move takes the least used expert out of its slot at once (the CPU
+ * computes it from then on), copies the new one into the slot on the copy
+ * stream while the passes go on, and puts it in at the first update after
+ * its layer's copies have finished. The counts are the decoder's only: a
+ * prompt's choices (counted on the device beside the sort of a streamed
+ * pass, then added in, 2026-12-22) made the slots worse, as prompts choose
+ * other experts than the tokens decoded after them (docs/STATUS.md).
+ *
  * Only Q8_0 experts are split between the GPU and the CPU: their two paths
  * share one arithmetic order (src/ops/q8_0.h). Experts in another dtype
  * must all fit in device memory (ATH_ERR_UNSUPPORTED otherwise).
@@ -66,6 +75,8 @@ typedef struct {
     void             *dev_tab;                      /* device [n_layers][3 n]                */
     uint8_t          *on_dev;                       /* [n_layers][n]                         */
     uint32_t         *uses;                         /* [n_layers][n]                         */
+    ath_event        *copied;                       /* [n_layers]: a layer's moves copied     */
+    uint8_t          *moving;                       /* [n_layers]: its moves wait for copied  */
     int32_t          *slot_of;                      /* [n_layers][n]: slot or -1             */
     int32_t          *in_slot;                      /* [n_layers][slots]: expert or -1       */
     void             *slot_mem;                     /* device: [n_layers][slots] experts     */
@@ -76,6 +87,9 @@ typedef struct {
     ath_moe_ws       *ws;
     int64_t           passes;                       /* updates seen, for the period          */
     uint64_t          moved;                        /* experts moved into slots so far       */
+    uint64_t          stats[2];                     /* choices the CPU's share saw, and those
+                                                     * it computed, over every layer (the
+                                                     * experts' stats)                       */
 } ath_placement;
 
 /* Place the routed experts of m on device d: every expert read into host
@@ -86,9 +100,11 @@ typedef struct {
 ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device *d, const ath_place_opts *opts,
                          ath_arena *a);
 
-/* Between passes, with no work of a pass left on the device: every
- * opts->period calls, move the most chosen experts of each layer into its
- * slots, at most opts->moves per layer, and age the counts. */
+/* Between passes, with no work of a pass left on the device: put in the
+ * experts whose copies have finished; then, every opts->period calls, and
+ * when no move is still copying, start moving the most chosen experts of
+ * each layer into its slots (at most opts->moves per layer); and age the
+ * counts. */
 ath_status ath_place_update(ath_placement *t);
 
 /* Wait for the device, free the slots, the host copies and the threads. */
