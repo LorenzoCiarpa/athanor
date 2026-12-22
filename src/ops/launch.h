@@ -97,7 +97,7 @@ ath_status ath_ix_compress_launch(const ath_device *d, const ath_tensor *keys, c
                                   const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, const float *freq,
                                   int32_t rope_off, ath_tensor *comp);
 /* ath_index_select_gpu over queries [t0, t0 + n): scores [n, groups] floats. */
-ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *w, const ath_tensor *comp,
                                    const ath_tensor *pos, int64_t ratio, int64_t budget, int64_t t0, int64_t n,
                                    float *scores, ath_tensor *idx, ath_tensor *last);
 ath_status ath_attn_idx_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
@@ -105,6 +105,15 @@ ath_status ath_attn_idx_launch(const ath_device *d, const ath_tensor *q, const a
                                ath_tensor *out);
 ath_status ath_hc_launch(const ath_device *d, ath_hc_kind kind, const ath_tensor *a, const ath_tensor *b,
                          const ath_tensor *c, int64_t groups, ath_tensor *out);
+/* Mistral 5's small ops (wide.cu, step 19). */
+ath_status ath_e4m3_quant_launch(const ath_device *d, const ath_tensor *x, int64_t block, ath_tensor *out);
+ath_status ath_wide_read_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, ath_tensor *out);
+ath_status ath_wide_write_launch(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
+                          const ath_tensor *retention, float max_forget, ath_tensor *x);
+ath_status ath_layernorm_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w, const ath_tensor *b, float eps,
+                         ath_tensor *out);
+ath_status ath_moe_route_sigmoid_launch(const ath_device *d, const ath_tensor *logits, const ath_tensor *bias, float scale,
+                                 ath_tensor *ids, ath_tensor *w);
 ath_status ath_gdn_gates_launch(const ath_device *d, const ath_tensor *a, const ath_tensor *b,
                                 const ath_tensor *a_log, bool a_given, const ath_tensor *dt_bias, ath_tensor *g,
                                 ath_tensor *beta);
@@ -115,7 +124,7 @@ ath_status ath_gdn_launch(const ath_device *d, const ath_tensor *q, const ath_te
  * on d, the bytes of device memory it needs as work, and the launch. */
 bool       ath_gdn_chunk_fits(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                               const ath_tensor *g);
-size_t     ath_gdn_chunk_bytes(const ath_device *d, const ath_tensor *q, const ath_tensor *v);
+size_t     ath_gdn_chunk_bytes(const ath_device *d, int64_t steps, int64_t dk, int64_t nv, int64_t dv);
 ath_status ath_gdn_chunk_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                                 const ath_tensor *g, const ath_tensor *beta, float q_scale, float l2_eps, bool tiled,
                                 ath_tensor *state, void *work, ath_tensor *out);

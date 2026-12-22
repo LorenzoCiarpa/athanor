@@ -1445,15 +1445,15 @@ typedef struct {
 } gdn_in;
 
 /* q and k as the forward pass gives them, not normalized (the op does it,
- * step 10), in the dtype of v. */
-static gdn_in gdn_inputs(gpu *g, ath_dtype vdt, int64_t T, int64_t nk, int64_t dk, int64_t nv, int64_t dv)
+ * step 10), in the dtype of v; J updates per token (step 19). */
+static gdn_in gdn_inputs(gpu *g, ath_dtype vdt, int64_t T, int64_t J, int64_t nk, int64_t dk, int64_t nv, int64_t dv)
 {
     gdn_in in;
     in.q = rand_t(g, vdt, -1, 1, SHAPE(T, nk, dk));
-    in.k = rand_t(g, vdt, -1, 1, SHAPE(T, nk, dk));
-    in.v = rand_t(g, vdt, -1, 1, SHAPE(T, nv, dv));
+    in.k = rand_t(g, vdt, -1, 1, SHAPE(T, nk * J, dk));
+    in.v = rand_t(g, vdt, -1, 1, SHAPE(T, nv * J, dv));
     in.g = rand_t(g, ATH_DTYPE_F32, -2, 0, SHAPE(T, nv));
-    in.beta = rand_t(g, vdt, 0, 1, SHAPE(T, nv));
+    in.beta = rand_t(g, vdt, 0, 1, SHAPE(T, nv * J));
     in.state = rand_t(g, ATH_DTYPE_F32, -0.5f, 0.5f, SHAPE(nv, dk, dv));
     return in;
 }
@@ -1462,16 +1462,16 @@ ATH_TEST(gpu_gdn)
 {
     gpu g;
     GPU_OR_SKIP(g);
-    static const struct { int64_t T, nk, dk, nv, dv; } shapes[] = {
-        {6, 2, 128, 4, 128},    /* the 0.8B head dims, two value heads per key head */
-        {1, 16, 128, 16, 128},  /* one decoded token, the 0.8B head counts */
-        {40, 1, 100, 3, 100},   /* dims that are not multiples of a warp or of a block */
+    static const struct { int64_t T, J, nk, dk, nv, dv; } shapes[] = {
+        {6, 1, 2, 128, 4, 128},    /* the 0.8B head dims, two value heads per key head */
+        {1, 1, 16, 128, 16, 128},  /* one decoded token, the 0.8B head counts */
+        {40, 1, 1, 100, 3, 100},   /* dims that are not multiples of a warp or of a block */
     };
     const ath_dtype dts[] = {ATH_DTYPE_F32, ATH_DTYPE_BF16};
     for (size_t s = 0; s < ATH_ARRAY_LEN(shapes); s++)
         for (int c = 0; c < 2; c++) {
-            const int64_t T = shapes[s].T, nk = shapes[s].nk, dk = shapes[s].dk, nv = shapes[s].nv, dv = shapes[s].dv;
-            gdn_in in = gdn_inputs(&g, dts[c], T, nk, dk, nv, dv);
+            const int64_t T = shapes[s].T, J = shapes[s].J, nk = shapes[s].nk, dk = shapes[s].dk, nv = shapes[s].nv, dv = shapes[s].dv;
+            gdn_in in = gdn_inputs(&g, dts[c], T, J, nk, dk, nv, dv);
             ath_tensor want = host(&g, dts[c], SHAPE(T, nv, dv));
             ath_tensor qd = up(&g, &in.q), kd = up(&g, &in.k), vd = up(&g, &in.v), gd = up(&g, &in.g);
             ath_tensor bd = up(&g, &in.beta), sd = up(&g, &in.state), out = up(&g, &want);
@@ -1479,7 +1479,7 @@ ATH_TEST(gpu_gdn)
             ATH_REQUIRE_OK(ath_gdn_ref(&in.q, &in.k, &in.v, &in.g, &in.beta, q_scale, 1e-6f, false, &in.state, &want));
             ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &qd, &kd, &vd, &gd, &bd, q_scale, 1e-6f, false, &sd, NULL, &out));
             char what[96];
-            snprintf(what, sizeof what, "gdn T %lld heads %lld/%lld dims %lld/%lld, %s", (long long)T, (long long)nk,
+            snprintf(what, sizeof what, "gdn T %lld x %lld heads %lld/%lld dims %lld/%lld, %s", (long long)T, (long long)J, (long long)nk,
                      (long long)nv, (long long)dk, (long long)dv, dt_name(dts[c]));
             EXPECT_CLOSE(g, what, out, want, 1e-5, 1);
             snprintf(what, sizeof what, "gdn state T %lld dims %lld/%lld, %s", (long long)T, (long long)dk,
@@ -1488,25 +1488,27 @@ ATH_TEST(gpu_gdn)
         }
 
     /* 12 tokens at once = 5 + 1 + 6, outputs and state bit for bit */
-    gdn_in in = gdn_inputs(&g, ATH_DTYPE_BF16, 12, 2, 128, 4, 128);
-    ath_tensor o = host(&g, ATH_DTYPE_BF16, SHAPE(12, 4, 128));
-    ath_tensor qd = up(&g, &in.q), kd = up(&g, &in.k), vd = up(&g, &in.v), gd = up(&g, &in.g), bd = up(&g, &in.beta);
-    ath_tensor s_all = up(&g, &in.state), s_parts = up(&g, &in.state), o_all = up(&g, &o), o_parts = up(&g, &o);
-    ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &qd, &kd, &vd, &gd, &bd, 0.088f, 1e-6f, false, &s_all, NULL, &o_all));
-    const int64_t cuts[] = {0, 5, 6, 12};
-    for (int p = 0; p < 3; p++) {
-        const int64_t t0 = cuts[p], n = cuts[p + 1] - cuts[p];
-        ath_tensor a[6];
-        ATH_REQUIRE_OK(ath_tensor_slice(&qd, 0, t0, n, &a[0]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&kd, 0, t0, n, &a[1]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&vd, 0, t0, n, &a[2]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&gd, 0, t0, n, &a[3]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&bd, 0, t0, n, &a[4]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&o_parts, 0, t0, n, &a[5]));
-        ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &a[0], &a[1], &a[2], &a[3], &a[4], 0.088f, 1e-6f, false, &s_parts, NULL, &a[5]));
+    for (int64_t J = 1; J <= 3; J += 2) {
+        gdn_in in = gdn_inputs(&g, ATH_DTYPE_BF16, 12, J, 2, 128, 4, 128);
+        ath_tensor o = host(&g, ATH_DTYPE_BF16, SHAPE(12, 4, 128));
+        ath_tensor qd = up(&g, &in.q), kd = up(&g, &in.k), vd = up(&g, &in.v), gd = up(&g, &in.g), bd = up(&g, &in.beta);
+        ath_tensor s_all = up(&g, &in.state), s_parts = up(&g, &in.state), o_all = up(&g, &o), o_parts = up(&g, &o);
+        ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &qd, &kd, &vd, &gd, &bd, 0.088f, 1e-6f, false, &s_all, NULL, &o_all));
+        const int64_t cuts[] = {0, 5, 6, 12};
+        for (int p = 0; p < 3; p++) {
+            const int64_t t0 = cuts[p], n = cuts[p + 1] - cuts[p];
+            ath_tensor a[6];
+            ATH_REQUIRE_OK(ath_tensor_slice(&qd, 0, t0, n, &a[0]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&kd, 0, t0, n, &a[1]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&vd, 0, t0, n, &a[2]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&gd, 0, t0, n, &a[3]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&bd, 0, t0, n, &a[4]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&o_parts, 0, t0, n, &a[5]));
+            ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &a[0], &a[1], &a[2], &a[3], &a[4], 0.088f, 1e-6f, false, &s_parts, NULL, &a[5]));
+        }
+        ATH_EXPECT(same_bits(&g, &o_all, &o_parts));
+        ATH_EXPECT(same_bits(&g, &s_all, &s_parts));
     }
-    ATH_EXPECT(same_bits(&g, &o_all, &o_parts));
-    ATH_EXPECT(same_bits(&g, &s_all, &s_parts));
     gpu_close(&g);
 }
 
@@ -1517,18 +1519,20 @@ ATH_TEST(gpu_gdn_chunk)
 {
     gpu g;
     GPU_OR_SKIP(g);
-    static const struct { int64_t T, nk, dk, nv, dv; } shapes[] = {
-        {64, 2, 128, 4, 128},     /* one chunk, two value heads per key head */
-        {200, 16, 128, 16, 128},  /* the 0.8B head counts, a partial last chunk */
-        {2100, 2, 128, 4, 128},   /* more than one round of chunks */
-        {100, 1, 100, 3, 100},    /* dims that are not multiples of 32 */
-        {70, 1, 64, 2, 96},       /* dk and dv apart */
+    static const struct { int64_t T, J, nk, dk, nv, dv; } shapes[] = {
+        {64, 1, 2, 128, 4, 128},     /* one chunk, two value heads per key head */
+        {200, 1, 16, 128, 16, 128},  /* the 0.8B head counts, a partial last chunk */
+        {2100, 1, 2, 128, 4, 128},   /* more than one round of chunks */
+        {100, 1, 1, 100, 3, 100},    /* dims that are not multiples of 32 */
+        {70, 1, 1, 64, 2, 96},       /* dk and dv apart */
+        {300, 3, 24, 128, 24, 64},   /* Gated DeltaProduct (step 19), chunks that split a token */
+        {1000, 3, 2, 128, 4, 64},
     };
     const ath_dtype dts[] = {ATH_DTYPE_F32, ATH_DTYPE_BF16};
     for (size_t s = 0; s < ATH_ARRAY_LEN(shapes); s++)
         for (int c = 0; c < 2; c++) {
-            const int64_t T = shapes[s].T, nk = shapes[s].nk, dk = shapes[s].dk, nv = shapes[s].nv, dv = shapes[s].dv;
-            gdn_in in = gdn_inputs(&g, dts[c], T, nk, dk, nv, dv);
+            const int64_t T = shapes[s].T, J = shapes[s].J, nk = shapes[s].nk, dk = shapes[s].dk, nv = shapes[s].nv, dv = shapes[s].dv;
+            gdn_in in = gdn_inputs(&g, dts[c], T, J, nk, dk, nv, dv);
             ath_tensor want = host(&g, dts[c], SHAPE(T, nv, dv));
             ath_tensor qd = up(&g, &in.q), kd = up(&g, &in.k), vd = up(&g, &in.v), gd = up(&g, &in.g);
             ath_tensor bd = up(&g, &in.beta), sd = up(&g, &in.state), out = up(&g, &want);
@@ -1536,8 +1540,8 @@ ATH_TEST(gpu_gdn_chunk)
             ATH_REQUIRE_OK(ath_gdn_ref(&in.q, &in.k, &in.v, &in.g, &in.beta, q_scale, 1e-6f, false, &in.state, &want));
             ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &qd, &kd, &vd, &gd, &bd, q_scale, 1e-6f, false, &sd, &g.dev, &out));
             char what[96];
-            snprintf(what, sizeof what, "gdn chunks T %lld heads %lld/%lld dims %lld/%lld, %s", (long long)T,
-                     (long long)nk, (long long)nv, (long long)dk, (long long)dv, dt_name(dts[c]));
+            snprintf(what, sizeof what, "gdn chunks T %lld x %lld heads %lld/%lld dims %lld/%lld, %s", (long long)T,
+                     (long long)J, (long long)nk, (long long)nv, (long long)dk, (long long)dv, dt_name(dts[c]));
             EXPECT_CLOSE(g, what, out, want, 1e-4, 2);
             snprintf(what, sizeof what, "gdn chunks state T %lld dims %lld/%lld, %s", (long long)T, (long long)dk,
                      (long long)dv, dt_name(dts[c]));
@@ -1545,25 +1549,27 @@ ATH_TEST(gpu_gdn_chunk)
         }
 
     /* 256 tokens at once = 128 + 64 + 64: pieces of whole chunks, bit for bit */
-    gdn_in in = gdn_inputs(&g, ATH_DTYPE_BF16, 256, 2, 128, 4, 128);
-    ath_tensor o = host(&g, ATH_DTYPE_BF16, SHAPE(256, 4, 128));
-    ath_tensor qd = up(&g, &in.q), kd = up(&g, &in.k), vd = up(&g, &in.v), gd = up(&g, &in.g), bd = up(&g, &in.beta);
-    ath_tensor s_all = up(&g, &in.state), s_parts = up(&g, &in.state), o_all = up(&g, &o), o_parts = up(&g, &o);
-    ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &qd, &kd, &vd, &gd, &bd, 0.088f, 1e-6f, false, &s_all, &g.dev, &o_all));
-    const int64_t cuts[] = {0, 128, 192, 256};
-    for (int p = 0; p < 3; p++) {
-        const int64_t t0 = cuts[p], n = cuts[p + 1] - cuts[p];
-        ath_tensor a[6];
-        ATH_REQUIRE_OK(ath_tensor_slice(&qd, 0, t0, n, &a[0]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&kd, 0, t0, n, &a[1]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&vd, 0, t0, n, &a[2]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&gd, 0, t0, n, &a[3]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&bd, 0, t0, n, &a[4]));
-        ATH_REQUIRE_OK(ath_tensor_slice(&o_parts, 0, t0, n, &a[5]));
-        ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &a[0], &a[1], &a[2], &a[3], &a[4], 0.088f, 1e-6f, false, &s_parts, &g.dev, &a[5]));
+    for (int64_t J = 1; J <= 3; J += 2) {
+        gdn_in in = gdn_inputs(&g, ATH_DTYPE_BF16, 256, J, 2, 128, 4, 128);
+        ath_tensor o = host(&g, ATH_DTYPE_BF16, SHAPE(256, 4, 128));
+        ath_tensor qd = up(&g, &in.q), kd = up(&g, &in.k), vd = up(&g, &in.v), gd = up(&g, &in.g), bd = up(&g, &in.beta);
+        ath_tensor s_all = up(&g, &in.state), s_parts = up(&g, &in.state), o_all = up(&g, &o), o_parts = up(&g, &o);
+        ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &qd, &kd, &vd, &gd, &bd, 0.088f, 1e-6f, false, &s_all, &g.dev, &o_all));
+        const int64_t cuts[] = {0, 128, 192, 256};
+        for (int p = 0; p < 3; p++) {
+            const int64_t t0 = cuts[p], n = cuts[p + 1] - cuts[p];
+            ath_tensor a[6];
+            ATH_REQUIRE_OK(ath_tensor_slice(&qd, 0, t0, n, &a[0]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&kd, 0, t0, n, &a[1]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&vd, 0, t0, n, &a[2]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&gd, 0, t0, n, &a[3]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&bd, 0, t0, n, &a[4]));
+            ATH_REQUIRE_OK(ath_tensor_slice(&o_parts, 0, t0, n, &a[5]));
+            ATH_EXPECT_OK(ath_gdn_gpu(&g.d, &a[0], &a[1], &a[2], &a[3], &a[4], 0.088f, 1e-6f, false, &s_parts, &g.dev, &a[5]));
+        }
+        ATH_EXPECT(same_bits(&g, &o_all, &o_parts));
+        ATH_EXPECT(same_bits(&g, &s_all, &s_parts));
     }
-    ATH_EXPECT(same_bits(&g, &o_all, &o_parts));
-    ATH_EXPECT(same_bits(&g, &s_all, &s_parts));
     gpu_close(&g);
 }
 
@@ -1603,10 +1609,10 @@ ATH_TEST(gpu_qwen4_ops)
             }
         }
         {   /* the activations */
-            static const ath_act acts[] = {ATH_ACT_NONE, ATH_ACT_SILU, ATH_ACT_SIGMOID};
+            static const ath_act acts[] = {ATH_ACT_NONE, ATH_ACT_SILU, ATH_ACT_SIGMOID, ATH_ACT_RELU2};
             ath_tensor x = rand_t(&g, in, -8, 8, SHAPE(3, 1001)), want = host(&g, ot, SHAPE(3, 1001));
             ath_tensor xd = up(&g, &x), out = up(&g, &want);
-            for (int a = 0; a < 3; a++) {
+            for (int a = 0; a < 4; a++) {
                 ATH_REQUIRE_OK(ath_act_scaled_ref(&x, acts[a], 0.25f, 2.0f, &want));
                 ATH_EXPECT_OK(ath_act_scaled_gpu(&g.d, &xd, acts[a], 0.25f, 2.0f, &out));
                 snprintf(what, sizeof what, "act %d, %s in", (int)acts[a], dt_name(in));
@@ -1682,22 +1688,23 @@ ATH_TEST(gpu_qwen4_ops)
  * the reference, split-K with the bits of the rows. The tiny shapes, then
  * Qwen4-35B-A3B's. */
 static void sparse_case(ath_test *t_, gpu *g, ath_dtype dt, int64_t R, int64_t GB, int64_t groups, int64_t H,
-                        int64_t D, int64_t nh, int64_t nkv, int64_t hd, int64_t T, const int32_t *p)
+                        int64_t D, int64_t nh, int64_t nkv, int64_t hd, int64_t T, const int32_t *p, bool weighted)
 {
     const int64_t S = groups * R, rs = GB * R + R - 1;
     ath_tensor q = rand_t(g, dt, -1, 1, SHAPE(T, H, D)), comp = rand_t(g, dt, -1, 1, SHAPE(groups, D));
     for (int64_t r = 3; r < groups; r += 7)   /* ties: some keys repeat an earlier one */
         memcpy((char *)comp.data + (size_t)(r * D) * ath_dtype_size(dt),
                (char *)comp.data + (size_t)((r / 3) * D) * ath_dtype_size(dt), (size_t)D * ath_dtype_size(dt));
+    ath_tensor w = rand_t(g, dt, -1, 1, SHAPE(T, H)), wd = up(g, &w);   /* the heads' weights (step 19) */
     ath_tensor pos = host(g, ATH_DTYPE_I32, SHAPE(T)), idx = host(g, ATH_DTYPE_I32, SHAPE(T, rs));
     ath_tensor last = host(g, ATH_DTYPE_I32, SHAPE(T));
     memcpy(pos.data, p, (size_t)T * sizeof *p);
     memset(idx.data, 0, ath_tensor_nbytes(&idx));
     ath_arena ha;
     ath_arena_init(&ha, 0);
-    ATH_REQUIRE_OK(ath_index_select_ref(&q, &comp, &pos, R, GB, &ha, &idx, &last));
+    ATH_REQUIRE_OK(ath_index_select_ref(&q, weighted ? &w : NULL, &comp, &pos, R, GB, &ha, &idx, &last));
     ath_tensor qd = up(g, &q), cd = up(g, &comp), pd = up(g, &pos), id = up(g, &idx), ld = up(g, &last);
-    ATH_EXPECT_OK(ath_index_select_gpu(&g->d, &qd, &cd, &pd, R, GB, &g->dev, &id, &ld));
+    ATH_EXPECT_OK(ath_index_select_gpu(&g->d, &qd, weighted ? &wd : NULL, &cd, &pd, R, GB, &g->dev, &id, &ld));
     ath_tensor gi = down(g, &id), gl = down(g, &ld);
     int same = 0, sparse = 0;
     for (int64_t t = 0; t < T; t++) {
@@ -1736,14 +1743,80 @@ ATH_TEST(gpu_sparse_attn)
     static const int32_t big[] = {2050, 2051, 3000, 4095};
     for (int c = 0; c < 2; c++) {
         const ath_dtype dt = c ? ATH_DTYPE_BF16 : ATH_DTYPE_F32;
-        sparse_case(t_, &g, dt, 2, 2, 32, 2, 8, 2, 1, 8, 10, tiny);               /* the tiny model's shapes */
-        sparse_case(t_, &g, dt, 4, 16, 1024, 4, 128, 8, 2, 64, 40, prompt);     /* a prompt past the budget */
-        sparse_case(t_, &g, dt, 4, 512, 1024, 4, 128, 16, 2, 256, 4, big);      /* Qwen4-35B-A3B, decode */
+        sparse_case(t_, &g, dt, 2, 2, 32, 2, 8, 2, 1, 8, 10, tiny, c);               /* the tiny model's shapes */
+        sparse_case(t_, &g, dt, 4, 16, 1024, 4, 128, 8, 2, 64, 40, prompt, false);     /* a prompt past the budget */
+        sparse_case(t_, &g, dt, 4, 512, 1024, 4, 128, 16, 2, 256, 4, big, false);      /* Qwen4-35B-A3B, decode */
+        sparse_case(t_, &g, dt, 1, 8, 64, 4, 128, 2, 1, 256, 10, tiny, true);     /* Mistral 5: positions, not groups */
+        sparse_case(t_, &g, dt, 1, 2048, 4096, 4, 128, 16, 1, 256, 4, big, true);
+    }
+    gpu_close(&g);
+}
+
+/* The small ops of Mistral 5's blocks (step 19): the quantization with the
+ * reference's bits, the router with its choices, the others in tolerance. */
+ATH_TEST(gpu_wide_ops)
+{
+    gpu g;
+    GPU_OR_SKIP(g);
+    char what[96];
+    static const int64_t dims[] = {128, 3072};
+    for (int c = 0; c < 2; c++)
+        for (int k = 0; k < 2; k++) {
+            const ath_dtype dt = c ? ATH_DTYPE_BF16 : ATH_DTYPE_F32;
+            const int64_t D = dims[k], T = 21, S = 3;
+            for (int64_t block = 32; block <= 128; block *= 2) {
+                ath_tensor x = rand_t(&g, dt, -1, 1, SHAPE(T, D)), want = host(&g, dt, SHAPE(T, D));
+                for (int64_t i = 0; i < T * D; i++) {        /* blocks of very different sizes, one of zeros */
+                    const float v = ath_load_f32(x.data, dt, i);
+                    ath_store_f32(x.data, dt, i, i / block == 1 ? 0 : ldexpf(v * v * v, (int)(i / block % 23) - 12));
+                }
+                ath_tensor xd = up(&g, &x), out = up(&g, &want);
+                ATH_REQUIRE_OK(ath_e4m3_quant_ref(&x, block, &want));
+                ATH_EXPECT_OK(ath_e4m3_quant_gpu(&g.d, &xd, block, &out));
+                ath_tensor wd = up(&g, &want);
+                ATH_EXPECT(same_bits(&g, &out, &wd));
+            }
+            ath_tensor x = rand_t(&g, dt, -2, 2, SHAPE(T, S * D)), l = rand_t(&g, ATH_DTYPE_BF16, -3, 3, SHAPE(S));
+            ath_tensor r = rand_t(&g, ATH_DTYPE_BF16, -3, 3, SHAPE(S)), u = rand_t(&g, dt, -1, 1, SHAPE(T, D));
+            ath_tensor v = rand_t(&g, dt, -1, 1, SHAPE(T, D)), h = host(&g, dt, SHAPE(T, D));
+            ath_tensor xd = up(&g, &x), l_ = up(&g, &l), rd = up(&g, &r), ud = up(&g, &u), vd = up(&g, &v);
+            ath_tensor hd = up(&g, &h);
+            ATH_REQUIRE_OK(ath_wide_read_ref(&x, &l, &h));
+            ATH_EXPECT_OK(ath_wide_read_gpu(&g.d, &xd, &l_, &hd));
+            snprintf(what, sizeof what, "wide_read %lld, %s", (long long)D, dt_name(dt));
+            EXPECT_CLOSE(g, what, hd, h, 1e-6, 1);
+            for (int two = 0; two < 2; two++) {
+                ATH_REQUIRE_OK(ath_wide_write_ref(&u, two ? &v : NULL, &l, &r, 0.1f, &x));
+                ATH_EXPECT_OK(ath_wide_write_gpu(&g.d, &ud, two ? &vd : NULL, &l_, &rd, 0.1f, &xd));
+                snprintf(what, sizeof what, "wide_write %lld, %s", (long long)D, dt_name(dt));
+                EXPECT_CLOSE(g, what, xd, x, 1e-6, 2);     /* two writes: the first one's ulp is carried */
+            }
+            ath_tensor w = rand_t(&g, ATH_DTYPE_BF16, 0.5f, 1.5f, SHAPE(D)), b = rand_t(&g, ATH_DTYPE_BF16, -1, 1, SHAPE(D));
+            ath_tensor wd = up(&g, &w), bd = up(&g, &b);
+            ATH_REQUIRE_OK(ath_layernorm_ref(&u, &w, &b, 1e-6f, &h));
+            ATH_EXPECT_OK(ath_layernorm_gpu(&g.d, &ud, &wd, &bd, 1e-6f, &hd));
+            snprintf(what, sizeof what, "layernorm %lld, %s", (long long)D, dt_name(dt));
+            EXPECT_CLOSE(g, what, hd, h, 4e-6, 1);
+        }
+    static const struct { int64_t T, n, k; } rt[] = {{40, 512, 10}, {5, 16, 3}, {3, 1000, 10}};
+    for (size_t i = 0; i < ATH_ARRAY_LEN(rt); i++) {
+        ath_tensor lg = rand_t(&g, ATH_DTYPE_BF16, -6, 1, SHAPE(rt[i].T, rt[i].n));   /* bf16: ties happen */
+        ath_tensor b = rand_t(&g, ATH_DTYPE_F32, -0.05f, 0.05f, SHAPE(rt[i].n));
+        for (int64_t e = 0; e < rt[i].n; e += 2)
+            ((float *)b.data)[e] = 0.0f;
+        ath_tensor ids = host(&g, ATH_DTYPE_I32, SHAPE(rt[i].T, rt[i].k)), w = host(&g, ATH_DTYPE_F32, SHAPE(rt[i].T, rt[i].k));
+        ath_tensor ld = up(&g, &lg), bd = up(&g, &b), id = up(&g, &ids), wd = up(&g, &w);
+        ATH_REQUIRE_OK(ath_moe_route_sigmoid_ref(&lg, &b, 3.16f, &ids, &w));
+        ATH_EXPECT_OK(ath_moe_route_sigmoid_gpu(&g.d, &ld, &bd, 3.16f, &id, &wd));
+        ath_tensor iw = up(&g, &ids);
+        ATH_EXPECT(same_bits(&g, &id, &iw));
+        EXPECT_CLOSE(g, "route_sigmoid weights", wd, w, 1e-6, 0);
     }
     gpu_close(&g);
 }
 
 static const ath_test_case tests[] = {
+    ATH_TEST_ENTRY(gpu_wide_ops),
     ATH_TEST_ENTRY(gpu_argument_checks), ATH_TEST_ENTRY(gpu_embed),       ATH_TEST_ENTRY(gpu_matmul),      ATH_TEST_ENTRY(gpu_gemv), ATH_TEST_ENTRY(gpu_matmul_q8_0), ATH_TEST_ENTRY(gpu_matmul_q8_0_mma), ATH_TEST_ENTRY(gpu_moe), ATH_TEST_ENTRY(gpu_moe_split), ATH_TEST_ENTRY(gpu_matmul_n), ATH_TEST_ENTRY(gpu_matmul_swiglu), ATH_TEST_ENTRY(gpu_scatter_rows), ATH_TEST_ENTRY(gpu_sample), ATH_TEST_ENTRY(gpu_presence), ATH_TEST_ENTRY(gpu_kv_q8), ATH_TEST_ENTRY(gpu_attn_long),
     ATH_TEST_ENTRY(gpu_norms),           ATH_TEST_ENTRY(gpu_add_rmsnorm),           ATH_TEST_ENTRY(gpu_rope),        ATH_TEST_ENTRY(gpu_elementwise),
     ATH_TEST_ENTRY(gpu_attn),            ATH_TEST_ENTRY(gpu_attn_mma),    ATH_TEST_ENTRY(gpu_conv),        ATH_TEST_ENTRY(gpu_gdn_gates),

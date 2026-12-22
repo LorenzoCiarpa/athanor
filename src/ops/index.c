@@ -40,12 +40,18 @@ static float kth_largest(float *v, int64_t n, int64_t k)
     return v[want];
 }
 
-ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t n_groups, int64_t budget,
+ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *w, const ath_tensor *k, int64_t n_groups, int64_t budget,
                               int32_t *out, int64_t *n_out, float *scores)
 {
     static const char op[] = "index_topk";
     ATH_CHECK(ops_float(q, op, "q"));
     ATH_CHECK(ops_float(k, op, "k"));
+    if (w) {
+        ATH_CHECK(ops_float(w, op, "w"));
+        ATH_CHECK(OPS_PLACE(op, OPS_HOST, w));
+        if (w->ndim != 1 || w->shape[0] != q->shape[0])
+            return ops_fail(ATH_ERR_INVALID_ARG, op, "w must be [heads]");
+    }
     if (q->ndim != 2 || k->ndim != 2 || q->shape[1] != k->shape[1] || n_groups < 0 || n_groups > k->shape[0] ||
         budget < 1 || !out || !n_out || !scores)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "q [heads, D], k [groups, D], n_groups ≤ groups, out and scores");
@@ -58,7 +64,8 @@ ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t 
             float d = 0.0f;
             for (int64_t i = 0; i < D; i++)
                 d += ld(q, h * D + i) * ld(k, g * D + i);
-            s += d > 0.0f ? d : 0.0f;
+            const float r = d > 0.0f ? d : 0.0f;
+            s += w ? ld(w, h) * r : r;
         }
         scores[g] = s / root;
     }
@@ -88,7 +95,7 @@ ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t 
 
 static const char sop[] = "index_select";
 
-static ath_status select_args(const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos, int64_t ratio,
+static ath_status select_args(const ath_tensor *q, const ath_tensor *w, const ath_tensor *comp, const ath_tensor *pos, int64_t ratio,
                               int64_t budget, const ath_tensor *idx, const ath_tensor *last, ops_where where)
 {
     ATH_CHECK(ops_float(q, sop, "q"));
@@ -96,6 +103,12 @@ static ath_status select_args(const ath_tensor *q, const ath_tensor *comp, const
     ATH_CHECK(ops_tensor(pos, ATH_DTYPE_I32, sop, "pos"));
     ATH_CHECK(ops_tensor(idx, ATH_DTYPE_I32, sop, "idx"));
     ATH_CHECK(ops_tensor(last, ATH_DTYPE_I32, sop, "last"));
+    if (w) {
+        ATH_CHECK(ops_float(w, sop, "w"));
+        ATH_CHECK(OPS_PLACE(sop, where, w));
+        if (q->ndim != 3 || w->ndim != 2 || w->shape[0] != q->shape[0] || w->shape[1] != q->shape[1])
+            return ops_fail(ATH_ERR_INVALID_ARG, sop, "w must be [T, heads]");
+    }
     if (q->ndim != 3 || comp->ndim != 2 || pos->ndim != 1 || idx->ndim != 2 || last->ndim != 1 || ratio < 1 ||
         budget < 1 || q->shape[2] != comp->shape[1] || pos->shape[0] != q->shape[0] ||
         idx->shape[0] != q->shape[0] || last->shape[0] != q->shape[0] || idx->shape[1] < budget * ratio + ratio - 1)
@@ -111,10 +124,10 @@ static ath_status select_args(const ath_tensor *q, const ath_tensor *comp, const
     return ATH_OK;
 }
 
-ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos, int64_t ratio,
-                                int64_t budget, ath_arena *host, ath_tensor *idx, ath_tensor *last)
+ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *w, const ath_tensor *comp,
+                                const ath_tensor *pos, int64_t ratio, int64_t budget, ath_arena *host, ath_tensor *idx, ath_tensor *last)
 {
-    ATH_CHECK(select_args(q, comp, pos, ratio, budget, idx, last, OPS_HOST));
+    ATH_CHECK(select_args(q, w, comp, pos, ratio, budget, idx, last, OPS_HOST));
     if (!host)
         return ops_fail(ATH_ERR_INVALID_ARG, sop, "no scratch arena");
     const int64_t T = q->shape[0], rs = idx->shape[1];
@@ -125,11 +138,15 @@ ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *comp, con
         float *scores = ath_arena_alloc(host, (size_t)(2 * cg + 1) * sizeof *scores, 64);
         if (!groups || !scores)
             return ATH_ERR_NOMEM;
-        ath_tensor qt, qh;
+        ath_tensor qt, qh, wt, wh;
         ATH_CHECK(ath_tensor_slice(q, 0, t, 1, &qt));
         ATH_CHECK(ath_tensor_init(&qh, q->dtype, 2, (int64_t[]){q->shape[1], q->shape[2]}, qt.data, q->tier));
         int64_t ng = 0;
-        ATH_CHECK(ath_index_topk_ref(&qh, comp, cg, budget, groups, &ng, scores));
+        if (w) {
+            ATH_CHECK(ath_tensor_slice(w, 0, t, 1, &wt));
+            ATH_CHECK(ath_tensor_init(&wh, w->dtype, 1, (int64_t[]){w->shape[1]}, wt.data, w->tier));
+        }
+        ATH_CHECK(ath_index_topk_ref(&qh, w ? &wh : NULL, comp, cg, budget, groups, &ng, scores));
         int32_t *out = (int32_t *)idx->data + t * rs;
         int64_t n = 0;
         for (int64_t g = 0; g < ng; g++)
@@ -143,11 +160,11 @@ ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *comp, con
     return ATH_OK;
 }
 
-ath_status ath_index_select_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
-                                const ath_tensor *pos, int64_t ratio, int64_t budget, ath_dev_arena *scratch,
+ath_status ath_index_select_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *w,
+                                const ath_tensor *comp, const ath_tensor *pos, int64_t ratio, int64_t budget, ath_dev_arena *scratch,
                                 ath_tensor *idx, ath_tensor *last)
 {
-    ATH_CHECK(select_args(q, comp, pos, ratio, budget, idx, last, OPS_GPU));
+    ATH_CHECK(select_args(q, w, comp, pos, ratio, budget, idx, last, OPS_GPU));
     const int64_t T = q->shape[0], groups = comp->shape[0];
     if (q->shape[1] > ATH_IX_MAX_HEADS || q->shape[2] > ATH_IX_MAX_D)
         return ops_fail(ATH_ERR_UNSUPPORTED, sop, "%lld heads of %lld on the GPU: at most %d of %d",
@@ -165,7 +182,7 @@ ath_status ath_index_select_gpu(const ath_device *d, const ath_tensor *q, const 
         return ATH_ERR_NOMEM;
     ath_status st = ATH_OK;
     for (int64_t t0 = 0; t0 < T && st == ATH_OK; t0 += n)
-        st = ath_index_select_launch(d, q, comp, pos, ratio, budget, t0, T - t0 < n ? T - t0 : n, scores, idx, last);
+        st = ath_index_select_launch(d, q, w, comp, pos, ratio, budget, t0, T - t0 < n ? T - t0 : n, scores, idx, last);
     ath_dev_arena_reset(scratch, mark);   /* the next work on the stream comes after the kernels */
     return st;
 }

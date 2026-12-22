@@ -251,7 +251,7 @@ static ath_status sparse_rows(fwd *f, const ath_qwen4_layer *L, const ath_tensor
     /* the keys of each query, then attention over them */
     ATH_CHECK(tmp(f, &idx, ATH_DTYPE_I32, 2, Ts, rs, 0));
     ATH_CHECK(tmp(f, &last, ATH_DTYPE_I32, 1, Ts, 0, 0));
-    ATH_CHECK(ath_index_select(f->dev, &qrot, &comp, &ps, R, GB, f->a, f->da, &idx, &last));
+    ATH_CHECK(ath_index_select(f->dev, &qrot, NULL, &comp, &ps, R, GB, f->a, f->da, &idx, &last));
     ATH_CHECK(ath_tensor_slice(qr, 0, i0, Ts, &qrs));
     ATH_CHECK(ath_tensor_slice(o, 0, i0, Ts, &os));
     return ath_attn_idx(f->dev, &qrs, kc, vc, &idx, &last, scale, f->da, &os);

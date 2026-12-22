@@ -610,24 +610,30 @@ ATH_TEST(qwen4_index_topk)
     int32_t sel[4];
     int64_t ns = 0;
     float isc[8];
-    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 4, 2, sel, &ns, isc));
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, NULL, &ik, 4, 2, sel, &ns, isc));
     ATH_EXPECT(ns == 2 && sel[0] == 1 && sel[1] == 3);
     ATH_EXPECT_NEAR(isc[0], 1.0 / sqrt(2.0), 1e-6);
-    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 4, 3, sel, &ns, isc));
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, NULL, &ik, 4, 3, sel, &ns, isc));
     ATH_EXPECT(ns == 3 && sel[0] == 0 && sel[1] == 1 && sel[2] == 3);
-    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &ik, 2, 3, sel, &ns, isc));   /* fewer groups than the budget: all */
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, NULL, &ik, 2, 3, sel, &ns, isc));   /* fewer groups than the budget: all */
     ATH_EXPECT(ns == 2 && sel[0] == 0 && sel[1] == 1);
     /* ties: the lowest ids among equals */
     ath_tensor tk = F(SHAPE(4, 2), VALS(1, 0, 1, 0, 1, 0, 1, 0));
-    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, &tk, 4, 2, sel, &ns, isc));
+    ATH_REQUIRE_OK(ath_index_topk_ref(&iq, NULL, &tk, 4, 2, sel, &ns, isc));
     ATH_EXPECT(ns == 2 && sel[0] == 0 && sel[1] == 1);
+    /* two heads with weights 1 and −3 (step 19): 1 − 3 · 0, 1 − 3 · 1, 0 − 3 · 2; / √2 */
+    ath_tensor hq = F(SHAPE(2, 2), VALS(1, 0, 0, 1)), hk = F(SHAPE(3, 2), VALS(1, -5, 1, 1, 0, 2));
+    ath_tensor hw = F(SHAPE(2), VALS(1, -3));
+    ATH_REQUIRE_OK(ath_index_topk_ref(&hq, &hw, &hk, 3, 2, sel, &ns, isc));
+    ATH_EXPECT(ns == 2 && sel[0] == 0 && sel[1] == 1);
+    ATH_EXPECT_NEAR(isc[2], -6.0 / sqrt(2.0), 1e-6);
     /* random: against a full sort */
     enum { RG = 300, RB = 37 };
     ath_tensor rq = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){4, 16});
     ath_tensor rk = random_tensor(ATH_DTYPE_BF16, 2, (const int64_t[]){RG, 16});
     int32_t rsel[RB];
     float rsc[2 * RG];
-    ATH_REQUIRE_OK(ath_index_topk_ref(&rq, &rk, RG, RB, rsel, &ns, rsc));
+    ATH_REQUIRE_OK(ath_index_topk_ref(&rq, NULL, &rk, RG, RB, rsel, &ns, rsc));
     ATH_EXPECT_EQ_INT(ns, RB);
     bool ok = true;
     for (int64_t g = 0; g < RG; g++) {   /* a group is chosen iff fewer than RB groups beat it (no ties here) */
@@ -1169,6 +1175,109 @@ ATH_TEST(gdn_heads_and_streaming)
     ATH_EXPECT(same_bits(&S, &S3));
 }
 
+/* Three updates per token (step 19) are three steps of the plain rule of
+ * which only the first decays and only the last is read, bit for bit. */
+ATH_TEST(gdn_several_updates)
+{
+    enum { T = 5, J = 3, NK = 2, NV = 4, DK = 4, DV = 3 };
+    ath_tensor q = random_tensor(ATH_DTYPE_BF16, 3, (int64_t[]){T, NK, DK});
+    ath_tensor k = random_tensor(ATH_DTYPE_BF16, 3, (int64_t[]){T, NK * J, DK});
+    ath_tensor v = random_tensor(ATH_DTYPE_BF16, 3, (int64_t[]){T, NV * J, DV});
+    ath_tensor g = random_tensor(ATH_DTYPE_F32, 2, (int64_t[]){T, NV});
+    ath_tensor b = random_tensor(ATH_DTYPE_BF16, 2, (int64_t[]){T, NV * J});
+    ath_tensor q1 = B(SHAPE(T * J, NK, DK), NULL), k1 = B(SHAPE(T * J, NK, DK), NULL);
+    ath_tensor v1 = B(SHAPE(T * J, NV, DV), NULL), g1 = F(SHAPE(T * J, NV), NULL), b1 = B(SHAPE(T * J, NV), NULL);
+#define PUT(dst, i, src, e) ath_store_f32((dst).data, (dst).dtype, i, at(&(src), e))
+    for (int64_t t = 0; t < T; t++)
+        for (int64_t j = 0; j < J; j++) {
+            const int64_t s = t * J + j;
+            for (int64_t h = 0; h < NK; h++)
+                for (int64_t i = 0; i < DK; i++) {
+                    PUT(q1, (s * NK + h) * DK + i, q, (t * NK + h) * DK + i);
+                    PUT(k1, (s * NK + h) * DK + i, k, (t * NK * J + h * J + j) * DK + i);
+                }
+            for (int64_t h = 0; h < NV; h++) {
+                for (int64_t i = 0; i < DV; i++)
+                    PUT(v1, (s * NV + h) * DV + i, v, (t * NV * J + h * J + j) * DV + i);
+                if (j == 0)
+                    PUT(g1, s * NV + h, g, t * NV + h);
+                PUT(b1, s * NV + h, b, (t * NV + h) * J + j);
+            }
+        }
+#undef PUT
+    ath_tensor S = F(SHAPE(NV, DK, DV), NULL), S1 = F(SHAPE(NV, DK, DV), NULL);
+    ath_tensor o = F(SHAPE(T, NV, DV), NULL), o1 = F(SHAPE(T * J, NV, DV), NULL);
+    ATH_REQUIRE_OK(ath_gdn_ref(&q, &k, &v, &g, &b, 0.5f, 1e-6f, false, &S, &o));
+    ATH_REQUIRE_OK(ath_gdn_ref(&q1, &k1, &v1, &g1, &b1, 0.5f, 1e-6f, false, &S1, &o1));
+    ATH_EXPECT(same_bits(&S, &S1));
+    for (int64_t t = 0; t < T; t++) {
+        ath_tensor a = rows(&o, t, 1), c = rows(&o1, t * J + J - 1, 1);
+        ATH_EXPECT(same_bits(&a, &c));
+    }
+    ath_tensor bad = random_tensor(ATH_DTYPE_BF16, 2, (int64_t[]){T, NV});
+    ATH_EXPECT_STATUS(ath_gdn_ref(&q, &k, &v, &g, &bad, 0.5f, 1e-6f, false, &S, &o), ATH_ERR_INVALID_ARG);
+}
+
+/* ---- the small ops of Mistral 5's blocks (step 19) ------------------------------ */
+
+ATH_TEST(wide_ops)
+{
+    /* e4m3: 448 fixes the scale at 1; between 16 and 32 the step is 2, ties to
+     * even; under 2^-6 it is 2^-9. A block of 449 has scale 2. */
+    ath_tensor x = F(SHAPE(3, 32), NULL), o = B(SHAPE(3, 32), NULL);
+    float *p = x.data;
+    p[0] = 448, p[1] = 17, p[2] = -19, p[3] = 18.9f, p[4] = 0.0029296875f, p[5] = 0.001f;
+    p[64] = -449, p[65] = 17;
+    ATH_REQUIRE_OK(ath_e4m3_quant_ref(&x, 32, &o));
+    ATH_EXPECT(at(&o, 0) == 448 && at(&o, 1) == 16 && at(&o, 2) == -20 && at(&o, 3) == 18);
+    ATH_EXPECT(at(&o, 4) == 0.00390625f && at(&o, 5) == 0.001953125f && at(&o, 6) == 0);   /* 1.5 and 0.512 steps */
+    ATH_EXPECT(at(&o, 32) == 0);                                         /* a block of zeros */
+    ATH_EXPECT(at(&o, 64) == -448 && at(&o, 65) == 16);
+    ath_tensor again = B(SHAPE(3, 32), NULL);
+    ATH_REQUIRE_OK(ath_e4m3_quant_ref(&o, 32, &again));                 /* on the grid: unchanged */
+    ATH_EXPECT(same_bits(&o, &again));
+    ATH_EXPECT_STATUS(ath_e4m3_quant_ref(&x, 128, &o), ATH_ERR_INVALID_ARG);
+
+    /* read: gates 1/2, 1, 0 over three streams of 2 */
+    ath_tensor s = F(SHAPE(1, 6), VALS(2, 4, 10, 20, 100, 200)), l = F(SHAPE(3), VALS(0, 40, -200));
+    ath_tensor h = F(SHAPE(1, 2), NULL);
+    ATH_REQUIRE_OK(ath_wide_read_ref(&s, &l, &h));
+    ATH_EXPECT(at(&h, 0) == 11 && at(&h, 1) == 22);
+    /* write: 2 sigmoid(0) = 1, 2, 0; retention 1 − 0.5 · sigmoid(−r): 0.75, 1, 0.5 */
+    ath_tensor u = F(SHAPE(1, 2), VALS(1, 2)), v = F(SHAPE(1, 2), VALS(3, 4)), r = F(SHAPE(3), VALS(0, 200, -200));
+    ATH_REQUIRE_OK(ath_wide_write_ref(&u, &v, &l, &r, 0.5f, &s));
+    ATH_EXPECT(at(&s, 0) == 5.5f && at(&s, 1) == 9 && at(&s, 2) == 18 && at(&s, 3) == 32 && at(&s, 4) == 50 &&
+               at(&s, 5) == 100);
+    ATH_REQUIRE_OK(ath_wide_write_ref(&u, NULL, &l, &r, 0.5f, &s));
+    ATH_EXPECT(at(&s, 0) == 0.75f * 5.5f + 1);
+    ATH_EXPECT_STATUS(ath_wide_read_ref(&s, &u, &h), ATH_ERR_INVALID_ARG);
+
+    /* LayerNorm: 1, 3 → −1, 1, then · w + b */
+    ath_tensor lx = F(SHAPE(1, 2), VALS(1, 3)), w = F(SHAPE(2), VALS(2, 5)), b = F(SHAPE(2), VALS(10, 20));
+    ATH_REQUIRE_OK(ath_layernorm_ref(&lx, &w, &b, 0.0f, &h));
+    ATH_EXPECT(at(&h, 0) == 8 && at(&h, 1) == 25);
+    ATH_REQUIRE_OK(ath_layernorm_ref(&lx, &w, &b, 3.0f, &h));           /* 1 / √(1 + 3) */
+    ATH_EXPECT(at(&h, 0) == 9 && at(&h, 1) == 22.5f);
+
+    /* the router: scores 0.5, 0.88, 0.5, 0.27; the bias lifts expert 3 over
+     * the others, the tie of 0 and 2 goes to 0; the weights ignore the bias */
+    ath_tensor rl = F(SHAPE(1, 4), VALS(0, 2, 0, -1)), rb = F(SHAPE(4), VALS(0, 0, 0, 1)), rw = F(SHAPE(1, 3), NULL);
+    ath_tensor id = mk(ATH_DTYPE_I32, 2, (int64_t[]){1, 3}, NULL);
+    ATH_REQUIRE_OK(ath_moe_route_sigmoid_ref(&rl, &rb, 3.16f, &id, &rw));
+    const int32_t *e = id.data;
+    ATH_EXPECT(e[0] == 0 && e[1] == 1 && e[2] == 3);
+    const double p1 = 1 / (1 + exp(-2.0)), p3 = 1 / (1 + exp(1.0)), ps = 0.5 + p1 + p3;
+    ATH_EXPECT_NEAR(at(&rw, 0), 3.16 * 0.5 / ps, 1e-6);
+    ATH_EXPECT_NEAR(at(&rw, 1), 3.16 * p1 / ps, 1e-6);
+    ATH_EXPECT_NEAR(at(&rw, 2), 3.16 * p3 / ps, 1e-6);
+
+    /* the FFNs' activation */
+    ath_tensor ax = F(SHAPE(3), VALS(-3, 2, 1000)), ao = F(SHAPE(3), NULL);
+    ATH_REQUIRE_OK(ath_act_scaled_ref(&ax, ATH_ACT_RELU2, 1.0f, 1.0f, &ao));
+    ATH_EXPECT(at(&ao, 0) == 0 && at(&ao, 2) == 256);
+    ATH_EXPECT_NEAR(at(&ao, 1), pow(16 * tanh(2 / 16.0), 2), 2e-6);
+}
+
 /* ---- scatter (step 9) ---------------------------------------------------- */
 
 ATH_TEST(scatter_rows)
@@ -1301,6 +1410,8 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(gdn_gates_hand),
     ATH_TEST_ENTRY(gdn_hand),
     ATH_TEST_ENTRY(gdn_heads_and_streaming),
+    ATH_TEST_ENTRY(gdn_several_updates),
+    ATH_TEST_ENTRY(wide_ops),
     ATH_TEST_ENTRY(scatter_rows),
 };
 

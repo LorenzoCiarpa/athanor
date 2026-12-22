@@ -96,7 +96,7 @@ extern "C" ath_status ath_ix_compress_launch(const ath_device *d, const ath_tens
 #define IXT_WARPS (IXT_THREADS / 32)
 
 static __global__ void __launch_bounds__(IXS_THREADS)
-ix_scores(const void *q, int qdt, const void *comp, int cdt, const int32_t *pos, int64_t ratio, int64_t t0,
+ix_scores(const void *q, int qdt, const void *w, int wdt, const void *comp, int cdt, const int32_t *pos, int64_t ratio, int64_t t0,
           int64_t H, int64_t D, int64_t groups, float root, float *scores)
 {
     extern __shared__ float qs[];   /* [H][D] */
@@ -123,7 +123,10 @@ ix_scores(const void *q, int qdt, const void *comp, int cdt, const int32_t *pos,
 #pragma unroll
     for (int h = 0; h < ATH_IX_MAX_HEADS; h++)
         if (h < H)
-            s = __fadd_rn(s, dt[h] > 0.0f ? dt[h] : 0.0f);
+        {
+            const float r1 = dt[h] > 0.0f ? dt[h] : 0.0f;
+            s = __fadd_rn(s, w ? __fmul_rn(k_ld(w, wdt, t * H + h), r1) : r1);
+        }
     scores[r * groups + g] = __fdiv_rn(s, root);
 }
 
@@ -239,7 +242,8 @@ ix_select(const float *scores, int64_t groups, const int32_t *pos, int64_t ratio
         last[t] = (int32_t)(base + p - u0);
 }
 
-extern "C" ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+extern "C" ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *w,
+                                              const ath_tensor *comp,
                                               const ath_tensor *pos, int64_t ratio, int64_t budget, int64_t t0,
                                               int64_t n, float *scores, ath_tensor *idx, ath_tensor *last)
 {
@@ -251,7 +255,7 @@ extern "C" ath_status ath_index_select_launch(const ath_device *d, const ath_ten
     if (groups > 0) {
         const dim3 grid((unsigned)((groups + IXS_THREADS - 1) / IXS_THREADS), (unsigned)n);
         ix_scores<<<grid, IXS_THREADS, (size_t)(H * D) * sizeof(float), k_stream(d)>>>(
-            q->data, q->dtype, comp->data, comp->dtype, (const int32_t *)pos->data, ratio, t0, H, D, groups, root,
+            q->data, q->dtype, w ? w->data : NULL, w ? w->dtype : ATH_DTYPE_F32, comp->data, comp->dtype, (const int32_t *)pos->data, ratio, t0, H, D, groups, root,
             scores);
         ATH_CHECK(ath_gpu_launched("ix_scores"));
     }

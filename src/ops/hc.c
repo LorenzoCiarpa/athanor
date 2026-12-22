@@ -10,6 +10,7 @@
  */
 #include "ops/check.h"
 #include "ops/launch.h"
+#include "ops/mxfp4.h"
 #include "ops/ops.h"
 
 #include <math.h>
@@ -29,7 +30,7 @@ static ath_status act_args(const ath_tensor *x, ath_act act, const ath_tensor *o
     ATH_CHECK(ops_float(out, op, "out"));
     if (!ath_tensor_same_shape(x, out))
         return ops_fail(ATH_ERR_INVALID_ARG, op, "x and out must have the same shape");
-    if (act != ATH_ACT_NONE && act != ATH_ACT_SILU && act != ATH_ACT_SIGMOID)
+    if (act != ATH_ACT_NONE && act != ATH_ACT_SILU && act != ATH_ACT_SIGMOID && act != ATH_ACT_RELU2)
         return ops_fail(ATH_ERR_INVALID_ARG, op, "unknown activation %d", (int)act);
     return OPS_PLACE(op, where, x, out);
 }
@@ -45,6 +46,8 @@ ath_status ath_act_scaled_ref(const ath_tensor *x, ath_act act, float scale, flo
             y = v / (1.0f + expf(-v));
         else if (act == ATH_ACT_SIGMOID)
             y = 1.0f / (1.0f + expf(-v));
+        else if (act == ATH_ACT_RELU2)
+            y = ath_relu2_tanh(v);
         st(out, i, y * mult);
     }
     return ATH_OK;

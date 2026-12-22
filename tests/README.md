@@ -347,3 +347,17 @@ Synthetic files (safetensors shards, indexes, broken headers) are written by the
 | `test_engine.c` | the model on a GPU (Engine, above): in the CPU build, that the engine needs a GPU; on the GPU, the weights the engine copies, states on the device, sequences in pieces against each other and the CPU, and the gate, greedy generation on 50 prompts of 256 tokens against the fp32 reference |
 | `test_backend.c` | the GPU runtime (`src/backend/backend.h`). In the CPU build: the stub refuses everything cleanly, the GPU tests are skipped. In the CUDA build, on device 0: properties, copies in every direction at odd sizes and offsets from pinned and ordinary memory, memset, three streams ordered only by events (8 rounds overwriting each other's buffers), event timing with a sanity range, an allocation larger than the device, the device arena, a strided 2D copy (step 8); every byte checked |
 | `test_text.c` | text, through the contract only: UTF-8, character classes, NFC, the Python-style JSON writer, pre-tokenization pieces, the output parser (17 fixtures, each also split at every byte and fed byte by byte), template errors, sampling (hand-computed cases and a distribution with a fixed seed); against the text golden data (below): the corpus, the templates, the greedy chat generation |
+
+## Mistral 5's ops (step 19.3)
+
+`gpu_wide_ops` (`test_gpu_ops.c`), against the references; `wide_ops` and `gdn_several_updates` (`test_ops.c`) check those by hand and against the plain rule.
+
+| Op | Tolerance f32 | Worst f32 | bf16 |
+| --- | --- | --- | --- |
+| `e4m3_quant` | 0 | 0 | 0 |
+| `wide_read` | 1e-6 | 1.1e-7 | 1 ulp allowed, none seen |
+| `wide_write` | 1e-6 | 1.8e-7 | none seen |
+| `layernorm` | 4e-6 | 6.3e-7 | 13 of 64,512 values one rounding apart |
+| `moe_route_sigmoid` | choices equal; weights 1e-6 | 9.6e-8 | |
+
+`gdn` with 3 updates per token has the tolerances of `gdn`, in both forms; the indexer with weights picks the reference's rows.

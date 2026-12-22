@@ -91,11 +91,11 @@ ath_status ath_act_launch(const ath_device *d, const ath_tensor *x, ath_act act,
     return none("act");
 }
 
-ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
+ath_status ath_index_select_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *w, const ath_tensor *comp,
                                    const ath_tensor *pos, int64_t ratio, int64_t budget, int64_t t0, int64_t n,
                                    float *scores, ath_tensor *idx, ath_tensor *last)
 {
-    (void)d, (void)q, (void)comp, (void)pos, (void)ratio, (void)budget, (void)t0, (void)n, (void)scores, (void)idx,
+    (void)d, (void)q, (void)w, (void)comp, (void)pos, (void)ratio, (void)budget, (void)t0, (void)n, (void)scores, (void)idx,
         (void)last;
     return none("index_select");
 }
@@ -122,6 +122,39 @@ ath_status ath_hc_launch(const ath_device *d, ath_hc_kind kind, const ath_tensor
 {
     (void)d, (void)kind, (void)a, (void)b, (void)c, (void)groups, (void)out;
     return none("hc");
+}
+
+ath_status ath_e4m3_quant_launch(const ath_device *d, const ath_tensor *x, int64_t block, ath_tensor *out)
+{
+    (void)d, (void)x, (void)block, (void)out;
+    return none("e4m3_quant");
+}
+
+ath_status ath_wide_read_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, ath_tensor *out)
+{
+    (void)d, (void)x, (void)logits, (void)out;
+    return none("wide_read");
+}
+
+ath_status ath_wide_write_launch(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
+                          const ath_tensor *retention, float max_forget, ath_tensor *x)
+{
+    (void)d, (void)u, (void)v, (void)write, (void)retention, (void)max_forget, (void)x;
+    return none("wide_write");
+}
+
+ath_status ath_layernorm_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *w, const ath_tensor *b, float eps,
+                         ath_tensor *out)
+{
+    (void)d, (void)x, (void)w, (void)b, (void)eps, (void)out;
+    return none("layernorm");
+}
+
+ath_status ath_moe_route_sigmoid_launch(const ath_device *d, const ath_tensor *logits, const ath_tensor *bias, float scale,
+                                 ath_tensor *ids, ath_tensor *w)
+{
+    (void)d, (void)logits, (void)bias, (void)scale, (void)ids, (void)w;
+    return none("moe_route_sigmoid");
 }
 
 ath_status ath_gdn_gates_launch(const ath_device *d, const ath_tensor *a, const ath_tensor *b,
@@ -199,9 +232,9 @@ bool ath_gdn_chunk_fits(const ath_device *d, const ath_tensor *q, const ath_tens
     return false;
 }
 
-size_t ath_gdn_chunk_bytes(const ath_device *d, const ath_tensor *q, const ath_tensor *v)
+size_t ath_gdn_chunk_bytes(const ath_device *d, int64_t steps, int64_t dk, int64_t nv, int64_t dv)
 {
-    (void)d, (void)q, (void)v;
+    (void)d, (void)steps, (void)dk, (void)nv, (void)dv;
     return 0;
 }
 

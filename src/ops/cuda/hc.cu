@@ -13,6 +13,7 @@
  * f32 results would no longer be the host's.
  */
 #include "ops/cuda/kernel.cuh"
+#include "ops/mxfp4.h"
 
 static __device__ __forceinline__ float k_sigmoid(float x)
 {
@@ -29,6 +30,8 @@ static __global__ void act_kernel(const void *x, int xdt, int act, float scale, 
             y = v / (1.0f + expf(-v));
         else if (act == ATH_ACT_SIGMOID)
             y = k_sigmoid(v);
+        else if (act == ATH_ACT_RELU2)
+            y = ath_relu2_tanh(v);
         k_st(out, odt, e, y * mult);
     }
 }

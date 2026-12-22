@@ -66,7 +66,9 @@ extern "C" {
 typedef enum {
     ATH_ACT_NONE,
     ATH_ACT_SILU,     /* x * sigmoid(x)                   */
-    ATH_ACT_SIGMOID   /* 1 / (1 + e^−x) (step 16: Qwen4)  */
+    ATH_ACT_SIGMOID,  /* 1 / (1 + e^−x) (step 16: Qwen4)  */
+    ATH_ACT_RELU2     /* relu(16 tanh(x / 16))² (step 19: Mistral 5), canonical: the same
+                       * bits on every device (src/ops/mxfp4.h) */
 } ath_act;
 
 /* ---- embed.c --------------------------------------------------------------- */
@@ -333,7 +335,7 @@ ath_status ath_conv_dilated_gpu(const ath_device *d, const ath_tensor *x, const 
 
 /* ---- hc.c: Qwen4's residual of several branches (step 16) --------------------- */
 
-/* out = act(scale · x) · mult elementwise, act NONE, SILU or SIGMOID, in
+/* out = act(scale · x) · mult elementwise, any act of ath_act, in
  * fp32, rounded once to out's dtype. With scale and mult powers of two this
  * is the reference's act(x / s) · m on bf16 tensors (both exact scalings).
  * out may be x. */
@@ -369,13 +371,14 @@ ath_status ath_ple_gate_gpu(const ath_device *d, const ath_tensor *k, const ath_
 
 /* ---- index.c: the indexer of Qwen4's sparse attention (step 16) ---------------- */
 
-/* For one query: scores[g] = Σ_h relu(q_h · k_g) / √D in fp32 for the
+/* For one query: scores[g] = Σ_h w_h relu(q_h · k_g) / √D in fp32 (w [heads],
+ * NULL: ones; step 19: Mistral 5 weighs its heads per query) for the
  * n_groups complete groups (q [heads, D], k [groups, D]), then the budget
  * groups of the highest scores (all if fewer; the lowest id first among
  * equal scores), their ids into out in ascending order, their count into
  * *n_out. scores holds 2 n_groups floats (the second half is work space).
  * Host memory. */
-ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t n_groups, int64_t budget,
+ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *w, const ath_tensor *k, int64_t n_groups, int64_t budget,
                               int32_t *out, int64_t *n_out, float *scores);
 
 /* Step 17: the keys of every query of a call, for ath_attn_idx. Query t at
@@ -385,16 +388,16 @@ ath_status ath_index_topk_ref(const ath_tensor *q, const ath_tensor *k, int64_t 
  * the unfinished group, cg·ratio … pos[t], go to idx[t], their count less
  * one to last[t]; with cg <= budget that is every token up to pos[t].
  * q [T, heads, D], comp [groups, D], pos and last i32 [T], idx i32 [T, rs],
- * rs >= budget·ratio + ratio − 1, cg <= groups. The CPU's scratch comes
+ * rs >= budget·ratio + ratio − 1, cg <= groups; w [T, heads] or NULL. The CPU's scratch comes
  * from host. The GPU computes the scores as the reference (each dot one
  * chain of products and sums in order, then the heads in order: the same
  * bits), so it picks the same groups: idx and last are the reference's;
  * heads <= ATH_IX_MAX_HEADS, working memory from scratch. */
 #define ATH_IX_MAX_HEADS 8
-ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos, int64_t ratio,
-                                int64_t budget, ath_arena *host, ath_tensor *idx, ath_tensor *last);
-ath_status ath_index_select_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *comp,
-                                const ath_tensor *pos, int64_t ratio, int64_t budget, ath_dev_arena *scratch,
+ath_status ath_index_select_ref(const ath_tensor *q, const ath_tensor *w, const ath_tensor *comp,
+                                const ath_tensor *pos, int64_t ratio, int64_t budget, ath_arena *host, ath_tensor *idx, ath_tensor *last);
+ath_status ath_index_select_gpu(const ath_device *d, const ath_tensor *q, const ath_tensor *w,
+                                const ath_tensor *comp, const ath_tensor *pos, int64_t ratio, int64_t budget, ath_dev_arena *scratch,
                                 ath_tensor *idx, ath_tensor *last);
 
 /* The compressed key of every group the tokens at pos complete (a token at
@@ -420,7 +423,8 @@ ath_status ath_ix_compress_gpu(const ath_device *d, const ath_tensor *keys, cons
  *   g    = −exp(a_log) · softplus(a + dt_bias)     (α = exp(g) is the decay, in (0, 1])
  *   beta = sigmoid(b)                              (the write strength)
  * softplus(x) = log(1 + exp(x)), and x itself above 20 (torch's threshold).
- * a, b, g, beta [T, nv]; a_log, dt_bias [nv]. With a_given (step 12) a_log
+ * a, g [T, nv]; b, beta [T, nv] (or [T, nv J] for J strengths per head,
+ * step 19); a_log, dt_bias [nv]. With a_given (step 12) a_log
  * holds A = −exp(A_log) itself, as llama.cpp's converter stores it in a
  * GGUF file (ssm_a), and g = A · softplus(a + dt_bias). */
 ath_status ath_gdn_gates_ref(const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log, bool a_given,
@@ -442,12 +446,17 @@ ath_status ath_gdn_gates_gpu(const ath_device *d, const ath_tensor *a, const ath
  * state [nv, dk, dv] f32, read and updated in place (zero it at the start of
  * a sequence). Value head h reads query/key head h / (nv / nk) (the
  * reference's grouped order), or h mod nk with tiled (step 12: llama.cpp's
- * converter stores the value heads of a GGUF file in that order). */
+ * converter stores the value heads of a GGUF file in that order).
+ *
+ * J updates per token (step 19: Gated DeltaProduct): k [T, nk J, dk], v
+ * [T, nv J, dv] and beta [T, nv J], update j of head h at row h J + j. The
+ * state decays once per token, takes the J corrections in order, and is read
+ * after the last. J = k's rows / nk. */
 ath_status ath_gdn_ref(const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                        const ath_tensor *g, const ath_tensor *beta, float q_scale, float l2_eps, bool tiled,
                        ath_tensor *state, ath_tensor *out);
 /* GPU: dk <= ATH_GDN_MAX_DK. The recurrent form, as the reference: one step
- * per token. With a scratch arena, from ATH_GDN_CHUNK_MIN_T tokens on, f32 g,
+ * per update. With a scratch arena, from ATH_GDN_CHUNK_MIN_T updates on, f32 g,
  * dk up to 128 and a multiple of 8, dv up to 128 and a multiple of 4
  * (prompts, step 10): the chunked form of the reference
  * (torch_chunk_gated_delta_rule, chunks of 64 tokens), which computes the
@@ -628,6 +637,47 @@ ath_status ath_moe_combine_ref(const ath_tensor *y, const ath_tensor *w, const a
 ath_status ath_moe_combine_gpu(const ath_device *d, const ath_tensor *y, const ath_tensor *w, const ath_tensor *ys,
                                const ath_tensor *sg, ath_tensor *out);
 
+/* ---- wide.c (step 19): Mistral 5's blocks ---------------------------------------
+ *
+ * e4m3_quant: every `block` consecutive values of x (32, 64 or 128, along
+ * the last dimension) through e4m3 with one power of two s = 2^ceil(log2(
+ * max |x| / 448)): out = e4m3(x / s) · s, to nearest, ties to even, exact in
+ * bf16; the same bits on every device. It is what an MXFP8 matmul does to
+ * its input, an FP8 KV cache to its rows, and an MXFP8 weight stored in bf16
+ * to become the weight it stands for: such a matmul is then ath_matmul on
+ * bf16 tensors. x may be out. */
+ath_status ath_e4m3_quant_ref(const ath_tensor *x, int64_t block, ath_tensor *out);
+ath_status ath_e4m3_quant_gpu(const ath_device *d, const ath_tensor *x, int64_t block, ath_tensor *out);
+
+/* A residual of S streams, x [T, S D] (stream s of a token at s D).
+ * read: out [T, D] = Σ_s w_s x_s, w_s = sigmoid(logits[s]) rounded to x's
+ * dtype, an fp32 chain of fused multiply-adds, rounded once.
+ * write: x_s = k_s x_s + w_s (u + v), w_s = 2 sigmoid(write[s]), k_s = 1 −
+ * max_forget · sigmoid(−retention[s]), rounded once, in place; v may be
+ * NULL. */
+#define ATH_WIDE_MAX 4
+ath_status ath_wide_read_ref(const ath_tensor *x, const ath_tensor *logits, ath_tensor *out);
+ath_status ath_wide_read_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, ath_tensor *out);
+ath_status ath_wide_write_ref(const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
+                              const ath_tensor *retention, float max_forget, ath_tensor *x);
+ath_status ath_wide_write_gpu(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
+                              const ath_tensor *retention, float max_forget, ath_tensor *x);
+
+/* LayerNorm over the last dimension: out = (x − mean) / sqrt(var + eps) · w + b. */
+ath_status ath_layernorm_ref(const ath_tensor *x, const ath_tensor *w, const ath_tensor *b, float eps, ath_tensor *out);
+ath_status ath_layernorm_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *w, const ath_tensor *b,
+                             float eps, ath_tensor *out);
+
+/* The router's choice with sigmoid scores: p = sigmoid(logits) in fp32, the
+ * k experts of the largest p + bias (on ties the lower index), their weights
+ * p / Σ p · scale without the bias. ids and w [T, k] sorted by expert index,
+ * as ath_moe_route's; logits [T, n], bias f32 [n], n <= ATH_ROUTE_SIGMOID_MAX. */
+#define ATH_ROUTE_SIGMOID_MAX 1024
+ath_status ath_moe_route_sigmoid_ref(const ath_tensor *logits, const ath_tensor *bias, float scale, ath_tensor *ids,
+                                     ath_tensor *w);
+ath_status ath_moe_route_sigmoid_gpu(const ath_device *d, const ath_tensor *logits, const ath_tensor *bias,
+                                     float scale, ath_tensor *ids, ath_tensor *w);
+
 /* ---- dispatch.c (step 8): one entry point per op ------------------------------
  *
  * d NULL: the CPU (ath_<op>_ref; ath_matmul_fast on the threads of pool).
@@ -651,8 +701,8 @@ ath_status ath_attn(const ath_device *d, const ath_tensor *q, const ath_tensor *
 ath_status ath_attn_idx(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,
                         const ath_tensor *idx, const ath_tensor *last, float scale, ath_dev_arena *scratch,
                         ath_tensor *out);
-ath_status ath_index_select(const ath_device *d, const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos,
-                            int64_t ratio, int64_t budget, ath_arena *host, ath_dev_arena *scratch, ath_tensor *idx,
+ath_status ath_index_select(const ath_device *d, const ath_tensor *q, const ath_tensor *w, const ath_tensor *comp,
+                            const ath_tensor *pos, int64_t ratio, int64_t budget, ath_arena *host, ath_dev_arena *scratch, ath_tensor *idx,
                             ath_tensor *last);
 ath_status ath_kv_store(const ath_device *d, const ath_tensor *x, const ath_tensor *pos, ath_tensor *cache,
                         ath_tensor *scale);
@@ -680,6 +730,15 @@ ath_status ath_ix_compress(const ath_device *d, const ath_tensor *keys, const at
                            const ath_tensor *w, float w_offset, float eps, int32_t rope_dim, float theta,
                            int32_t rope_off, ath_tensor *comp);
 ath_status ath_scatter_rows(const ath_device *d, const ath_tensor *src, const ath_tensor *idx, ath_tensor *dst);
+/* step 19: Mistral 5's ops */
+ath_status ath_e4m3_quant(const ath_device *d, const ath_tensor *x, int64_t block, ath_tensor *out);
+ath_status ath_wide_read(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, ath_tensor *out);
+ath_status ath_wide_write(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
+                          const ath_tensor *retention, float max_forget, ath_tensor *x);
+ath_status ath_layernorm(const ath_device *d, const ath_tensor *x, const ath_tensor *w, const ath_tensor *b, float eps,
+                         ath_tensor *out);
+ath_status ath_moe_route_sigmoid(const ath_device *d, const ath_tensor *logits, const ath_tensor *bias, float scale,
+                                 ath_tensor *ids, ath_tensor *w);
 ath_status ath_gdn_gates(const ath_device *d, const ath_tensor *a, const ath_tensor *b, const ath_tensor *a_log,
                          bool a_given, const ath_tensor *dt_bias, ath_tensor *g, ath_tensor *beta);
 ath_status ath_gdn(const ath_device *d, const ath_tensor *q, const ath_tensor *k, const ath_tensor *v,

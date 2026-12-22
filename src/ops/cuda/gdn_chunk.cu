@@ -38,6 +38,12 @@
  * the prompt at once (the chunks are the same). Decay factors are never
  * above 1 (γ only decreases), so nothing overflows.
  *
+ * Several updates per token (step 19, gdn.c): the chunks are of steps, J per
+ * token, whose decay is 1 (g = 0) but at a token's first. A step's key,
+ * value and β are its own, its query the token's; only the output of a
+ * token's last step is stored. "Token" below is a step. A prompt in pieces
+ * of a multiple of 64 tokens still has the same chunks.
+ *
  * Shapes: dk, dv up to GD (128), a multiple of 4. The tokens go in rounds of
  * chunks (round_chunks: as many as fill the GPU GDN_WAVES times with prep
  * blocks), so that the scratch memory (W, Q'', U, O_U and γ for a round)
@@ -61,6 +67,14 @@
  * U; x1: the queries, then A and Mᵀ), Tᵀ, and γ, β, β e^γ. A triangular
  * matrix is kept transposed (Tᵀ[j][i] = T_ij, zeros above its diagonal),
  * so that a lane's 8 rows at one j are two loads. */
+/* The first element of step s's key (or value) row of head h: d elements,
+ * J rows per head, tokens `stride` elements apart. */
+static __device__ __forceinline__ int64_t step_row(int64_t s, int J, int64_t stride, int64_t h, int64_t d)
+{
+    const int si = (int)s;
+    return (int64_t)(si / J) * stride + (h * J + si % J) * d;
+}
+
 #define PT 128                /* threads per prep block                   */
 #define XP (GD + 4)           /* row of an x tile: rows 4 banks apart     */
 #define AP (GC + 4)           /* row of a transposed triangular matrix    */
@@ -119,21 +133,24 @@ static __device__ __forceinline__ void tri_store_t(float *dst, int n, const floa
 }
 
 /* Rows of the chunk's keys or queries into a tile, L2-normalized: row i is
- * dk elements of dtype dt at element base + i stride of x (the staged bf16
- * rows in shared memory, or f32 rows in global memory). Half-warp hw takes
+ * dk elements of dtype dt at element (i / J) stride + (i % J) dk of x + base,
+ * i counted from step s0 (the staged bf16 rows in shared memory: J = 1; or
+ * f32 rows in global memory; queries have the same row for a token's steps:
+ * same). Half-warp hw takes
  * rows hw, hw + 8, ..., a lane 8 elements of each; inv[i] gets 1 / |row i|.
  * Rows past n and columns past dk are zeros. A loop, not unrolled: code run
  * once per block costs its fetch from L2 (the kernel is larger than the
  * instruction cache). */
 static __device__ __forceinline__ void prep_rows(float (*tile)[XP], float *inv, const void *x, int dt,
-                                                 int64_t base, int64_t stride, int dk, int n, float eps)
+                                                 int64_t base, int64_t stride, int dk, int n, float eps, int s0,
+                                                 int J, bool same)
 {
     const int lane = threadIdx.x % 16, hw = threadIdx.x / 16;
 #pragma unroll 1
     for (int i = hw; i < GC; i += PT / 16) {
         float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         if (i < n && 8 * lane < dk)
-            k_ld8(x, dt, (base + i * stride) / 8 + lane, v);
+            k_ld8(x, dt, (base + (int64_t)((s0 + i) / J) * stride + (same ? 0 : (s0 + i) % J * dk)) / 8 + lane, v);
         float ss = 0.0f;
 #pragma unroll
         for (int e = 0; e < 8; e++)
@@ -152,8 +169,8 @@ static __device__ __forceinline__ void prep_rows(float (*tile)[XP], float *inv, 
 /* One chunk (bx, of the round's) and value head (by). */
 static __device__ __forceinline__ void
 prep_body(unsigned char *smem, int bx, int by, const void *q, int qdt, const void *k, int kdt, const void *v, int vdt,
-          const float *g, const void *beta, int bdt, float q_scale, float l2_eps, int64_t T, int64_t c0, int64_t nk,
-          bool tiled, int dk, int64_t nv, int dv, int64_t qs, int64_t ks, int64_t vs, float *Qp, float *W, float *U, float *OU,
+          const float *g, const void *beta, int bdt, float q_scale, float l2_eps, int64_t T, int J, int64_t c0,
+          int64_t nk, bool tiled, int dk, int64_t nv, int dv, int64_t qs, int64_t ks, int64_t vs, float *Qp, float *W, float *U, float *OU,
           float *gam, float *ikg)
 {
     float *pm = (float *)smem;
@@ -174,7 +191,6 @@ prep_body(unsigned char *smem, int bx, int by, const void *q, int qdt, const voi
      * (padding) and columns past dk zeros. bf16 rows travel by cp.async, all
      * at once: the keys into Tᵀ's place, the queries into the top of x0,
      * which they leave (into x1) before the keys arrive there. */
-    const int64_t qb = t0 * qs + kh * dk, kb = t0 * ks + kh * dk;   /* rows qs, ks elements apart */
     const bool stage = kdt == ATH_DTYPE_BF16 && qdt == ATH_DTYPE_BF16;
     uint16_t *kraw = (uint16_t *)&tt[0][0];
     uint16_t *qraw = (uint16_t *)((char *)&x0[0][0] + sizeof(float[GC][XP]) - sizeof(uint16_t[GC][GD]));
@@ -182,15 +198,16 @@ prep_body(unsigned char *smem, int bx, int by, const void *q, int qdt, const voi
         for (int e = tid; e < GC * (dk / 8); e += PT) {
             const int i = e / (dk / 8), c = 8 * (e % (dk / 8));
             const bool ok = i < n;
-            k_cp16(&kraw[i * GD + c], ok ? (const uint16_t *)k + kb + i * ks + c : (const uint16_t *)k, ok);
-            k_cp16(&qraw[i * GD + c], ok ? (const uint16_t *)q + qb + i * qs + c : (const uint16_t *)q, ok);
+            k_cp16(&kraw[i * GD + c], ok ? (const uint16_t *)k + step_row(t0 + i, J, ks, kh, dk) + c : (const uint16_t *)k, ok);
+            k_cp16(&qraw[i * GD + c], ok ? (const uint16_t *)q + (int64_t)((int)(t0 + i) / J) * qs + kh * dk + c : (const uint16_t *)q, ok);
         }
         k_cp_commit();
     }
     /* γ (in token order, as the reference's cumsum), β; padding: zeros, γ constant */
     if (tid < GC) {
-        bt[tid] = tid < n ? k_ld(beta, bdt, (t0 + tid) * nv + h) : 0.0f;
-        gm[tid] = tid < n ? g[(t0 + tid) * nv + h] : 0.0f;
+        const int s = (int)(t0 + tid);
+        bt[tid] = tid < n ? k_ld(beta, bdt, ((s / J) * nv + h) * J + s % J) : 0.0f;
+        gm[tid] = tid < n && s % J == 0 ? g[(s / J) * nv + h] : 0.0f;
     }
     if (stage)
         k_cp_wait_all();
@@ -199,12 +216,12 @@ prep_body(unsigned char *smem, int bx, int by, const void *q, int qdt, const voi
         for (int i = 1; i < GC; i++)
             gm[i] = __fadd_rn(gm[i - 1], gm[i]);
     if (stage) {
-        prep_rows(x1, iq, qraw, ATH_DTYPE_BF16, 0, GD, dk, n, l2_eps);
+        prep_rows(x1, iq, qraw, ATH_DTYPE_BF16, 0, GD, dk, n, l2_eps, 0, 1, true);
         __syncthreads();                               /* the staged queries are read: x0 is free */
-        prep_rows(x0, ik, kraw, ATH_DTYPE_BF16, 0, GD, dk, n, l2_eps);
+        prep_rows(x0, ik, kraw, ATH_DTYPE_BF16, 0, GD, dk, n, l2_eps, 0, 1, true);
     } else {
-        prep_rows(x1, iq, q, qdt, qb, qs, dk, n, l2_eps);
-        prep_rows(x0, ik, k, kdt, kb, ks, dk, n, l2_eps);
+        prep_rows(x1, iq, q, qdt, kh * dk, qs, dk, n, l2_eps, (int)t0, J, true);
+        prep_rows(x0, ik, k, kdt, kh * J * dk, ks, dk, n, l2_eps, (int)t0, J, false);
     }
     __syncthreads();                                   /* the staged keys are read: Tᵀ starts as I */
     for (int e = tid; e < GC * AP; e += PT)
@@ -315,7 +332,7 @@ prep_body(unsigned char *smem, int bx, int by, const void *q, int qdt, const voi
         for (int e = tid; e < GC * GD / 8; e += PT) {
             const int i = e / (GD / 8), d = 8 * (e % (GD / 8));
             const bool ok = i < n && d < dv;
-            const uint16_t *src = (const uint16_t *)v + (t0 + i) * vs + h * dv + d;
+            const uint16_t *src = (const uint16_t *)v + step_row(t0 + i, J, vs, h, dv) + d;
             k_cp16(&vraw[i * GD + d], ok ? src : (const uint16_t *)v, ok);
         }
         k_cp_commit();
@@ -350,7 +367,7 @@ prep_body(unsigned char *smem, int bx, int by, const void *q, int qdt, const voi
                 const int d = cq + 64 * hh;
                 float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (i < n && d < dk)
-                    k_ld4(q, qdt, ((t0 + i) * qs + kh * dk + d) / 4, qv);
+                    k_ld4(q, qdt, ((int64_t)((int)(t0 + i) / J) * qs + kh * dk + d) / 4, qv);
 #pragma unroll
                 for (int e = 0; e < 4; e++)
                     o[a][4 * hh + e] = __fsub_rn(__fmul_rn(f, __fmul_rn(qv[e], iq[i])), o[a][4 * hh + e]);
@@ -374,7 +391,7 @@ prep_body(unsigned char *smem, int bx, int by, const void *q, int qdt, const voi
             x = make_float4(__fmul_rn(f, __uint_as_float(r.x << 16)), __fmul_rn(f, __uint_as_float(r.x & 0xffff0000u)),
                             __fmul_rn(f, __uint_as_float(r.y << 16)), __fmul_rn(f, __uint_as_float(r.y & 0xffff0000u)));
         } else if (i < n && d < dv) {
-            const int64_t at = (t0 + i) * vs + h * dv + d;
+            const int64_t at = step_row(t0 + i, J, vs, h, dv) + d;
             x = make_float4(__fmul_rn(f, k_ld(v, vdt, at)), __fmul_rn(f, k_ld(v, vdt, at + 1)),
                             __fmul_rn(f, k_ld(v, vdt, at + 2)), __fmul_rn(f, k_ld(v, vdt, at + 3)));
         }
@@ -430,15 +447,16 @@ static __device__ __forceinline__ void scan_copy(float *x, const float *src, int
         k_cp16(&x[4 * e], src + 4 * e, true);
 }
 
-/* The chunk's keys as given, [GC][dk] elements of es bytes, from rows of
- * `stride` elements starting at k; rows at or past n zeros. */
-static __device__ __forceinline__ void scan_keys(float *x, const void *k, int es, int64_t stride, int dk, int n)
+/* The chunk's keys as given, [GC][dk] elements of es bytes: head kh's rows of
+ * steps t0, t0 + 1, ... (step_row); rows at or past n zeros. */
+static __device__ __forceinline__ void scan_keys(float *x, const void *k, int es, int64_t t0, int J, int64_t stride,
+                                                 int64_t kh, int dk, int n)
 {
     const int per = dk * es / 16;                     /* 16-byte pieces of a row */
     for (int e = threadIdx.x; e < GC * per; e += ST) {
         const int i = e / per, c = e % per;
         const bool ok = i < n;
-        k_cp16((char *)x + (i * per + c) * 16, ok ? (const char *)k + (i * stride) * es + c * 16 : (const char *)k,
+        k_cp16((char *)x + (i * per + c) * 16, ok ? (const char *)k + step_row(t0 + i, J, stride, kh, dk) * es + c * 16 : (const char *)k,
                ok);
     }
 }
@@ -447,7 +465,7 @@ static __device__ __forceinline__ void scan_keys(float *x, const void *k, int es
 static __device__ __forceinline__ void
 scan_body(unsigned char *scan_smem, int bx, int by, const void *k, int kdt, const float *Qp, const float *W,
           const float *U, const float *OU, const float *gam, const float *ikg, float *state, void *out, int odt,
-          int64_t T, int64_t c0, int64_t nc, int64_t nk, bool tiled, int dk, int64_t nv, int dv, int64_t ks)
+          int64_t T, int J, int64_t c0, int64_t nc, int64_t nk, bool tiled, int dk, int64_t nv, int dv, int64_t ks)
 {
     float *const xb0 = (float *)scan_smem;                              /* two operand tiles, */
 #define XB(i) (xb0 + (i) * TILE)                                        /* so the compiler sees shared memory */
@@ -506,14 +524,15 @@ scan_body(unsigned char *scan_smem, int bx, int by, const void *k, int kdt, cons
         for (int a = 0; a < 4; a++)
 #pragma unroll
             for (int q = 0; q < 4; q++)
-                if (r0 + a < n && cc + q < jn)
-                    k_st(out, odt, ((t0 + r0 + a) * nv + h) * dv + j0 + cc + q, __fadd_rn(acc[a][q], pre[a][q]));
+                if (r0 + a < n && cc + q < jn && (int)(t0 + r0 + a) % J == J - 1)
+                    k_st(out, odt, ((int64_t)((int)(t0 + r0 + a) / J) * nv + h) * dv + j0 + cc + q,
+                         __fadd_rn(acc[a][q], pre[a][q]));
 
         /* Δ = U − W S, kept as e^(γ_last − γ_i) Δ_i / |k_i| for the update */
         k_cp_wait_all();
         __syncthreads();
         const int kes = kdt == ATH_DTYPE_BF16 ? 2 : 4;
-        scan_keys(XB(b), (const char *)k + (t0 * ks + kh * dk) * kes, kes, ks, dk, n);
+        scan_keys(XB(b), k, kes, t0, J, ks, kh, dk, n);
         k_cp_commit();
 #pragma unroll
         for (int a = 0; a < 4; a++)
@@ -617,10 +636,10 @@ typedef struct {
     const float *g;
     float *state;
     void *out;
-    int qdt, kdt, vdt, bdt, odt, dk, dv;
+    int qdt, kdt, vdt, bdt, odt, dk, dv, J;
     float q_scale, l2_eps;
     bool tiled;
-    int64_t T, nk, nv, qs, ks, vs;
+    int64_t T, nk, nv, qs, ks, vs;                    /* T: steps, J per token */
 } gdn_ops;
 
 typedef struct {
@@ -639,11 +658,11 @@ gdn_round(gdn_ops a, gdn_round_buf s, int nscan, gdn_round_buf p)
     const int b = blockIdx.x;
     if (b < nscan)
         scan_body(gsm, (int)(b % a.nv), (int)(b / a.nv), a.k, a.kdt, s.Qp, s.W, s.U, s.OU, s.gam, s.ik, a.state, a.out,
-                  a.odt, a.T, s.c0, s.n, a.nk, a.tiled, a.dk, a.nv, a.dv, a.ks);
+                  a.odt, a.T, a.J, s.c0, s.n, a.nk, a.tiled, a.dk, a.nv, a.dv, a.ks);
     else {
         const int pb = b - nscan;
         prep_body(gsm, (int)(pb % p.n), (int)(pb / p.n), a.q, a.qdt, a.k, a.kdt, a.v, a.vdt, a.g, a.beta, a.bdt,
-                  a.q_scale, a.l2_eps, a.T, p.c0, a.nk, a.tiled, a.dk, a.nv, a.dv, a.qs, a.ks, a.vs, p.Qp, p.W, p.U, p.OU,
+                  a.q_scale, a.l2_eps, a.T, a.J, p.c0, a.nk, a.tiled, a.dk, a.nv, a.dv, a.qs, a.ks, a.vs, p.Qp, p.W, p.U, p.OU,
                   p.gam, p.ik);
     }
 }
@@ -676,10 +695,10 @@ static int64_t round_chunks(const ath_device *d, int64_t nc, int64_t nv)
 }
 
 /* Two rounds' scratch: one being scanned while the next is prepared. */
-extern "C" size_t ath_gdn_chunk_bytes(const ath_device *d, const ath_tensor *q, const ath_tensor *v)
+extern "C" size_t ath_gdn_chunk_bytes(const ath_device *d, int64_t steps, int64_t dk, int64_t nv, int64_t dv)
 {
-    const int64_t nc = (q->shape[0] + GC - 1) / GC, nv = v->shape[1];
-    return 2 * round_floats(round_chunks(d, nc, nv), nv, q->shape[2], v->shape[2]) * sizeof(float);
+    const int64_t nc = (steps + GC - 1) / GC;
+    return 2 * round_floats(round_chunks(d, nc, nv), nv, dk, dv) * sizeof(float);
 }
 
 extern "C" ath_status ath_gdn_chunk_launch(const ath_device *d, const ath_tensor *q, const ath_tensor *k,
@@ -687,12 +706,15 @@ extern "C" ath_status ath_gdn_chunk_launch(const ath_device *d, const ath_tensor
                                            float q_scale, float l2_eps, bool tiled, ath_tensor *state, void *work,
                                            ath_tensor *out)
 {
-    const int64_t T = q->shape[0], nk = q->shape[1], dk = q->shape[2], nv = v->shape[1], dv = v->shape[2];
+    const int64_t nk = q->shape[1], dk = q->shape[2], nv = out->shape[1], dv = out->shape[2];
+    const int J = (int)(k->shape[1] / nk);
+    const int64_t T = q->shape[0] * J;                /* steps */
     const int64_t nc = (T + GC - 1) / GC;
     if (T == 0 || nv == 0)
         return ATH_OK;
-    if (nv > 65535) {
-        ath_log(ATH_LOG_ERROR, "gdn: %lld value heads, more than one launch holds", (long long)nv);
+    if (nv > 65535 || T > INT32_MAX) {
+        ath_log(ATH_LOG_ERROR, "gdn: %lld value heads, %lld steps, more than one launch holds", (long long)nv,
+                (long long)T);
         return ATH_ERR_UNSUPPORTED;
     }
     ATH_CHECK(ath_gpu_use(d));
@@ -701,7 +723,7 @@ extern "C" ath_status ath_gdn_chunk_launch(const ath_device *d, const ath_tensor
     const gdn_ops ops = {
         .q = q->data, .k = k->data, .v = v->data, .beta = beta->data, .g = (const float *)g->data,
         .state = (float *)state->data, .out = out->data, .qdt = q->dtype, .kdt = k->dtype, .vdt = v->dtype,
-        .bdt = beta->dtype, .odt = out->dtype, .dk = (int)dk, .dv = (int)dv, .q_scale = q_scale, .l2_eps = l2_eps,
+        .bdt = beta->dtype, .odt = out->dtype, .dk = (int)dk, .dv = (int)dv, .J = J, .q_scale = q_scale, .l2_eps = l2_eps,
         .tiled = tiled, .T = T, .nk = nk, .nv = nv, .qs = q->stride[0], .ks = k->stride[0], .vs = v->stride[0],
     };
     /* rounds of rc chunks; round r in buffer r % 2 */

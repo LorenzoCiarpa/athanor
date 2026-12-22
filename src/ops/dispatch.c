@@ -70,12 +70,12 @@ ath_status ath_attn_idx(const ath_device *d, const ath_tensor *q, const ath_tens
              : ath_attn_idx_ref(q, k, v, idx, last, scale, out);
 }
 
-ath_status ath_index_select(const ath_device *d, const ath_tensor *q, const ath_tensor *comp, const ath_tensor *pos,
-                            int64_t ratio, int64_t budget, ath_arena *host, ath_dev_arena *scratch, ath_tensor *idx,
+ath_status ath_index_select(const ath_device *d, const ath_tensor *q, const ath_tensor *w, const ath_tensor *comp,
+                            const ath_tensor *pos, int64_t ratio, int64_t budget, ath_arena *host, ath_dev_arena *scratch, ath_tensor *idx,
                             ath_tensor *last)
 {
-    return d ? ath_index_select_gpu(d, q, comp, pos, ratio, budget, scratch, idx, last)
-             : ath_index_select_ref(q, comp, pos, ratio, budget, host, idx, last);
+    return d ? ath_index_select_gpu(d, q, w, comp, pos, ratio, budget, scratch, idx, last)
+             : ath_index_select_ref(q, w, comp, pos, ratio, budget, host, idx, last);
 }
 
 ath_status ath_kv_store(const ath_device *d, const ath_tensor *x, const ath_tensor *pos, ath_tensor *cache,
@@ -184,4 +184,32 @@ ath_status ath_gdn(const ath_device *d, const ath_tensor *q, const ath_tensor *k
 {
     return d ? ath_gdn_gpu(d, q, k, v, g, beta, q_scale, l2_eps, tiled, state, scratch, out)
              : ath_gdn_ref(q, k, v, g, beta, q_scale, l2_eps, tiled, state, out);
+}
+
+ath_status ath_e4m3_quant(const ath_device *d, const ath_tensor *x, int64_t block, ath_tensor *out)
+{
+    return d ? ath_e4m3_quant_gpu(d, x, block, out) : ath_e4m3_quant_ref(x, block, out);
+}
+
+ath_status ath_wide_read(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, ath_tensor *out)
+{
+    return d ? ath_wide_read_gpu(d, x, logits, out) : ath_wide_read_ref(x, logits, out);
+}
+
+ath_status ath_wide_write(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
+                          const ath_tensor *retention, float max_forget, ath_tensor *x)
+{
+    return d ? ath_wide_write_gpu(d, u, v, write, retention, max_forget, x) : ath_wide_write_ref(u, v, write, retention, max_forget, x);
+}
+
+ath_status ath_layernorm(const ath_device *d, const ath_tensor *x, const ath_tensor *w, const ath_tensor *b, float eps,
+                         ath_tensor *out)
+{
+    return d ? ath_layernorm_gpu(d, x, w, b, eps, out) : ath_layernorm_ref(x, w, b, eps, out);
+}
+
+ath_status ath_moe_route_sigmoid(const ath_device *d, const ath_tensor *logits, const ath_tensor *bias, float scale,
+                                 ath_tensor *ids, ath_tensor *w)
+{
+    return d ? ath_moe_route_sigmoid_gpu(d, logits, bias, scale, ids, w) : ath_moe_route_sigmoid_ref(logits, bias, scale, ids, w);
 }
