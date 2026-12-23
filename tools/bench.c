@@ -87,6 +87,8 @@ void ath_cmd_bench_usage(FILE *out)
             "                        prediction, step 13): tg tests also report the guesses kept\n"
             "  --embed-dev           MoE: keep the embedding table on the device (default: in pinned\n"
             "                        host memory, its room given to experts)\n"
+            "  --seqs <n>            on a GPU, tg tests decode n sequences at once (step 20), each\n"
+            "                        after its own context; tok/s counts every sequence's tokens\n"
             "  --no-hash             do not hash the weight files for the report\n",
             MAX_REPS);
 }
@@ -106,6 +108,7 @@ typedef struct {
     bool        embed_dev;  /* MoE: the embedding table on the device (2026-12-23) */
     bool        kv8;        /* the KV cache in int8 (step 14) */
     bool        q8;         /* the dense weights in Q8_0 on a GPU (step 16) */
+    int32_t     seqs;       /* decode this many sequences at once (step 20); 0 or 1: one */
 } options;
 
 typedef struct {
@@ -135,6 +138,9 @@ typedef struct {
     ath_sampler  greedy;
     ath_decoder  dc;
     bool         decoder;      /* tg through dc */
+    ath_seqdec   sd;           /* --seqs: tg of several sequences through sd */
+    ath_state    sts[ATH_SEQS_MAX];   /* their states, the first one st */
+    ath_seq      rows[ATH_SEQS_MAX];
     ath_spec     sp;
     bool         spec;         /* tg through sp (--mtp) */
     uint64_t     passes, kept; /* sp's counts over a test's measured runs */
@@ -187,14 +193,19 @@ static void note_memory(bench *b)
 
 /* ids[0 .. n) into the state, in pieces of at most chunk tokens; the logits
  * of the last token if want. */
-static ath_status feed(bench *b, const int32_t *ids, int64_t n, int32_t chunk, bool want)
+static ath_status feed_into(bench *b, ath_state *s, const int32_t *ids, int64_t n, int32_t chunk, bool want)
 {
     for (int64_t i = 0; i < n; i += chunk) {
         int64_t k = n - i < chunk ? n - i : chunk;
         ath_batch bt = {.tokens = ids + i, .n_tokens = (int32_t)k, .logits = want && i + k == n ? &b->logits : NULL};
-        ATH_CHECK(ath_model_forward(&b->m, &bt, &b->st, NULL, b->scratch, &b->exec));
+        ATH_CHECK(ath_model_forward(&b->m, &bt, s, NULL, b->scratch, &b->exec));
     }
     return ATH_OK;
+}
+
+static ath_status feed(bench *b, const int32_t *ids, int64_t n, int32_t chunk, bool want)
+{
+    return feed_into(b, &b->st, ids, n, chunk, want);
 }
 
 static ath_status run_pp(bench *b, const options *o, int64_t n, double *secs, double *ttft)
@@ -233,10 +244,49 @@ static ath_status run_tg_spec(bench *b, const options *o, int64_t depth, double 
     return ATH_OK;
 }
 
+/* --seqs (step 20): o->seqs sequences decoded together, each after its own
+ * context: sequence j's is the ids from j * depth / seqs on, wrapping
+ * around (the same text from another place: other experts). */
+static ath_status run_tg_seqs(bench *b, const options *o, int64_t depth, double *secs)
+{
+    const int32_t n = o->seqs;
+    int32_t tok[ATH_SEQS_MAX];
+    double u[ATH_SEQS_MAX];
+    int32_t *ids = ath_arena_alloc(b->scratch, (size_t)(depth + 1) * sizeof *ids, 64);
+    if (!ids)
+        return ATH_ERR_NOMEM;
+    for (int32_t j = 0; j < n; j++) {
+        const int64_t off = j * depth / n;
+        for (int64_t i = 0; i <= depth; i++)
+            ids[i] = b->ids[(i + off) % (depth + 1)];
+        ATH_CHECK(ath_state_reset(&b->sts[j], &b->m));
+        ATH_CHECK(feed_into(b, &b->sts[j], ids, depth, o->chunk, false));
+        tok[j] = ids[depth];
+        u[j] = 0;
+        ATH_CHECK(ath_seqdec_forget(&b->sd, b->rows[j].seen));
+    }
+    ath_arena_reset(b->scratch, (ath_arena_pos){0});
+    ATH_CHECK(ath_stream_sync(&b->e->dev, ATH_STREAM_COMPUTE));
+    const ath_placement *tier = b->e->tier;
+    const uint64_t s0 = tier ? tier->stats[0] : 0, c0 = tier ? tier->stats[1] : 0, u0 = tier ? tier->stats[2] : 0;
+    double t0 = now_s();
+    for (int32_t i = 0; i < o->gen; i++)
+        ATH_CHECK(ath_seqdec_step(&b->sd, b->rows, n, tok, u, tok));
+    *secs = now_s() - t0;
+    if (tier) {
+        b->ex_seen += tier->stats[0] - s0;
+        b->ex_cpu += tier->stats[1] - c0;
+        b->ex_bus += tier->stats[2] - u0;
+    }
+    return ATH_OK;
+}
+
 static ath_status run_tg(bench *b, const options *o, int64_t depth, double *secs)
 {
     if (b->spec)
         return run_tg_spec(b, o, depth, secs);
+    if (o->seqs > 1)
+        return run_tg_seqs(b, o, depth, secs);
     ATH_CHECK(ath_state_reset(&b->st, &b->m));
     ATH_CHECK(feed(b, b->ids, depth, o->chunk, false));
     if (b->e)   /* a pass without logits returns once queued: the prompt must be done first */
@@ -615,6 +665,8 @@ static int parse(int argc, char **argv, options *o)
             o->kv8 = !strcmp(v, "q8");
         else if (!strcmp(a, "--weights") && v && (!strcmp(v, "bf16") || !strcmp(v, "q8_0")))
             o->q8 = !strcmp(v, "q8_0");
+        else if (!strcmp(a, "--seqs") && v && parse_int(v, 1, ATH_SEQS_MAX, &x))
+            o->seqs = (int32_t)x;
         else if (!strcmp(a, "--no-hash"))
             o->hash = false, takes = false;
         else if (a[0] != '-' && !o->model)
@@ -694,9 +746,14 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
             ath_device_close(&probe);
         }
         b.e = ath_arena_zalloc(a, sizeof *b.e, _Alignof(ath_engine));
+        /* --seqs: room for the other sequences' states before the experts take the rest */
+        size_t sb = 0;
+        if (o.seqs > 1)
+            ath_state_bytes_kv(&b.m, ATH_DTYPE_BF16, o.kv8 ? ATH_DTYPE_I8 : ATH_DTYPE_BF16, (int32_t)ctx, &sb);
         const ath_place_opts po = {
             .slots = o.experts, .draft = o.mtp, .dense_q8 = o.q8, .moves = o.moves, .bus = o.bus,
-            .embed_dev = o.embed_dev};
+            .embed_dev = o.embed_dev,
+            .vram_reserve = o.seqs > 1 ? ATH_PLACE_RESERVE + (uint64_t)o.seqs * sb : 0};
         st = b.e ? ath_engine_open_tier(b.e, &b.m, 0, &po, a) : ATH_ERR_NOMEM;
         if (st == ATH_OK) {
             b.exec = b.e->exec;
@@ -705,6 +762,21 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
         if (st == ATH_OK && !o.direct && !o.mtp) {
             st = ath_decoder_open(&b.dc, b.e, &b.st, &b.greedy, a);
             b.decoder = st == ATH_OK;
+        }
+        if (st == ATH_OK && o.seqs > 1 && !o.mtp) {
+            st = ath_seqdec_open(&b.sd, b.e, o.seqs, a);
+            for (int32_t j = 0; st == ATH_OK && j < o.seqs; j++) {
+                if (j > 0)
+                    st = ath_engine_state_kv(b.e, &b.sts[j], ATH_DTYPE_BF16, o.kv8 ? ATH_DTYPE_I8 : ATH_DTYPE_BF16,
+                                             (int32_t)ctx, a);
+                else
+                    b.sts[0] = b.st;
+                b.rows[j] = (ath_seq){.s = &b.sts[j], .p = b.greedy};
+                if (st == ATH_OK)
+                    st = ath_seqdec_seen(&b.sd, &b.rows[j].seen);
+            }
+        } else if (o.seqs > 1) {
+            o.seqs = 1;
         }
     } else if (st == ATH_OK) {
         st = ath_pool_init(&b.pool, o.threads ? o.threads : ath_pool_default_threads(), a);
@@ -755,8 +827,11 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
     }
     for (int32_t i = 0; st == ATH_OK && o.gen > 0 && i < o.n_depths; i++) {
         result *r = &res[n_res++];
-        r->n = o.gen, r->depth = o.depths[i], r->decode = true;
-        snprintf(r->name, sizeof r->name, "tg%d@d%lld", o.gen, (long long)r->depth);
+        r->n = o.gen * (o.seqs > 1 ? o.seqs : 1), r->depth = o.depths[i], r->decode = true;
+        if (o.seqs > 1)
+            snprintf(r->name, sizeof r->name, "tg%dx%d@d%lld", o.gen, o.seqs, (long long)r->depth);
+        else
+            snprintf(r->name, sizeof r->name, "tg%d@d%lld", o.gen, (long long)r->depth);
         st = run_test(&b, &o, r);
     }
     if (st == ATH_OK && o.json)
@@ -766,6 +841,11 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
 
     if (b.decoder)
         ath_decoder_close(&b.dc);
+    if (b.sd.e) {
+        for (int32_t j = 0; j < o.seqs; j++)
+            ath_seqdec_free_seen(&b.sd, b.rows[j].seen);
+        ath_seqdec_close(&b.sd);
+    }
     if (b.spec)
         ath_spec_close(&b.sp);
     if (b.e)

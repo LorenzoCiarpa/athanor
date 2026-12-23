@@ -34,6 +34,11 @@ void ath_cmd_serve_usage(FILE *out)
             "  --port <n>           default 8080\n"
             "  --name <id>          the model's name in /v1/models (default: the folder's name)\n"
             "  --ctx <n>            context length in tokens (default 65536)\n"
+            "  --parallel <n>       requests served at once, decoded together (step 20; up to 16):\n"
+            "                       n states of --ctx tokens each (default 1: one at a time)\n"
+            "  --bus <pct>          MoE with MXFP4 experts: the share of the experts away from\n"
+            "                       the device that the GPU reads over PCIe while the CPU computes\n"
+            "                       the others (default: none; with --parallel 4 to 8, 25 to 50)\n"
             "  --experts <n>        MoE: routed experts per layer kept in device memory\n"
             "                       (default: as many as fit; the rest run on the CPU)\n"
             "  --threads <n>        CPU threads (default: all)\n"
@@ -116,6 +121,8 @@ int ath_cmd_serve(ath_arena *a, int argc, char **argv)
         else if (!strcmp(o, "--ctx") && num(v, 64, 1 << 24, &x)) go.ctx = (int32_t)x;
         else if (!strcmp(o, "--experts") && num(v, 0, 1e6, &x)) go.experts = (int32_t)x;
         else if (!strcmp(o, "--threads") && num(v, 1, 4096, &x)) go.threads = (int32_t)x;
+        else if (!strcmp(o, "--parallel") && num(v, 1, 16, &x)) go.parallel = (int32_t)x;
+        else if (!strcmp(o, "--bus") && num(v, -1, 100, &x)) go.bus = (int32_t)x;
         else if (!strcmp(o, "--max-tokens") && num(v, 1, 1e9, &x)) max_tokens = (int32_t)x;
         else if (!strcmp(o, "--chunk") && num(v, 1, 1 << 20, &x)) go.chunk = (int32_t)x;
         else if (!strcmp(o, "--seed") && num(v, 0, 1.8e19, &x)) go.seed = (uint64_t)x, seed_set = true;

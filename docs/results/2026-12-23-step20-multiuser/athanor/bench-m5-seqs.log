@@ -1,0 +1,4 @@
+tg64@d4095           95.3 tok/s  (min 92.7, max 98.0)  10.488 ms/token, 1.80 of 10 experts per layer on the CPU
+tg64x2@d4095        123.4 tok/s  (min 113.9, max 133.0)  8.101 ms/token, 2.98 of 10 experts per layer on the CPU
+tg64x4@d4095        127.6 tok/s  (min 118.8, max 136.4)  7.837 ms/token, 3.26 of 10 experts per layer on the CPU
+ALLDONE

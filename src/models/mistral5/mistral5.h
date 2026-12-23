@@ -108,6 +108,8 @@ ath_status ath_m5_bind(ath_model *m, ath_arena *a, ath_m5_model *q);
 /* forward.c */
 ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h, ath_arena *scratch,
                           const ath_exec *x);
+ath_status ath_m5_forward_seqs(const ath_model *m, const ath_batch *b, ath_state *const *states, ath_arena *scratch,
+                               const ath_exec *x);
 ath_status ath_m5_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, const ath_exec *x);
 
 /* text.c */

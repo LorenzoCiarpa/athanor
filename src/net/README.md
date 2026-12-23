@@ -4,9 +4,9 @@
 
 | File | Content |
 | --- | --- |
-| `http.c/.h` | HTTP/1.1: requests with a `Content-Length` or chunked body, `Expect: 100-continue`, keep-alive; whole responses or server-sent events in chunks; one `poll` loop over the listening socket and up to 32 connections |
+| `http.c/.h` | HTTP/1.1: requests with a `Content-Length` or chunked body, `Expect: 100-continue`, keep-alive; whole responses or server-sent events in chunks; up to 32 connections, each with its own thread (step 20), so that a request runs while another one does |
 | `api.c/.h` | the three APIs: each request parsed into one `ath_api_request` (`ath_api_parse`, tested on fixtures), the generation's events written back in the request's format, streamed or whole; each API's error shapes |
-| `gen.c/.h` | generation for the server, whatever the API: the prompt (from a snapshot when it extends one: the device's, or one of the store's in host memory and on disk, step 14), decoding (the GPU decoder, or the draft head's speculative decoder with `--mtp`), stop strings, whole UTF-8 characters, cancellation when the client goes away |
+| `gen.c/.h` | generation for the server, whatever the API: the prompt (from a snapshot when it extends one: the device's, or one of the store's in host memory and on disk, step 14), decoding (the GPU decoder, or the draft head's speculative decoder with `--mtp`; with `--parallel`, several requests decoded together, step 20), stop strings, whole UTF-8 characters, cancellation when the client goes away |
 
 ## Endpoints
 
@@ -69,10 +69,14 @@ ANTHROPIC_SMALL_FAST_MODEL=qwen3.6-35b-a3b claude
 
 `--dump <dir>` saves every request body, to see what a client sends. A line per request on stderr gives the prompt's tokens (and how many came from the state), the prefill time, the answer's tokens and speed, and how it ended.
 
+## Several users at once (step 20)
+
+`--parallel <n>` (up to 16) serves n requests at once. The server keeps n slots, each a state of `--ctx` tokens on the device, and one thread of the engine does all the work there: it gives a waiting request a free slot (the one whose state its prompt continues, else the one unused the longest), runs a piece of one slot's prompt per round (1024 tokens while other slots decode, so that they keep going), and one step of every decoding slot at once, a single forward pass over their tokens (`ath_model_forward_seqs`, `ath_seqdec` in `src/infer/engine.h`). The weights are read once for all of them, and each user gets, bit for bit, the tokens the model gives them alone. Each connection's thread renders and tokenizes its request and turns the tokens that come back into its API's events; a request that waits for a slot is cancelled if its client goes away. Snapshots go to the store (the shared part, the stable part of each prompt): the slots' states are the only ones on the device. Without `--parallel` (or with a family that runs one sequence at a time) requests run one after the other, as before; `--mtp` decodes one sequence and is ignored with `--parallel`.
+
 ## Conformance (13.7)
 
 `tests/conformance/`: five tasks (fix a failing test, write a file and run it, rename a function across files, find a constant and write the answer, compute a mean from a CSV), each with a script that checks the outcome, run through each harness by `run.sh`. With Qwen3.6-35B-A3B on an RTX 5080: 15 of 15 pass (`docs/results/2026-11-25-step13-server/`).
 
 ## Limits
 
-One sequence at a time: requests that arrive while one runs wait in their sockets. No TLS and no keys: it listens on 127.0.0.1 unless `--host` says otherwise; put a reverse proxy in front for remote access. The server never runs a tool (AGENTS.md, invariant 10): the harness does, and sends the results back.
+Without `--parallel`, one sequence at a time: requests that arrive while one runs wait for it. With it, slots of a fixed size (`--ctx` each, no paged KV memory yet), and only families with `forward_seqs` (Mistral 5, Qwen4). No TLS and no keys: it listens on 127.0.0.1 unless `--host` says otherwise; put a reverse proxy in front for remote access. The server never runs a tool (AGENTS.md, invariant 10): the harness does, and sends the results back.

@@ -25,7 +25,8 @@ void ath_api_init(ath_api *api, ath_gen *gen, const ath_api_defaults *d)
 /* A unique id: prefix and 24 hex digits. */
 static void new_id(ath_api *api, const char *prefix, char *out, size_t cap)
 {
-    uint64_t x = ++api->n_ids * 0x9E3779B97F4A7C15ull + (uint64_t)api->started;
+    uint64_t x = (__atomic_add_fetch(&api->n_ids, 1, __ATOMIC_RELAXED)) * 0x9E3779B97F4A7C15ull +
+                 (uint64_t)api->started;   /* connections' threads at once (step 20) */
     uint64_t y = x ^ 0xD1B54A32D192ED03ull;
     for (int i = 0; i < 2; i++) {
         uint64_t *z = i ? &y : &x;
@@ -779,6 +780,13 @@ static bool w_begin(void *u, const ath_gen_result *res)
     return true;
 }
 
+/* Before the stream starts (a request waiting for a free slot, step 20). */
+static bool w_alive(void *u)
+{
+    writer *w = u;
+    return ath_http_alive(w->out);
+}
+
 static bool w_wait(void *u)
 {
     writer *w = u;
@@ -1316,6 +1324,7 @@ static void serve_generate(ath_api *api, ath_api_kind kind, const ath_http_req *
     ath_buf_init(&w.e, out->a);
     const ath_gen_sink sink = {.begin = w_begin,
                                .wait = w_wait,
+                               .alive = w_alive,
                                .text = w_text,
                                .thinking = w_thinking,
                                .tool_begin = w_tool_begin,
@@ -1421,7 +1430,7 @@ static void dump(ath_api *api, const ath_http_req *req)
 void ath_api_handle(void *ctx, const ath_http_req *req, ath_http_out *out)
 {
     ath_api *api = ctx;
-    api->n_req++;
+    __atomic_add_fetch(&api->n_req, 1, __ATOMIC_RELAXED);
     if (api->dump)
         dump(api, req);
     const char *p = req->path;

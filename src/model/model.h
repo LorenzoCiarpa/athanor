@@ -390,6 +390,14 @@ struct ath_family {
                         const ath_exec *x);
     /* The forward pass writes ath_batch.snap (2026-12-23). */
     bool snap;
+    /* One token for each of b->n_tokens sequences (step 20): row i of b runs
+     * at position states[i]->n_past of states[i], as ath_model_forward would
+     * run it alone, with the same bits. Called only through
+     * ath_model_forward_seqs, which has checked every argument and advances
+     * each n_past afterwards. NULL if the family runs one sequence at a
+     * time. */
+    ath_status (*forward_seqs)(const ath_model *m, const ath_batch *b, ath_state *const *states, ath_arena *scratch,
+                               const ath_exec *x);
     /* The family's working state for passes on device d (step 17: Qwen4's
      * n-gram rows, which the CPU gathers inside the device's stream), host
      * bookkeeping in a; the engine opens it after the weights, passes it in
@@ -529,6 +537,20 @@ ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s,
  * positions are the caller's to guarantee. */
 ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                              ath_arena *scratch, const ath_exec *x);
+
+/* Several sequences, one token each (step 20): row i of b is the next token
+ * of states[i], at its n_past (the positions in b->pos with a device batch
+ * are the caller's to guarantee, as in ath_model_forward). The states are
+ * distinct, on x's side, with the same activation dtype; b->logits is NULL
+ * or f32 [n_tokens, vocab_size], one row per sequence; no hidden rows and
+ * no snap. Each row's logits are, bit for bit, those ath_model_forward
+ * gives its sequence alone, whatever the other rows are, so a server can
+ * batch the users it serves without changing what any of them gets. Each
+ * state's n_past advances by one on success; on failure every state is
+ * undefined until ath_state_reset. ATH_ERR_UNSUPPORTED if the family has
+ * no forward_seqs. */
+ath_status ath_model_forward_seqs(const ath_model *m, const ath_batch *b, ath_state *const *states, ath_arena *scratch,
+                                  const ath_exec *x);
 
 /* ---- text (text.c) ------------------------------------------------------------- */
 

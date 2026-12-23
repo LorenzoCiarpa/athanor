@@ -368,3 +368,211 @@ void ath_decoder_close(ath_decoder *dc)
     ath_arena_free(&dc->scratch);
     memset(dc, 0, sizeof *dc);
 }
+
+/* ---- several sequences (step 20) -------------------------------------------------- */
+
+ath_status ath_seqdec_open(ath_seqdec *sd, ath_engine *e, int32_t cap, ath_arena *a)
+{
+    (void)a;
+    if (!sd || !e || !e->m || cap < 1 || cap > ATH_SEQS_MAX)
+        return ATH_ERR_INVALID_ARG;
+    if (!e->m->family->forward_seqs)
+        return ATH_ERR_UNSUPPORTED;
+    memset(sd, 0, sizeof *sd);
+    sd->e = e;
+    sd->cap = cap;
+    ath_arena_init(&sd->scratch, 0);
+    const int64_t V = e->m->vocab_size;
+    void *io = NULL, *hio = NULL, *lg = NULL;
+    ath_status st = ath_dev_alloc(&e->dev, sizeof(ath_seq_io), &io);
+    if (st == ATH_OK)
+        st = ath_pinned_alloc(&e->dev, sizeof(ath_seq_io), &hio);
+    if (st == ATH_OK)
+        st = ath_dev_alloc(&e->dev, (size_t)cap * (size_t)V * sizeof(float), &lg);
+    sd->io = io, sd->hio = hio;
+    if (st == ATH_OK)
+        st = ath_tensor_init(&sd->logits, ATH_DTYPE_F32, 2, (int64_t[]){cap, V}, lg, ATH_TIER_VRAM);
+    else if (lg)
+        ath_dev_free(&e->dev, lg);
+    if (st != ATH_OK) {
+        ath_seqdec_close(sd);
+        return st;
+    }
+    memset(sd->hio, 0, sizeof *sd->hio);
+    return ATH_OK;
+}
+
+ath_status ath_seqdec_seen(ath_seqdec *sd, uint8_t **seen)
+{
+    if (!sd || !sd->e || !seen)
+        return ATH_ERR_INVALID_ARG;
+    void *p = NULL;
+    const size_t V = (size_t)sd->e->m->vocab_size;
+    ATH_CHECK(ath_dev_alloc(&sd->e->dev, V, &p));
+    ath_status st = ath_memset(&sd->e->dev, p, 0, V, ATH_STREAM_COMPUTE);
+    if (st != ATH_OK) {
+        ath_dev_free(&sd->e->dev, p);
+        return st;
+    }
+    *seen = p;
+    return ATH_OK;
+}
+
+ath_status ath_seqdec_forget(ath_seqdec *sd, uint8_t *seen)
+{
+    if (!sd || !sd->e || !seen)
+        return ATH_ERR_INVALID_ARG;
+    return ath_memset(&sd->e->dev, seen, 0, (size_t)sd->e->m->vocab_size, ATH_STREAM_COMPUTE);
+}
+
+void ath_seqdec_free_seen(ath_seqdec *sd, uint8_t *seen)
+{
+    if (sd && sd->e && seen) {
+        ath_stream_sync(&sd->e->dev, ATH_STREAM_COMPUTE);
+        ath_dev_free(&sd->e->dev, seen);
+    }
+}
+
+static bool same_sampler(const ath_sampler *a, const ath_sampler *b)
+{
+    return a->temperature == b->temperature && a->top_k == b->top_k && a->top_p == b->top_p && a->min_p == b->min_p &&
+           a->presence == b->presence;
+}
+
+/* Whether a step of rows b (past: at graph_until or after) is the work of
+ * a step of rows a. */
+static bool same_rows(const ath_seq *a, const bool *apast, int32_t an, const ath_seq *b, const bool *bpast, int32_t bn)
+{
+    if (an != bn)
+        return false;
+    for (int32_t i = 0; i < an; i++)
+        if (a[i].s != b[i].s || a[i].seen != b[i].seen || apast[i] != bpast[i] || !same_sampler(&a[i].p, &b[i].p))
+            return false;
+    return true;
+}
+
+/* The step's work on the compute stream (as queue_step): inputs from
+ * pinned memory, the pass, each row's choice, the results back. */
+static ath_status seq_queue(ath_seqdec *sd, const ath_seq *rows, int32_t n, ath_state *const *states)
+{
+    ath_engine *e = sd->e;
+    ATH_CHECK(ath_copy(&e->dev, sd->io, sd->hio, offsetof(ath_seq_io, next), ATH_STREAM_COMPUTE));
+    ath_tensor lg;
+    ATH_CHECK(ath_tensor_slice(&sd->logits, 0, 0, n, &lg));
+    ath_batch b = {.tokens = sd->io->tok, .n_tokens = n, .logits = &lg, .pos = sd->io->pos,
+                   .flags = ATH_BATCH_DEVICE};
+    ATH_CHECK(ath_model_forward_seqs(e->m, &b, states, &sd->scratch, &e->exec));
+    for (int32_t i = 0; i < n; i++) {
+        ath_tensor row;
+        ATH_CHECK(ath_tensor_slice(&sd->logits, 0, i, 1, &row));
+        if (rows[i].p.presence != 0)
+            ATH_CHECK(ath_presence_gpu(&e->dev, &row, rows[i].seen, &sd->io->tok[i], rows[i].p.presence));
+        if (!ath_sample_gpu_fits(&rows[i].p)) {
+            ath_tensor hrow;
+            ATH_CHECK(ath_tensor_slice(&sd->hlogits, 0, i, 1, &hrow));
+            ATH_CHECK(ath_copy(&e->dev, hrow.data, row.data, ath_tensor_nbytes(&row), ATH_STREAM_COMPUTE));
+            continue;
+        }
+        const ath_dev_arena_pos mark = ath_dev_arena_mark(e->exec.scratch);
+        ATH_CHECK(ath_sample_gpu(&e->dev, &row, &rows[i].p, &sd->io->u[i], e->exec.scratch, &sd->io->next[i]));
+        ath_dev_arena_reset(e->exec.scratch, mark);
+    }
+    return ath_copy(&e->dev, sd->hio->next, sd->io->next, (size_t)n * sizeof(int32_t), ATH_STREAM_COMPUTE);
+}
+
+ath_status ath_seqdec_step(ath_seqdec *sd, const ath_seq *rows, int32_t n, const int32_t *tokens, const double *u,
+                           int32_t *next)
+{
+    if (!sd || !sd->e || !rows || n < 1 || n > sd->cap || !tokens || !u || !next)
+        return ATH_ERR_INVALID_ARG;
+    ath_engine *e = sd->e;
+    const int32_t until = e->m->graph_until;
+    ath_state *states[ATH_SEQS_MAX];
+    bool past[ATH_SEQS_MAX], host = false;
+    for (int32_t i = 0; i < n; i++) {
+        ath_state *s = rows[i].s;
+        if (!s || s->dev != &e->dev || !rows[i].seen || !(u[i] >= 0 && u[i] < 1))
+            return ATH_ERR_INVALID_ARG;
+        if (tokens[i] < 0 || tokens[i] >= e->m->vocab_size || s->n_past < 0 || s->n_past >= s->capacity)
+            return ATH_ERR_RANGE;
+        states[i] = s;
+        past[i] = until > 0 && s->n_past >= until;
+        host |= !ath_sample_gpu_fits(&rows[i].p);
+    }
+    if (host && !sd->hlogits.data) {
+        void *h = NULL;
+        ATH_CHECK(ath_pinned_alloc(&e->dev, ath_tensor_nbytes(&sd->logits), &h));
+        ATH_CHECK(ath_tensor_init(&sd->hlogits, ATH_DTYPE_F32, 2, sd->logits.shape, h, ATH_TIER_PINNED));
+    }
+    /* the previous step has finished: the pinned inputs can be written */
+    for (int32_t i = 0; i < n; i++) {
+        sd->hio->u[i] = u[i];
+        sd->hio->tok[i] = tokens[i];
+        sd->hio->pos[i] = states[i]->n_past;
+    }
+    const bool replay = sd->g.exec && same_rows(sd->g_rows, sd->g_past, sd->g_n, rows, past, n);
+    const bool again = !replay && same_rows(sd->last_rows, sd->last_past, sd->last_n, rows, past, n);
+    if (replay) {
+        /* the work of the pass without the call: each count as the call would keep it */
+        ATH_CHECK(ath_graph_launch(&e->dev, &sd->g, ATH_STREAM_COMPUTE));
+        for (int32_t i = 0; i < n; i++)
+            states[i]->n_past++;
+    } else if (again) {
+        /* the same rows a second time in a row: record them, then run the recording */
+        ath_graph_destroy(&e->dev, &sd->g);
+        ATH_CHECK(ath_graph_begin(&e->dev, ATH_STREAM_COMPUTE));
+        ath_status st = seq_queue(sd, rows, n, states);
+        ath_status end = ath_graph_end(&e->dev, ATH_STREAM_COMPUTE, &sd->g);
+        if (st != ATH_OK || end != ATH_OK) {
+            ath_graph_destroy(&e->dev, &sd->g);
+            for (int32_t i = 0; i < n; i++)
+                states[i]->n_past = sd->hio->pos[i];
+            return st != ATH_OK ? st : end;
+        }
+        sd->g_n = n;
+        memcpy(sd->g_rows, rows, (size_t)n * sizeof *rows);
+        memcpy(sd->g_past, past, (size_t)n * sizeof *past);
+        sd->records++;
+        ATH_CHECK(ath_graph_launch(&e->dev, &sd->g, ATH_STREAM_COMPUTE));
+    } else {
+        ATH_CHECK(seq_queue(sd, rows, n, states));
+    }
+    sd->last_n = n;
+    memcpy(sd->last_rows, rows, (size_t)n * sizeof *rows);
+    memcpy(sd->last_past, past, (size_t)n * sizeof *past);
+    ATH_CHECK(ath_stream_sync(&e->dev, ATH_STREAM_COMPUTE));
+    sd->steps++;
+    if (e->tier)
+        ATH_CHECK(ath_place_update(e->tier));   /* experts move between steps, never during one */
+    for (int32_t i = 0; i < n; i++) {
+        if (ath_sample_gpu_fits(&rows[i].p)) {
+            next[i] = sd->hio->next[i];
+            continue;
+        }
+        ath_tensor hrow;
+        ATH_CHECK(ath_tensor_slice(&sd->hlogits, 0, i, 1, &hrow));
+        ath_status st = ath_sample_ref(&hrow, &rows[i].p, u[i], &sd->scratch, &next[i]);
+        ath_arena_reset(&sd->scratch, (ath_arena_pos){0});
+        ATH_CHECK(st);
+    }
+    return ATH_OK;
+}
+
+void ath_seqdec_close(ath_seqdec *sd)
+{
+    if (!sd || !sd->e)
+        return;
+    ath_engine *e = sd->e;
+    ath_stream_sync(&e->dev, ATH_STREAM_COMPUTE);
+    ath_graph_destroy(&e->dev, &sd->g);
+    if (sd->io)
+        ath_dev_free(&e->dev, sd->io);
+    if (sd->hio)
+        ath_pinned_free(&e->dev, sd->hio);
+    if (sd->logits.data)
+        ath_dev_free(&e->dev, sd->logits.data);
+    if (sd->hlogits.data)
+        ath_pinned_free(&e->dev, sd->hlogits.data);
+    ath_arena_free(&sd->scratch);
+    memset(sd, 0, sizeof *sd);
+}

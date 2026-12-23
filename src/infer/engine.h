@@ -14,9 +14,9 @@
  *   ...
  *   ath_engine_close(&e);
  *
- * Batches are one sequence at a time; several sequences per batch and paged
- * KV memory come with the server (step 13). Decoding one token at a time
- * goes through ath_decoder (below, step 9).
+ * Batches are one sequence at a time, except for decoding several at once
+ * (ath_seqdec, step 20). Decoding one token at a time goes through
+ * ath_decoder (below, step 9).
  */
 #ifndef ATH_ENGINE_H
 #define ATH_ENGINE_H
@@ -138,5 +138,71 @@ ath_status ath_decoder_step(ath_decoder *dc, int32_t token, double u, int32_t *n
  * this is called. */
 ath_status ath_decoder_forget(ath_decoder *dc);
 void       ath_decoder_close(ath_decoder *dc);
+
+/* ---- several sequences (step 20) ----
+ *
+ * A server decodes its users together: a step runs the next token of
+ * every sequence in one forward pass (ath_model_forward_seqs), where the
+ * weights are read once for all of them, and chooses each one's next token
+ * with its own sampler. Each sequence gets the tokens it would get alone,
+ * bit for bit. The step is recorded the second time the same sequences come
+ * in a row and replayed after that, until the rows change (a sequence ends
+ * or starts, another sampler) or one of them crosses graph_until.
+ *
+ *   ath_seqdec sd;
+ *   ATH_CHECK(ath_seqdec_open(&sd, &e, 4, &arena));
+ *   ath_seq rows[2] = {{&s0, p0, seen0}, {&s1, p1, seen1}};
+ *   for (...) ATH_CHECK(ath_seqdec_step(&sd, rows, 2, tok, u, tok));
+ *   ath_seqdec_close(&sd);
+ */
+#define ATH_SEQS_MAX 16
+
+/* A sequence of a step: its state (on the engine's device), its sampler,
+ * and its answer's tokens for the presence penalty: device memory of
+ * vocab_size bytes (ath_seqdec_seen), cleared for a new answer. */
+typedef struct {
+    ath_state  *s;
+    ath_sampler p;
+    uint8_t    *seen;
+} ath_seq;
+
+typedef struct {
+    double  u[ATH_SEQS_MAX];      /* the uniform numbers of the choices */
+    int32_t tok[ATH_SEQS_MAX];    /* the tokens run                     */
+    int32_t pos[ATH_SEQS_MAX];    /* their positions                    */
+    int32_t next[ATH_SEQS_MAX];   /* the tokens chosen                  */
+} ath_seq_io;
+
+typedef struct {
+    ath_engine  *e;
+    int32_t      cap;              /* sequences per step at most            */
+    ath_seq_io  *io, *hio;         /* device, and its pinned host mirror    */
+    ath_tensor   logits;           /* device f32 [cap, vocab]               */
+    ath_tensor   hlogits;          /* pinned f32 [cap, vocab]: rows whose
+                                    * sampler the device does not run      */
+    ath_arena    scratch;
+    ath_graph    g;
+    /* the rows of g, and of the last step */
+    int32_t      g_n, last_n;
+    ath_seq      g_rows[ATH_SEQS_MAX], last_rows[ATH_SEQS_MAX];
+    bool         g_past[ATH_SEQS_MAX], last_past[ATH_SEQS_MAX];
+    int64_t      steps, records;
+} ath_seqdec;
+
+/* A decoder of up to cap (<= ATH_SEQS_MAX) sequences at a time on e. */
+ath_status ath_seqdec_open(ath_seqdec *sd, ath_engine *e, int32_t cap, ath_arena *a);
+/* The presence buffer of a sequence: vocab_size bytes on e's device,
+ * cleared; ath_seqdec_forget clears it for a new answer. Freed with
+ * ath_seqdec_free_seen. */
+ath_status ath_seqdec_seen(ath_seqdec *sd, uint8_t **seen);
+ath_status ath_seqdec_forget(ath_seqdec *sd, uint8_t *seen);
+void       ath_seqdec_free_seen(ath_seqdec *sd, uint8_t *seen);
+/* One step of rows[0, n), distinct states: row i runs tokens[i] at
+ * rows[i].s->n_past and chooses next[i] with the uniform number u[i] in
+ * [0, 1). Advances each n_past by one; ATH_ERR_RANGE when a state is full.
+ * next may be tokens. */
+ath_status ath_seqdec_step(ath_seqdec *sd, const ath_seq *rows, int32_t n, const int32_t *tokens, const double *u,
+                           int32_t *next);
+void       ath_seqdec_close(ath_seqdec *sd);
 
 #endif /* ATH_ENGINE_H */

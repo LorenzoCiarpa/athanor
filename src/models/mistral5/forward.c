@@ -46,7 +46,12 @@ typedef struct {
     float                eps;
     ath_tensor           pos;   /* i32 [T], where the pass runs       */
     void *const         *snap;  /* ath_batch.snap, or NULL            */
+    ath_state *const    *seqs;  /* forward_seqs (step 20): row i's state;
+                                 * NULL: every row is s's             */
 } fwd;
+
+/* The state of row r. */
+static ath_state *seq(const fwd *f, int64_t r) { return f->seqs ? f->seqs[r] : f->s; }
 
 /* ---- tensors ------------------------------------------------------------------- */
 
@@ -195,22 +200,26 @@ static ath_status gdp(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_te
      * other. With f->snap (ath_batch.snap) the two ops with a state run a
      * token at a time, and the states after the first token are copied out:
      * the same bits, as a pass of several tokens gives each the bits of a
-     * pass of one. */
+     * pass of one. With f->seqs (step 20) they run a row at a time, each on
+     * its sequence's states. */
     const bool snap = f->snap && T > 1;
-    const int64_t per = snap ? 1 : T;   /* tokens per call of an op with a state */
+    const int64_t per = snap || f->seqs ? 1 : T;   /* tokens per call of an op with a state */
     const ath_param *cw[3] = {L->q_conv, L->k_conv, L->v_conv};
     ath_tensor o3[3], cs[3];
-    char *st = f->s->buf[L->conv_state];
+    char *st = NULL;
     size_t conv_bytes = 0;
-    for (int i = 0; i < 3; i++) {
-        ATH_CHECK(wrap(f, &cs[i], act, st + conv_bytes, 2, c->gdp_conv - 1, dim[i], 0));
+    for (int i = 0; i < 3; i++)
         ATH_CHECK(tmp(f, &o3[i], act, 2, T, dim[i], 0));
-        conv_bytes += ath_tensor_nbytes(&cs[i]);
-    }
     for (int64_t t0 = 0; t0 < T; t0 += per) {
+        st = seq(f, t0)->buf[L->conv_state];
+        conv_bytes = 0;
+        for (int i = 0; i < 3; i++) {
+            ATH_CHECK(wrap(f, &cs[i], act, st + conv_bytes, 2, c->gdp_conv - 1, dim[i], 0));
+            conv_bytes += ath_tensor_nbytes(&cs[i]);
+        }
         for (int i = 0; i < 3; i++) {
             ath_tensor pi = p[i], oi = o3[i];
-            if (snap) {
+            if (per == 1) {
                 ATH_CHECK(ath_tensor_slice(&p[i], 0, t0, 1, &pi));
                 ATH_CHECK(ath_tensor_slice(&o3[i], 0, t0, 1, &oi));
             }
@@ -227,12 +236,12 @@ static ath_status gdp(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_te
     ATH_CHECK(tmp(f, &g, ATH_DTYPE_F32, 2, T, H, 0));
     ATH_CHECK(tmp(f, &beta, ATH_DTYPE_F32, 2, T, H * J, 0));   /* f32: bf16 would round β near 1 to 1 */
     ATH_CHECK(ath_gdn_gates(f->dev, &a, &b, W(f, L->a_log), false, W(f, L->dt_bias), &g, &beta));
-    ATH_CHECK(wrap(f, &rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, H, dk, dv));
     ATH_CHECK(tmp(f, &o, act, 3, T, H, dv));
     const float scale = (float)(1.0 / sqrt((double)dk));
     for (int64_t t0 = 0; t0 < T; t0 += per) {
+        ATH_CHECK(wrap(f, &rec, ATH_DTYPE_F32, seq(f, t0)->buf[L->recurrent], 3, H, dk, dv));
         ath_tensor qs = q, ks = k, vs = v, gs = g, bs = beta, os = o;
-        if (snap) {
+        if (per == 1) {
             ATH_CHECK(ath_tensor_slice(&q, 0, t0, 1, &qs));
             ATH_CHECK(ath_tensor_slice(&k, 0, t0, 1, &ks));
             ATH_CHECK(ath_tensor_slice(&v, 0, t0, 1, &vs));
@@ -257,10 +266,10 @@ static ath_status gdp(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_te
 
 /* Rows [i0, i0 + n) of the queries over the positions the indexer picks. */
 static ath_status sparse_rows(fwd *f, const ath_tensor *qi, const ath_tensor *wi, const ath_tensor *keys,
-                              const ath_tensor *q, const ath_tensor *kc, const ath_tensor *vc, int64_t i0, float scale,
-                              ath_tensor *o)
+                              const ath_tensor *q, const ath_tensor *kc, const ath_tensor *vc, int64_t i0, int64_t n,
+                              float scale, ath_tensor *o)
 {
-    const int64_t n = f->T - i0, K = f->c->ix_topk;
+    const int64_t K = f->c->ix_topk;
     ath_tensor qis, wis, ps, qs, os, idx, last;
     ATH_CHECK(ath_tensor_slice(qi, 0, i0, n, &qis));
     ATH_CHECK(ath_tensor_slice(wi, 0, i0, n, &wis));
@@ -273,17 +282,57 @@ static ath_status sparse_rows(fwd *f, const ath_tensor *qi, const ath_tensor *wi
     return ath_attn_idx(f->dev, &qs, kc, vc, &idx, &last, scale, f->da, &os);
 }
 
+/* Rows [r0, r0 + n) of the pass, all of state s from position P on: their
+ * keys and values into its cache, their indexer keys into its rows, then
+ * attention, over every position while there are at most ix_topk and over
+ * the indexer's picks past that (qi and wi: the indexer's queries and
+ * weights, needed only then). */
+static ath_status attend(fwd *f, ath_state *s, const ath_m5_layer *L, int64_t P, int64_t r0, int64_t n,
+                         const ath_tensor *k3, const ath_tensor *v3, const ath_tensor *kn, const ath_tensor *q,
+                         const ath_tensor *qi, const ath_tensor *wi, float scale, ath_tensor *o)
+{
+    const ath_m5_config *c = f->c;
+    const int64_t cap = s->capacity, hd = c->head_dim, D = c->ix_dim;
+    ath_tensor kc, vc, keys, ks, vs, kns, ps;
+    char *kv = s->buf[L->kv];
+    ATH_CHECK(wrap(f, &kc, f->act, kv, 3, cap, 1, hd));
+    ATH_CHECK(wrap(f, &vc, f->act, kv + ath_tensor_nbytes(&kc), 3, cap, 1, hd));
+    ATH_CHECK(wrap(f, &keys, f->act, s->buf[L->ix_keys], 2, cap, D, 0));
+    ATH_CHECK(ath_tensor_slice(k3, 0, r0, n, &ks));
+    ATH_CHECK(ath_tensor_slice(v3, 0, r0, n, &vs));
+    ATH_CHECK(ath_tensor_slice(kn, 0, r0, n, &kns));
+    ATH_CHECK(ath_tensor_slice(&f->pos, 0, r0, n, &ps));
+    ATH_CHECK(ath_scatter_rows(f->dev, &ks, &ps, &kc));
+    ATH_CHECK(ath_scatter_rows(f->dev, &vs, &ps, &vc));
+    /* the indexer's key of every token, kept from the first one on */
+    ATH_CHECK(ath_scatter_rows(f->dev, &kns, &ps, &keys));
+
+    /* the first Td queries see at most ix_topk tokens: all of them */
+    int64_t Td = c->ix_topk - P;
+    Td = Td < 0 ? 0 : Td > n ? n : Td;
+    if (Td > 0) {
+        ath_tensor qd, od, pd;
+        ATH_CHECK(ath_tensor_slice(q, 0, r0, Td, &qd));
+        ATH_CHECK(ath_tensor_slice(o, 0, r0, Td, &od));
+        ATH_CHECK(ath_tensor_slice(&f->pos, 0, r0, Td, &pd));
+        ATH_CHECK(ath_attn(f->dev, &qd, &kc, &vc, &pd, scale, f->da, &od));
+    }
+    if (Td < n)
+        ATH_CHECK(sparse_rows(f, qi, wi, &keys, q, &kc, &vc, r0 + Td, n - Td, scale, o));
+    return ATH_OK;
+}
+
 static ath_status attention(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_tensor *y)
 {
     const ath_m5_config *c = f->c;
-    const int64_t T = f->T, cap = f->s->capacity, nh = c->n_heads, hd = c->head_dim, ih = c->ix_heads, D = c->ix_dim;
+    const int64_t T = f->T, nh = c->n_heads, hd = c->head_dim, ih = c->ix_heads, D = c->ix_dim;
     const ath_dtype act = f->act;
     if (f->s->kv != act) {
         ath_log(ATH_LOG_ERROR, "mistral5: the KV cache in %s: only in the activation dtype",
                 ath_dtype_name(f->s->kv));
         return ATH_ERR_UNSUPPORTED;
     }
-    ath_tensor hq, qf, kf, vf, q, k3, v3, kc, vc;
+    ath_tensor hq, qf, kf, vf, q, k3, v3;
     ATH_CHECK(grid(f, h, &hq));
     ATH_CHECK(tmp(f, &qf, act, 2, T, nh * hd, 0));
     ATH_CHECK(tmp(f, &kf, act, 2, T, hd, 0));
@@ -295,40 +344,28 @@ static ath_status attention(fwd *f, const ath_m5_layer *L, const ath_tensor *h, 
         ATH_CHECK(ath_e4m3_quant(f->dev, &kf, KV_BLOCK, &kf));
         ATH_CHECK(ath_e4m3_quant(f->dev, &vf, KV_BLOCK, &vf));
     }
-    char *kv = f->s->buf[L->kv];
-    ATH_CHECK(wrap(f, &kc, act, kv, 3, cap, 1, hd));
-    ATH_CHECK(wrap(f, &vc, act, kv + ath_tensor_nbytes(&kc), 3, cap, 1, hd));
     ATH_CHECK(view(&kf, &k3, 3, T, 1, hd));
     ATH_CHECK(view(&vf, &v3, 3, T, 1, hd));
-    ATH_CHECK(ath_scatter_rows(f->dev, &k3, &f->pos, &kc));
-    ATH_CHECK(ath_scatter_rows(f->dev, &v3, &f->pos, &vc));
 
-    /* the indexer's key of every token, kept from the first one on */
-    ath_tensor ik, kn, keys;
+    /* the indexer's keys */
+    ath_tensor ik, kn;
     ATH_CHECK(tmp(f, &ik, act, 2, T, D, 0));
     ATH_CHECK(tmp(f, &kn, act, 2, T, D, 0));
     ATH_CHECK(mm(f, h, L->ix_k, &ik));
     ATH_CHECK(ath_layernorm(f->dev, &ik, W(f, L->ix_k_norm), W(f, L->ix_k_bias), (float)c->ix_eps, &kn));
     ATH_CHECK(ath_e4m3_quant(f->dev, &kn, KV_BLOCK, &kn));
-    ATH_CHECK(wrap(f, &keys, act, f->s->buf[L->ix_keys], 2, cap, D, 0));
-    ATH_CHECK(ath_scatter_rows(f->dev, &kn, &f->pos, &keys));
 
-    /* the first Td queries see at most ix_topk tokens: all of them */
-    int64_t Td = c->ix_topk - f->P;
-    Td = Td < 0 ? 0 : Td > T ? T : Td;
+    /* the indexer's queries, for the rows past ix_topk: some row is when
+     * the last one is (one sequence), or any one is (f->seqs) */
+    bool sparse = false;
+    for (int64_t r = 0; r < (f->seqs ? T : 1); r++)
+        sparse |= (f->seqs ? seq(f, r)->n_past : f->P + T - 1) >= c->ix_topk;
     const float scale = (float)(1.0 / sqrt((double)hd));
-    ath_tensor o, o_flat, oq;
+    ath_tensor o, o_flat, oq, qi = {0}, wi = {0};
     ATH_CHECK(view(&qf, &q, 3, T, nh, hd));
     ATH_CHECK(tmp(f, &o, act, 3, T, nh, hd));
-    if (Td > 0) {
-        ath_tensor qd, od, pd;
-        ATH_CHECK(ath_tensor_slice(&q, 0, 0, Td, &qd));
-        ATH_CHECK(ath_tensor_slice(&o, 0, 0, Td, &od));
-        ATH_CHECK(ath_tensor_slice(&f->pos, 0, 0, Td, &pd));
-        ATH_CHECK(ath_attn(f->dev, &qd, &kc, &vc, &pd, scale, f->da, &od));
-    }
-    if (Td < T) {
-        ath_tensor qn, qnq, qif, qi, wi;
+    if (sparse) {
+        ath_tensor qn, qnq, qif;
         ATH_CHECK(tmp(f, &qn, act, 2, T, c->hidden, 0));
         ATH_CHECK(ath_layernorm(f->dev, h, W(f, L->ix_q_norm), W(f, L->ix_q_bias), (float)c->ix_eps, &qn));
         ATH_CHECK(grid(f, &qn, &qnq));
@@ -338,7 +375,12 @@ static ath_status attention(fwd *f, const ath_m5_layer *L, const ath_tensor *h, 
         ATH_CHECK(view(&qif, &qi, 3, T, ih, D));
         ATH_CHECK(tmp(f, &wi, act, 2, T, ih, 0));
         ATH_CHECK(mm(f, h, L->ix_w, &wi));
-        ATH_CHECK(sparse_rows(f, &qi, &wi, &keys, &q, &kc, &vc, Td, scale, &o));
+    }
+    if (f->seqs) {
+        for (int64_t r = 0; r < T; r++)   /* a row per sequence (step 20) */
+            ATH_CHECK(attend(f, seq(f, r), L, seq(f, r)->n_past, r, 1, &k3, &v3, &kn, &q, &qi, &wi, scale, &o));
+    } else {
+        ATH_CHECK(attend(f, f->s, L, f->P, 0, T, &k3, &v3, &kn, &q, &qi, &wi, scale, &o));
     }
     ATH_CHECK(view(&o, &o_flat, 2, T, nh * hd, 0));
     ATH_CHECK(grid(f, &o_flat, &oq));
@@ -489,7 +531,7 @@ static ath_status inputs(fwd *f, const int32_t *tokens, const int32_t *pos, ath_
     if (!p)
         return ATH_ERR_NOMEM;
     for (int64_t i = 0; i < T; i++)
-        p[i] = (int32_t)(f->P + i);
+        p[i] = f->seqs ? f->seqs[i]->n_past : (int32_t)(f->P + i);
     if (!f->dev) {
         ATH_CHECK(ath_tensor_init(ids, ATH_DTYPE_I32, 1, one, (void *)tokens, ATH_TIER_RAM));
         return ath_tensor_init(&f->pos, ATH_DTYPE_I32, 1, one, p, ATH_TIER_RAM);
@@ -526,13 +568,10 @@ static ath_status project(fwd *f, const ath_tensor *rows, ath_tensor *dst, bool 
     return ath_stream_sync(f->dev, ATH_STREAM_COMPUTE);
 }
 
-ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h, ath_arena *scratch,
-                          const ath_exec *x)
+static ath_status run(fwd *fp, const ath_batch *b, const ath_hooks *h, ath_arena *scratch)
 {
-    const ath_m5_model *q = m->family_data;
-    fwd f = {.m = m, .q = q, .c = &q->c, .s = s, .a = scratch, .pool = x->pool, .dev = x->dev, .da = x->scratch,
-             .x = x, .act = s->act, .T = b->n_tokens, .P = s->n_past, .eps = (float)q->c.norm_eps,
-             .snap = b->snap};
+    fwd f = *fp;
+    const ath_m5_model *q = f.q;
     const int64_t T = f.T, H = f.c->hidden, S = ATH_M5_STREAMS;
     const bool on_dev = b->flags & ATH_BATCH_DEVICE;
     ath_tensor ids, e, X;
@@ -579,6 +618,35 @@ ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, 
     if (b->logits->shape[0] == 1)
         ATH_CHECK(ath_tensor_slice(&out, 0, out.shape[0] - 1, 1, &last));
     return project(&f, &last, b->logits, on_dev);
+}
+
+ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h, ath_arena *scratch,
+                          const ath_exec *x)
+{
+    const ath_m5_model *q = m->family_data;
+    fwd f = {.m = m, .q = q, .c = &q->c, .s = s, .a = scratch, .pool = x->pool, .dev = x->dev, .da = x->scratch,
+             .x = x, .act = s->act, .T = b->n_tokens, .P = s->n_past, .eps = (float)q->c.norm_eps,
+             .snap = b->snap};
+    return run(&f, b, h, scratch);
+}
+
+/* A row per sequence (step 20): the ops with a state run a row at a time
+ * on its own (gdp, attend), the others on every row at once, as they give
+ * each row the bits it gets alone. */
+ath_status ath_m5_forward_seqs(const ath_model *m, const ath_batch *b, ath_state *const *states, ath_arena *scratch,
+                               const ath_exec *x)
+{
+    const ath_m5_model *q = m->family_data;
+    fwd f = {.m = m, .q = q, .c = &q->c, .s = states[0], .a = scratch, .pool = x->pool, .dev = x->dev,
+             .da = x->scratch, .x = x, .act = states[0]->act, .T = b->n_tokens, .P = states[0]->n_past,
+             .eps = (float)q->c.norm_eps, .seqs = states};
+    for (int32_t i = 0; i < b->n_tokens; i++)
+        if (states[i]->kv != f.act) {
+            ath_log(ATH_LOG_ERROR, "mistral5: the KV cache in %s: only in the activation dtype",
+                    ath_dtype_name(states[i]->kv));
+            return ATH_ERR_UNSUPPORTED;
+        }
+    return run(&f, b, NULL, scratch);
 }
 
 /* ---- the draft head (contract, The MTP head) -------------------------------------------- */

@@ -1,0 +1,4 @@
+tg48@d4096          115.9 tok/s  (min 106.4, max 125.4)  8.627 ms/token, 0.21 of 8 experts per layer on the CPU
+tg48x2@d4096        167.3 tok/s  (min 153.4, max 181.2)  5.977 ms/token, 0.25 of 8 experts per layer on the CPU
+tg48x4@d4096        230.8 tok/s  (min 216.0, max 245.5)  4.333 ms/token, 0.28 of 8 experts per layer on the CPU
+ALLDONE

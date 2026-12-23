@@ -468,3 +468,56 @@ ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *
         s->n_past += b->n_tokens;
     return st;
 }
+
+ath_status ath_model_forward_seqs(const ath_model *m, const ath_batch *b, ath_state *const *states, ath_arena *scratch,
+                                  const ath_exec *x)
+{
+    if (!m || !m->family || !b || !states || !scratch)
+        return bad(ATH_ERR_INVALID_ARG, "missing model, batch, states or scratch arena");
+    if (!m->family->forward_seqs)
+        return bad(ATH_ERR_UNSUPPORTED, "family %s runs one sequence at a time", m->family->name);
+    if (b->n_tokens < 1 || !b->tokens)
+        return bad(ATH_ERR_INVALID_ARG, "empty batch");
+    if (b->hidden || b->snap)
+        return bad(ATH_ERR_INVALID_ARG, "seqs: no hidden rows and no snap");
+    if (b->flags & ~ATH_BATCH_DEVICE)
+        return bad(ATH_ERR_INVALID_ARG, "unknown batch flags 0x%x", b->flags);
+    if ((b->flags & ATH_BATCH_DEVICE) ? !b->pos || !x || !x->dev : b->pos != NULL)
+        return bad(ATH_ERR_INVALID_ARG, "positions are given with a device batch (ATH_BATCH_DEVICE), on a GPU, "
+                                        "and only then");
+    if (b->logits && b->logits->shape[0] != b->n_tokens && b->n_tokens > 1)
+        return bad(ATH_ERR_INVALID_ARG, "seqs: a row of logits per sequence");
+    ATH_CHECK(check_logits(m, b));
+    const ath_exec cpu = {.pool = NULL};
+    if (!x)
+        x = &cpu;
+    if (x->dev && (!x->weights || !x->scratch))
+        return bad(ATH_ERR_INVALID_ARG, "a GPU pass needs the weights on the device and a device scratch arena");
+    for (int32_t i = 0; i < b->n_tokens; i++) {
+        const ath_state *s = states[i];
+        if (!s || !s->buf || !act_ok(s->act))
+            return bad(ATH_ERR_INVALID_ARG, "seqs: state %d not initialized (ath_state_init)", i);
+        if (s->act != states[0]->act)
+            return bad(ATH_ERR_INVALID_ARG, "seqs: the states' activation dtypes differ");
+        if (s->n_past < 0 || s->n_past >= s->capacity)
+            return bad(ATH_ERR_RANGE, "seqs: state %d is full (%d of %d)", i, s->n_past, s->capacity);
+        if (x->dev != s->dev)
+            return bad(ATH_ERR_INVALID_ARG, "seqs: state %d is %s, the pass would run %s", i,
+                       s->dev ? "on a device" : "in host memory", x->dev ? "on a device" : "on the CPU");
+        if (!(b->flags & ATH_BATCH_DEVICE) && (b->tokens[i] < 0 || b->tokens[i] >= m->vocab_size))
+            return bad(ATH_ERR_RANGE, "token %d at index %d is outside the vocabulary [0, %d)", b->tokens[i], i,
+                       m->vocab_size);
+        for (int32_t j = 0; j < i; j++)
+            if (states[j] == s)
+                return bad(ATH_ERR_INVALID_ARG, "seqs: state %d is also state %d", i, j);
+    }
+    ath_arena_pos mark = ath_arena_mark(scratch);
+    ath_dev_arena_pos dmark = x->dev ? ath_dev_arena_mark(x->scratch) : (ath_dev_arena_pos){0};
+    ath_status st = m->family->forward_seqs(m, b, states, scratch, x);
+    if (x->dev)
+        ath_dev_arena_reset(x->scratch, dmark);
+    ath_arena_reset(scratch, mark);
+    for (int32_t i = 0; st == ATH_OK && i < b->n_tokens; i++)
+        states[i]->n_past++;
+    return st;
+}

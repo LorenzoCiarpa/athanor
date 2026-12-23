@@ -9,7 +9,7 @@ One binary, `athanor`, with subcommands. `athanor.c` holds only the dispatch tab
 | `inspect.c` | `athanor inspect` |
 | `chat.c` | `athanor chat` (step 5; on the GPU since step 8, through the decoder since step 9) |
 | `devices.c` | `athanor devices` (step 6) |
-| `bench.c` | `athanor bench` (step 9): ppN and tgN@dD as llama-bench names them, median of measured runs, the JSON report of `docs/BENCHMARKS.md`; `--mtp` decodes with the draft head (step 13) |
+| `bench.c` | `athanor bench` (step 9): ppN and tgN@dD as llama-bench names them, median of measured runs, the JSON report of `docs/BENCHMARKS.md`; `--mtp` decodes with the draft head (step 13); `--seqs n` decodes n sequences at once (step 20) |
 | `serve.c` | `athanor serve` (step 13): the HTTP APIs of `src/net` |
 | `dev/` | development-only helpers, never built into `athanor` |
 
@@ -116,6 +116,7 @@ athanor bench models/Qwen3.5-0.8B -p 512,4096 -n 128 -d 0,4096,32768 -r 5 --json
 - Token ids are pseudo-random (`--seed`), as llama-bench's. Every test runs `--warmup` times unmeasured, then `--reps` times measured from a reset state: the median with min and max.
 - `--mtp` (step 13): the tg tests decode speculatively with the model's draft head (`src/infer/README.md`, Speculative decoding); the context and one more token are the prompt, so that the head runs over it, and the share of passes whose guess was kept is printed and reported (`guesses_kept`).
 - MoE models with experts outside device memory (since 2026-12-22): each tg test also prints the routed experts per layer and token the CPU computed (`cpu_experts_per_layer` in the JSON); `--experts n` sets the slots per layer, `--moves n` the moves per layer and update of the tier (`src/infer/tier.h`). Since 2026-12-23, `--bus p` sets the share (percent) of the experts away from the device that the GPU reads over the bus while the CPU computes the others (MXFP4 experts, Mistral 5; default 50 at first, none since the experts run beside the mixer; 0 for none), and the line adds the experts per layer that went over the bus (`bus_experts_per_layer`). `--embed-dev` keeps a MoE model's embedding table on the device (default: in pinned host memory, its room given to experts).
+- `--seqs n` (step 20, GPU, families with `forward_seqs`): the tg tests decode n sequences at once through `ath_seqdec`, each after its own context (sequence j's is the same ids from j · depth / n on, wrapping around: the same text, other experts); the test is named `tgNxn@dD` and its tok/s counts every sequence's tokens.
 - `--json` writes the report `docs/BENCHMARKS.md` asks for: the hardware (GPU, PCIe link, driver, CPU, RAM, storage), the software (the commit, from `build/gen/version.h`, the compiler, runtime and cuBLASLt versions), the model files with their SHA-256 and Hugging Face revision (`--no-hash` skips the hashes), the workload, the method, every run, and memory from the driver and the kernel.
 
 ## `athanor serve` (step 13)
@@ -123,11 +124,11 @@ athanor bench models/Qwen3.5-0.8B -p 512,4096 -n 128 -d 0,4096,32768 -r 5 --json
 ```
 athanor serve <model_dir> [--host 127.0.0.1] [--port 8080] [--ctx 65536] [--experts n] [--no-think]
               [--max-tokens n] [--server-sampling] [--mtp] [--dump dir] [--quiet] [--kv bf16|q8]
-              [--weights bf16|q8_0]
+              [--weights bf16|q8_0] [--parallel n] [--bus pct]
               [--chunk n] [--snapshots dir] [--snap-ram GiB] [--snap-disk GiB]
 ```
 
-The model behind the HTTP APIs of coding agents: Anthropic Messages (`/v1/messages`, Claude Code), OpenAI Responses (`/v1/responses`, Codex CLI) and OpenAI Chat Completions (`/v1/chat/completions`, OpenCode and most clients), streamed or whole, with tool calls; `/v1/models`. One request at a time; the server never runs a tool. `src/net/README.md` has the endpoints, how requests become messages, the prompt's snapshots and the clients' configuration; `tests/conformance/` runs a task set through the three harnesses.
+The model behind the HTTP APIs of coding agents: Anthropic Messages (`/v1/messages`, Claude Code), OpenAI Responses (`/v1/responses`, Codex CLI) and OpenAI Chat Completions (`/v1/chat/completions`, OpenCode and most clients), streamed or whole, with tool calls; `/v1/models`. One request at a time, or with `--parallel n` (step 20) n at once, decoded together; the server never runs a tool. `src/net/README.md` has the endpoints, how requests become messages, the prompt's snapshots and the clients' configuration; `tests/conformance/` runs a task set through the three harnesses.
 
 ```
 $ athanor serve models/Qwen3.6-35B-A3B --ctx 65536          # step 13, on a model removed at step 15
@@ -140,5 +141,6 @@ serve: messages stream think: prompt 13267 (13138 cached) in 0.95 s, 129 out in 
 - `--ctx`: the context of the server's two states (the conversation and its snapshot), on the GPU before the experts take the rest.
 - `--no-think`: requests that do not say get no thinking. `--server-sampling`: the model card's sampling for every request.
 - `--mtp`: decode with the draft head: the same tokens; on a GPU slower than the default decoder until its passes are recorded too (`src/infer/README.md`).
+- `--parallel <n>` (step 20, up to 16; Mistral 5 and Qwen4): n requests at once, each in a slot of `--ctx` tokens, decoded together; each user gets the tokens they would get alone (`src/net/README.md`, Several users at once). `--bus <pct>`: with MXFP4 experts (Mistral 5) the share of the experts away from the device that the GPU reads over PCIe while the CPU computes the others (as `athanor bench --bus`); with 4 to 8 users 25 to 50 helps, alone it does not.
 - `--dump <dir>`: every request body saved there, to see what a client sends.
 - `--kv q8`, `--weights q8_0`, `--chunk n`: as in `athanor chat`. `--snapshots <dir>` (step 14): prefix snapshots on disk, kept across restarts; the server writes them when it stops (SIGINT or SIGTERM) and when they leave host memory (`src/net/README.md`, The prompt's state).

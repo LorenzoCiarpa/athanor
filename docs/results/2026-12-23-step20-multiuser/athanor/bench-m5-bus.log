@@ -1,0 +1,13 @@
+seqs 4 bus 0
+tg48x4@d4095        120.2 tok/s  (min 108.8, max 131.5)  8.322 ms/token, 3.73 of 10 experts per layer on the CPU
+seqs 4 bus 25
+tg48x4@d4095        133.3 tok/s  (min 124.7, max 142.0)  7.500 ms/token, 2.70 of 10 experts per layer on the CPU, 1.03 over the bus
+seqs 4 bus 50
+tg48x4@d4095        117.6 tok/s  (min 108.6, max 126.6)  8.505 ms/token, 1.79 of 10 experts per layer on the CPU, 1.93 over the bus
+seqs 8 bus 50
+tg48x8@d4095        128.9 tok/s  (min 118.5, max 139.3)  7.760 ms/token, 1.81 of 10 experts per layer on the CPU, 1.89 over the bus
+seqs 8 bus 70
+tg48x8@d4095        109.3 tok/s  (min 100.1, max 118.6)  9.145 ms/token, 1.05 of 10 experts per layer on the CPU, 2.65 over the bus
+seqs 2 bus 50
+tg48x2@d4095         98.5 tok/s  (min 91.8, max 105.3)  10.148 ms/token, 1.60 of 10 experts per layer on the CPU, 1.86 over the bus
+ALLDONE

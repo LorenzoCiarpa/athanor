@@ -89,6 +89,7 @@ const ath_family ath_family_qwen4 = {
     .match = ath_qwen4_match,
     .load = load,
     .forward = ath_qwen4_forward,
+    .forward_seqs = ath_qwen4_forward_seqs,
     .ws_open = ath_qwen4_ws_open,
     .ws_close = ath_qwen4_ws_close,
     .pretokenize_regex = ath_qwen4_pretokenize_regex,

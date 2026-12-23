@@ -7,7 +7,8 @@
  * (text, thinking, tool calls), which go to the API's writer through an
  * ath_gen_sink as they come.
  *
- * One sequence at a time. A recurrent state cannot be rolled back, so the
+ * One sequence at a time, or several (step 20, below). A recurrent state
+ * cannot be rolled back, so the
  * state is kept as a snapshot after each prompt's stable part (the
  * conversation up to its last message, as `athanor chat` does); a request
  * whose prompt extends that part starts from the snapshot and runs only
@@ -31,6 +32,7 @@
 #define ATH_NET_GEN_H
 
 #include "core/rng.h"
+#include "core/threads.h"
 #include "infer/engine.h"
 #include "infer/prefix.h"
 #include "infer/spec.h"
@@ -76,6 +78,8 @@ typedef struct {
 typedef struct {
     bool (*begin)(void *u, const ath_gen_result *res);
     bool (*wait)(void *u);
+    bool (*alive)(void *u);   /* before begin: whether the client is still there (step 20:
+                               * a request waiting for a free sequence); NULL: it is */
     bool (*text)(void *u, const char *s, size_t n);
     bool (*thinking)(void *u, const char *s, size_t n);
     bool (*tool_begin)(void *u, const char *name);
@@ -97,7 +101,15 @@ typedef struct {
     const char *snap_dir;    /* prefix snapshots on disk (step 14); NULL: none     */
     uint64_t snap_ram;       /* their budget in host memory, 0: the default        */
     uint64_t snap_disk;      /* on disk, 0: the default                            */
+    int32_t parallel;        /* sequences decoded at once (step 20); 0 or 1: one at a
+                              * time, as before                                     */
+    int32_t bus;             /* MoE, MXFP4 experts: the share of those away from the
+                              * device the GPU reads over PCIe (ath_place_opts.bus);
+                              * 0: the tier's default, -1: none                     */
 } ath_gen_opts;
+
+typedef struct ath_gen_slot ath_gen_slot;
+typedef struct ath_gen_job  ath_gen_job;
 
 typedef struct {
     ath_model       m;
@@ -126,6 +138,21 @@ typedef struct {
     int32_t         ctx;
     int32_t         chunk;
     ath_arena      *a;
+    /* step 20: with parallel > 1, a thread of the engine serves the requests
+     * of every connection's thread: par slots, each a state of ctx tokens,
+     * decoded together (ath_seqdec) while one runs a piece of its prompt */
+    int32_t         par;             /* slots; 0: one request at a time (above)        */
+    ath_gen_slot   *slots;
+    ath_seqdec      sd;
+    pthread_mutex_t mu;              /* the queue and the jobs' shared fields          */
+    pthread_cond_t  work;            /* a job queued or cancelled                      */
+    pthread_t       sched;
+    bool            sched_on, quit;
+    ath_gen_job    *queue;           /* waiting for a slot, oldest first               */
+    uint64_t        clock;           /* slot use and admission order                   */
+    uint64_t        n_jobs;
+    uint64_t        seed;
+    pthread_mutex_t serial;          /* one request at a time without slots            */
 } ath_gen;
 
 /* Open the model in dir with its tokenizer, on the GPU when there is one. */
@@ -136,7 +163,8 @@ void       ath_gen_close(ath_gen *g);
 ath_status ath_gen_tokens(ath_gen *g, const ath_gen_request *r, ath_tokens *out, ath_arena *a);
 
 /* Run r: prefill (from the snapshot when it fits), decode, events to sink.
- * Working memory in a. */
+ * Working memory in a. Safe to call from several threads at once (step
+ * 20): with slots the requests run together, otherwise one at a time. */
 ath_status ath_gen_run(ath_gen *g, const ath_gen_request *r, const ath_gen_sink *sink, ath_gen_result *res,
                        ath_arena *a);
 

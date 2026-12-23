@@ -543,6 +543,142 @@ ATH_TEST(engine_moe_placement)
     ath_arena_free(&a);
 }
 
+/* The largest logit, the lowest id among equals (the sampler's greedy rule). */
+static int32_t argmax(const float *x, int64_t n)
+{
+    int64_t best = 0;
+    for (int64_t i = 1; i < n; i++)
+        if (x[i] > x[best])
+            best = i;
+    return (int32_t)best;
+}
+
+/* Step 20: several sequences in one pass (ath_model_forward_seqs) give
+ * each the logits it gets alone, bit for bit, whatever the other rows and
+ * their order; and the batched decoder (ath_seqdec, recorded and replayed)
+ * chooses the tokens a decoder of each sequence alone chooses, with a
+ * presence penalty on one of them. One prompt goes past graph_until (Mistral
+ * 5: attention over the indexer's picks). On a checkpoint named by
+ * ATH_SEQS_DIR whose family has forward_seqs (models/Mistral5-Nano-95B-A7B:
+ * about two minutes, so not by default). */
+ATH_TEST(engine_seqs)
+{
+    GPU_OR_SKIP();
+    const char *dir = getenv("ATH_SEQS_DIR");
+    if (!dir || !*dir)
+        ATH_SKIP("set ATH_SEQS_DIR to a checkpoint whose family runs several sequences at once");
+    enum { NS = 3, NG = 6, ND = 5 };
+    ath_arena a;
+    ath_arena_init(&a, 0);
+    ath_model m;
+    ATH_REQUIRE_OK(ath_model_open(&m, &a, dir));
+    if (!m.family->forward_seqs) {
+        ath_model_close(&m);
+        ath_arena_free(&a);
+        ATH_SKIP("the family runs one sequence at a time");
+    }
+    ath_engine e;
+    const ath_place_opts po = {.slots = -1, .dense_q8 = true};
+    ATH_REQUIRE_OK(ath_engine_open_tier(&e, &m, 0, m.n_experts ? &po : NULL, &a));
+    ath_arena scratch;
+    ath_arena_init(&scratch, 0);
+    const int64_t V = m.vocab_size, ids = V < 100000 ? V : 100000;
+    const int32_t len[NS] = {37, 300, (m.graph_until > 0 ? m.graph_until : 500) + 5};
+    ath_state A[NS], B[NS], D[NS], E[NS];
+    int32_t tok[NS];
+    float *want = ath_arena_alloc(&a, (size_t)(NS * V) * sizeof(float), 64);
+    float *got = ath_arena_alloc(&a, (size_t)(NS * V) * sizeof(float), 64);
+    int32_t *prompt = ath_arena_alloc(&a, (size_t)len[NS - 1] * sizeof(int32_t), 64);
+    ATH_REQUIRE(want && got && prompt);
+    for (int i = 0; i < NS; i++) {
+        const int32_t cap = len[i] + NG + ND + 4;
+        ATH_REQUIRE_OK(ath_engine_state(&e, &A[i], ATH_DTYPE_BF16, cap, &a));
+        ATH_REQUIRE_OK(ath_engine_state(&e, &B[i], ATH_DTYPE_BF16, cap, &a));
+        ATH_REQUIRE_OK(ath_engine_state(&e, &D[i], ATH_DTYPE_BF16, cap, &a));
+        ATH_REQUIRE_OK(ath_engine_state(&e, &E[i], ATH_DTYPE_BF16, cap, &a));
+        for (int32_t k = 0; k < len[i]; k++)
+            prompt[k] = (int32_t)(((int64_t)k * 7919 + 104729 * (i + 1)) % ids);
+        ath_tensor l = f32_tensor(want, 1, V);
+        ATH_REQUIRE_OK(ath_model_forward(&m, &(ath_batch){.tokens = prompt, .n_tokens = len[i], .logits = &l}, &A[i],
+                                         NULL, &scratch, &e.exec));
+        ATH_REQUIRE_OK(ath_state_copy(&B[i], &A[i], &m));
+        tok[i] = argmax(want, V);
+    }
+    /* the rows of each step: every sequence, some, in another order */
+    static const int32_t rows[NG][NS + 1] = {{3, 0, 1, 2}, {3, 0, 1, 2}, {2, 2, 0}, {1, 1}, {3, 1, 2, 0}, {3, 0, 1, 2}};
+    int64_t differ = 0, total = 0;
+    for (int k = 0; k < NG; k++) {
+        const int32_t n = rows[k][0];
+        ath_state *bs[NS];
+        int32_t bt[NS];
+        for (int32_t r = 0; r < n; r++) {
+            const int32_t i = rows[k][1 + r];
+            ath_tensor l = f32_tensor(want + (int64_t)r * V, 1, V);
+            ATH_REQUIRE_OK(ath_model_forward(&m, &(ath_batch){.tokens = &tok[i], .n_tokens = 1, .logits = &l}, &A[i],
+                                             NULL, &scratch, &e.exec));
+            bs[r] = &B[i];
+            bt[r] = tok[i];
+        }
+        ath_tensor l = f32_tensor(got, n, V);
+        ATH_REQUIRE_OK(ath_model_forward_seqs(&m, &(ath_batch){.tokens = bt, .n_tokens = n, .logits = &l}, bs,
+                                              &scratch, &e.exec));
+        for (int32_t r = 0; r < n; r++) {
+            const int32_t i = rows[k][1 + r];
+            ATH_EXPECT(B[i].n_past == A[i].n_past);
+            for (int64_t v = 0; v < V; v++)
+                differ += memcmp(&got[r * V + v], &want[r * V + v], sizeof(float)) != 0;
+            total += V;
+            tok[i] = argmax(want + (int64_t)r * V, V);
+        }
+    }
+    printf("    %d sequences, prompts of %d, %d and %d tokens: %lld of %lld logits differ from each one alone\n", NS,
+           len[0], len[1], len[2], (long long)differ, (long long)total);
+    ATH_EXPECT(differ == 0);
+
+    /* the batched decoder against a decoder per sequence */
+    static const ath_sampler greedy = {0, 0, 1, 0, 0}, penalized = {0, 0, 1, 0, 1.5f};
+    int32_t dt[NS][ND], et[NS][ND];
+    for (int i = 0; i < NS; i++) {
+        ATH_REQUIRE_OK(ath_state_copy(&D[i], &A[i], &m));
+        ATH_REQUIRE_OK(ath_state_copy(&E[i], &A[i], &m));
+        ath_decoder dc;
+        ATH_REQUIRE_OK(ath_decoder_open(&dc, &e, &D[i], i == 1 ? &penalized : &greedy, &a));
+        int32_t t = tok[i];
+        for (int k = 0; k < ND; k++) {
+            ATH_REQUIRE_OK(ath_decoder_step(&dc, t, 0.5, &t));
+            dt[i][k] = t;
+        }
+        ath_decoder_close(&dc);
+    }
+    ath_seqdec sd;
+    ATH_REQUIRE_OK(ath_seqdec_open(&sd, &e, 4, &a));
+    ath_seq sq[NS];
+    int32_t t[NS];
+    double u[NS];
+    for (int i = 0; i < NS; i++) {
+        sq[i] = (ath_seq){.s = &E[i], .p = i == 1 ? penalized : greedy};
+        ATH_REQUIRE_OK(ath_seqdec_seen(&sd, &sq[i].seen));
+        t[i] = tok[i];
+        u[i] = 0.5;
+    }
+    for (int k = 0; k < ND; k++) {
+        ATH_REQUIRE_OK(ath_seqdec_step(&sd, sq, NS, t, u, t));
+        for (int i = 0; i < NS; i++)
+            et[i][k] = t[i];
+    }
+    printf("    the batched decoder: %lld steps, %lld recorded; tokens %s each decoder alone\n", (long long)sd.steps,
+           (long long)sd.records, memcmp(dt, et, sizeof dt) == 0 ? "equal to" : "DIFFER from");
+    ATH_EXPECT(memcmp(dt, et, sizeof dt) == 0);
+    ATH_EXPECT(sd.records == 1);
+    for (int i = 0; i < NS; i++)
+        ath_seqdec_free_seen(&sd, sq[i].seen);
+    ath_seqdec_close(&sd);
+    ath_arena_free(&scratch);
+    ath_engine_close(&e);
+    ath_model_close(&m);
+    ath_arena_free(&a);
+}
+
 /* ---- the gate: greedy generation on the real checkpoint ------------------------- */
 
 static const char *golden_dir(void)
@@ -562,16 +698,6 @@ static double now(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
-}
-
-/* The largest logit, the lowest id among equals (the sampler's greedy rule). */
-static int32_t argmax(const float *x, int64_t n)
-{
-    int64_t best = 0;
-    for (int64_t i = 1; i < n; i++)
-        if (x[i] > x[best])
-            best = i;
-    return (int32_t)best;
 }
 
 static int32_t *json_ints(ath_arena *a, const ath_json *arr, int64_t *n)
@@ -716,7 +842,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(engine_without_gpu), ATH_TEST_ENTRY(engine_weights), ATH_TEST_ENTRY(engine_state),
     ATH_TEST_ENTRY(engine_pieces),     ATH_TEST_ENTRY(engine_decoder),
     ATH_TEST_ENTRY(engine_snapshots), ATH_TEST_ENTRY(engine_decoder_presence),      ATH_TEST_ENTRY(generate_golden),
-    ATH_TEST_ENTRY(engine_moe_placement),
+    ATH_TEST_ENTRY(engine_moe_placement), ATH_TEST_ENTRY(engine_seqs),
 };
 
 int main(int argc, char **argv)

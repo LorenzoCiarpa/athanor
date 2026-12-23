@@ -78,6 +78,7 @@ const ath_family ath_family_mistral5 = {
     .match = ath_m5_match,
     .load = load,
     .forward = ath_m5_forward,
+    .forward_seqs = ath_m5_forward_seqs,
     .draft = ath_m5_draft,
     .snap = true,
     .pretokenize_regex = ath_m5_pretokenize_regex,

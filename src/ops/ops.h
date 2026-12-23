@@ -566,7 +566,8 @@ typedef struct ath_moe_experts {
  * (invariant 7). The rule depends on the choices and the places only, so
  * the CPU and the device apply it alike. */
 #define ATH_MOE_BUS_PICK(j, bus) ((((int64_t)(j) + 1) * (bus) + 99) / 100 > ((int64_t)(j) * (bus) + 99) / 100)
-#define ATH_MOE_BUS_CHOICES 64   /* passes with more choices than this leave it all to the CPU */
+#define ATH_MOE_BUS_CHOICES 256  /* passes with more choices than this leave it all to the CPU (step 20:
+                                  * 64 until then; 16 sequences of 10 choices now take it) */
 
 /* Q8_0 rows regrouped for the CPU (core/tensor.h, ATH_DTYPE_Q8_0_R16): the
  * same values. src Q8_0 [rows, K], dst Q8_0_R16 [rows, K], K a multiple of

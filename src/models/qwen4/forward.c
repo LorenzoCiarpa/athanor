@@ -56,7 +56,12 @@ typedef struct {
      * start of the pass (ple_queue) */
     ath_tensor               ple_rows[ATH_QWEN4_MAX_PLE];
     bool                     ple_pending;   /* queued, not yet waited for */
+    ath_state *const        *seqs;  /* forward_seqs (step 20): row i's state;
+                                     * NULL: every row is s's             */
 } fwd;
+
+/* The state of row r. */
+static ath_state *seq(const fwd *f, int64_t r) { return f->seqs ? f->seqs[r] : f->s; }
 
 /* ---- tensors ------------------------------------------------------------------- */
 
@@ -191,9 +196,19 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen4_layer *L, const ath_ten
     /* the convolution over all channels, then q, k, v as column ranges of
      * its output, read where they are (Qwen3.5's, step 10) */
     ath_tensor conv_state, mixed, q, k, v;
-    ATH_CHECK(wrap(f, &conv_state, act, f->s->buf[L->conv_state], 2, c->conv_kernel - 1, conv_dim, 0));
     ATH_CHECK(tmp(f, &mixed, act, 2, T, conv_dim, 0));
-    ATH_CHECK(ath_conv(f->dev, &qkv, W(f, L->conv), &conv_state, ATH_ACT_SILU, &mixed));
+    /* the ops with a state: on every row at once, or (f->seqs, step 20) a
+     * row at a time on its sequence's state */
+    const int64_t per = f->seqs ? 1 : T;
+    for (int64_t t0 = 0; t0 < T; t0 += per) {
+        ath_tensor xs = qkv, ms = mixed;
+        ATH_CHECK(wrap(f, &conv_state, act, seq(f, t0)->buf[L->conv_state], 2, c->conv_kernel - 1, conv_dim, 0));
+        if (per == 1) {
+            ATH_CHECK(ath_tensor_slice(&qkv, 0, t0, 1, &xs));
+            ATH_CHECK(ath_tensor_slice(&mixed, 0, t0, 1, &ms));
+        }
+        ATH_CHECK(ath_conv(f->dev, &xs, W(f, L->conv), &conv_state, ATH_ACT_SILU, &ms));
+    }
     const size_t es = ath_dtype_size(act);
     ATH_CHECK(wrap(f, &q, act, mixed.data, 3, T, nk, dk));
     ATH_CHECK(wrap(f, &k, act, (char *)mixed.data + (size_t)key_dim * es, 3, T, nk, dk));
@@ -204,10 +219,21 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen4_layer *L, const ath_ten
     ATH_CHECK(tmp(f, &g, ATH_DTYPE_F32, 2, T, nv, 0));
     ATH_CHECK(tmp(f, &beta, act, 2, T, nv, 0));
     ATH_CHECK(ath_gdn_gates(f->dev, &a, &b, W(f, L->a_log), false, W(f, L->dt_bias), &g, &beta));
-    ATH_CHECK(wrap(f, &rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, nv, dk, dv));
     ATH_CHECK(tmp(f, &o, act, 3, T, nv, dv));
-    ATH_CHECK(ath_gdn(f->dev, &q, &k, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), L2NORM_EPS, false, &rec, f->da,
-                      &o));
+    for (int64_t t0 = 0; t0 < T; t0 += per) {
+        ath_tensor qs = q, ks = k, vs = v, gs = g, bs = beta, os = o;
+        ATH_CHECK(wrap(f, &rec, ATH_DTYPE_F32, seq(f, t0)->buf[L->recurrent], 3, nv, dk, dv));
+        if (per == 1) {
+            ATH_CHECK(ath_tensor_slice(&q, 0, t0, 1, &qs));
+            ATH_CHECK(ath_tensor_slice(&k, 0, t0, 1, &ks));
+            ATH_CHECK(ath_tensor_slice(&v, 0, t0, 1, &vs));
+            ATH_CHECK(ath_tensor_slice(&g, 0, t0, 1, &gs));
+            ATH_CHECK(ath_tensor_slice(&beta, 0, t0, 1, &bs));
+            ATH_CHECK(ath_tensor_slice(&o, 0, t0, 1, &os));
+        }
+        ATH_CHECK(ath_gdn(f->dev, &qs, &ks, &vs, &gs, &bs, (float)(1.0 / sqrt((double)dk)), L2NORM_EPS, false, &rec,
+                          f->da, &os));
+    }
 
     ath_tensor o_rows, z_rows, on, on_flat;
     ATH_CHECK(view(&o, &o_rows, 2, T * nv, dv, 0));
@@ -226,11 +252,12 @@ static ath_status gated_deltanet(fwd *f, const ath_qwen4_layer *L, const ath_ten
  * then attention over them (ath_attn_idx). The launches do not depend on
  * the positions (the groups of the whole cache, the positions in device
  * memory), so a decode step past graph_until is recorded once (step 17). */
-static ath_status sparse_rows(fwd *f, const ath_qwen4_layer *L, const ath_tensor *qk, const ath_tensor *qr,
-                              const ath_tensor *kc, const ath_tensor *vc, int64_t i0, float scale, ath_tensor *o)
+static ath_status sparse_rows(fwd *f, ath_state *s, const ath_qwen4_layer *L, const ath_tensor *qk,
+                              const ath_tensor *qr, const ath_tensor *kc, const ath_tensor *vc, int64_t i0, int64_t Ts,
+                              float scale, ath_tensor *o)
 {
     const ath_qwen4_config *c = f->c;
-    const int64_t T = f->T, D = c->ix_dim, R = c->ix_ratio, GB = c->ix_budget / R, Ts = T - i0;
+    const int64_t D = c->ix_dim, R = c->ix_ratio, GB = c->ix_budget / R;
     const int64_t ixh = c->ix_heads, rs = GB * R + R - 1;
     const ath_dtype act = f->act;
     /* the indexer's queries of the sparse rows: QK-norm per head, then RoPE */
@@ -247,7 +274,7 @@ static ath_status sparse_rows(fwd *f, const ath_qwen4_layer *L, const ath_tensor
     ATH_CHECK(view(&qn, &qn3, 3, Ts, ixh, D));
     ATH_CHECK(tmp(f, &qrot, act, 3, Ts, ixh, D));
     ATH_CHECK(ath_rope(f->dev, &qn3, &ps, c->rope_dim, (float)c->rope_theta, &qrot));
-    ATH_CHECK(wrap(f, &comp, act, f->s->buf[L->ix_tail], 2, f->s->capacity / R, D, 0));
+    ATH_CHECK(wrap(f, &comp, act, s->buf[L->ix_tail], 2, s->capacity / R, D, 0));
     /* the keys of each query, then attention over them */
     ATH_CHECK(tmp(f, &idx, ATH_DTYPE_I32, 2, Ts, rs, 0));
     ATH_CHECK(tmp(f, &last, ATH_DTYPE_I32, 1, Ts, 0, 0));
@@ -263,27 +290,65 @@ static ath_status sparse_rows(fwd *f, const ath_qwen4_layer *L, const ath_tensor
  * to every key up to themselves, the others to the keys the indexer picks.
  * First the indexer's state: the keys of the call's tokens, then the
  * compressed key of every group they complete. */
+/* Rows [r0, r0 + n) of the pass, all of state s from position P on: the
+ * indexer's state (their keys, the compressed key of every group they
+ * complete), their keys and values into the cache, then attention. */
+static ath_status attend(fwd *f, ath_state *s, const ath_qwen4_layer *L, int64_t P, int64_t r0, int64_t n,
+                         const ath_tensor *newk, const ath_tensor *k_new, const ath_tensor *v_new,
+                         const ath_tensor *qk, const ath_tensor *qr, float scale, ath_tensor *o)
+{
+    const ath_qwen4_config *c = f->c;
+    const int64_t cap = s->capacity, nkv = c->n_kv_heads, hd = c->head_dim, D = c->ix_dim, R = c->ix_ratio;
+    const ath_dtype act = f->act;
+    int64_t Td = 0;   /* the dense queries: at most ix_budget / ix_ratio complete groups up to them */
+    while (Td < n && (P + Td + 1) / R <= c->ix_budget / R)
+        Td++;
+    char *kv = s->buf[L->kv];
+    ath_tensor kc, vc, keys, comp, nks, kns, vns, ps;
+    ATH_CHECK(wrap(f, &kc, act, kv, 3, cap, nkv, hd));
+    ATH_CHECK(wrap(f, &vc, act, kv + ath_tensor_nbytes(&kc), 3, cap, nkv, hd));
+    ATH_CHECK(wrap(f, &keys, act, s->buf[L->ix_keys], 2, cap, D, 0));
+    ATH_CHECK(wrap(f, &comp, act, s->buf[L->ix_tail], 2, cap / R, D, 0));
+    ATH_CHECK(ath_tensor_slice(newk, 0, r0, n, &nks));
+    ATH_CHECK(ath_tensor_slice(k_new, 0, r0, n, &kns));
+    ATH_CHECK(ath_tensor_slice(v_new, 0, r0, n, &vns));
+    ATH_CHECK(ath_tensor_slice(&f->pos, 0, r0, n, &ps));
+    ATH_CHECK(ath_scatter_rows(f->dev, &nks, &ps, &keys));
+    ATH_CHECK(ath_ix_compress(f->dev, &keys, &ps, R, W(f, L->ix_k_norm), NOFF, f->eps, c->rope_dim,
+                              (float)c->rope_theta, 0, &comp));
+    ATH_CHECK(ath_scatter_rows(f->dev, &kns, &ps, &kc));
+    ATH_CHECK(ath_scatter_rows(f->dev, &vns, &ps, &vc));
+
+    /* the dense queries over the cache up to their positions, the others
+     * over the keys the indexer picks */
+    if (Td > 0) {
+        ath_tensor qd, od, pd;
+        ATH_CHECK(ath_tensor_slice(qr, 0, r0, Td, &qd));
+        ATH_CHECK(ath_tensor_slice(o, 0, r0, Td, &od));
+        ATH_CHECK(ath_tensor_slice(&f->pos, 0, r0, Td, &pd));
+        ATH_CHECK(ath_attn(f->dev, &qd, &kc, &vc, &pd, scale, f->da, &od));
+    }
+    if (Td < n)
+        ATH_CHECK(sparse_rows(f, s, L, qk, qr, &kc, &vc, r0 + Td, n - Td, scale, o));
+    return ATH_OK;
+}
+
 static ath_status attention(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath_tensor *y)
 {
     const ath_qwen4_config *c = f->c;
-    const int64_t T = f->T, P = f->P, cap = f->s->capacity;
+    const int64_t T = f->T;
     const int64_t nh = c->n_heads, nkv = c->n_kv_heads, hd = c->head_dim;
-    const int64_t D = c->ix_dim, R = c->ix_ratio, ixh = c->ix_heads;
+    const int64_t D = c->ix_dim, ixh = c->ix_heads;
     const ath_dtype act = f->act;
-    if (f->s->kv != act) {
-        ath_log(ATH_LOG_ERROR, "qwen4: the KV cache in %s: only in the activation dtype (step 17)",
-                ath_dtype_name(f->s->kv));
-        return ATH_ERR_UNSUPPORTED;
-    }
-    int64_t Td = 0;   /* the dense queries: at most ix_budget / ix_ratio complete groups up to them */
-    while (Td < T && (P + Td + 1) / R <= c->ix_budget / R)
-        Td++;
+    for (int64_t r = 0; r < (f->seqs ? T : 1); r++)
+        if (seq(f, r)->kv != act) {
+            ath_log(ATH_LOG_ERROR, "qwen4: the KV cache in %s: only in the activation dtype (step 17)",
+                    ath_dtype_name(seq(f, r)->kv));
+            return ATH_ERR_UNSUPPORTED;
+        }
 
     /* projections: query and gate, keys, values, the indexer's queries and key */
-    char *kv = f->s->buf[L->kv];
-    ath_tensor kc, vc, qg, k, v_new, v_flat, qk;
-    ATH_CHECK(wrap(f, &kc, act, kv, 3, cap, nkv, hd));
-    ATH_CHECK(wrap(f, &vc, act, kv + ath_tensor_nbytes(&kc), 3, cap, nkv, hd));
+    ath_tensor qg, k, v_new, v_flat, qk, newk;
     ATH_CHECK(tmp(f, &qg, act, 2, T, nh * 2 * hd, 0));
     ATH_CHECK(tmp(f, &k, act, 2, T, nkv * hd, 0));
     ATH_CHECK(tmp(f, &v_new, act, 3, T, nkv, hd));
@@ -292,18 +357,10 @@ static ath_status attention(fwd *f, const ath_qwen4_layer *L, const ath_tensor *
     const ath_tensor *pw[] = {W(f, L->q_proj), W(f, L->k_proj), W(f, L->v_proj), W(f, L->ix_qk)};
     ath_tensor *po[] = {&qg, &k, &v_flat, &qk};
     ATH_CHECK(ath_matmul_n(f->dev, f->pool, h, 4, pw, po));
-
-    /* the indexer's state */
-    ath_tensor keys, newk, comp;
-    ATH_CHECK(wrap(f, &keys, act, f->s->buf[L->ix_keys], 2, cap, D, 0));
-    ATH_CHECK(wrap(f, &comp, act, f->s->buf[L->ix_tail], 2, cap / R, D, 0));
     ATH_CHECK(tmp(f, &newk, act, 2, T, D, 0));
     ATH_CHECK(copy_cols(f, &qk, ixh * D, &newk));
-    ATH_CHECK(ath_scatter_rows(f->dev, &newk, &f->pos, &keys));
-    ATH_CHECK(ath_ix_compress(f->dev, &keys, &f->pos, R, W(f, L->ix_k_norm), NOFF, f->eps, c->rope_dim,
-                              (float)c->rope_theta, 0, &comp));
 
-    /* query and gate apart, QK-norm, RoPE; the new keys and values into the cache */
+    /* query and gate apart, QK-norm, RoPE */
     ath_tensor qg_rows, q, q_rows, gate, gate_rows, k_rows, qn, kn, qn3, kn3, qr, k_new;
     ATH_CHECK(tmp(f, &q, act, 3, T, nh, hd));
     ATH_CHECK(tmp(f, &gate, act, 3, T, nh, hd));
@@ -323,25 +380,16 @@ static ath_status attention(fwd *f, const ath_qwen4_layer *L, const ath_tensor *
     ATH_CHECK(tmp(f, &k_new, act, 3, T, nkv, hd));
     ATH_CHECK(ath_rope(f->dev, &qn3, &f->pos, c->rope_dim, (float)c->rope_theta, &qr));
     ATH_CHECK(ath_rope(f->dev, &kn3, &f->pos, c->rope_dim, (float)c->rope_theta, &k_new));
-    ATH_CHECK(ath_scatter_rows(f->dev, &k_new, &f->pos, &kc));
-    ATH_CHECK(ath_scatter_rows(f->dev, &v_new, &f->pos, &vc));
 
-    /* attention: the dense queries over the cache up to their positions, the
-     * others over the keys the indexer picks */
+    /* the states and attention: the call's rows, or a row per sequence */
     ath_tensor o, o_flat, gate_flat, og;
     const float scale = (float)(1.0 / sqrt((double)hd));
     ATH_CHECK(tmp(f, &o, act, 3, T, nh, hd));
-    if (Td == T) {
-        ATH_CHECK(ath_attn(f->dev, &qr, &kc, &vc, &f->pos, scale, f->da, &o));
+    if (f->seqs) {
+        for (int64_t r = 0; r < T; r++)
+            ATH_CHECK(attend(f, seq(f, r), L, seq(f, r)->n_past, r, 1, &newk, &k_new, &v_new, &qk, &qr, scale, &o));
     } else {
-        if (Td > 0) {
-            ath_tensor qd, od, pd;
-            ATH_CHECK(ath_tensor_slice(&qr, 0, 0, Td, &qd));
-            ATH_CHECK(ath_tensor_slice(&o, 0, 0, Td, &od));
-            ATH_CHECK(ath_tensor_slice(&f->pos, 0, 0, Td, &pd));
-            ATH_CHECK(ath_attn(f->dev, &qd, &kc, &vc, &pd, scale, f->da, &od));
-        }
-        ATH_CHECK(sparse_rows(f, L, &qk, &qr, &kc, &vc, Td, scale, &o));
+        ATH_CHECK(attend(f, f->s, L, f->P, 0, T, &newk, &k_new, &v_new, &qk, &qr, scale, &o));
     }
     ATH_CHECK(view(&o, &o_flat, 2, T, nh * hd, 0));
     ATH_CHECK(view(&gate, &gate_flat, 2, T, nh * hd, 0));
@@ -523,7 +571,14 @@ static ath_status ngram_rows(fwd *f, const ath_qwen4_ple *p, ath_tensor *e)
     if (!hist || !rows || !f->ids)
         return hist && rows ? ATH_ERR_INVALID_ARG : ATH_ERR_NOMEM;
     ATH_CHECK(htmp(f, e, f->act, 2, f->T, f->c->ple_dim, 0));
-    ngram_fill(f->c, p, f->s->buf[p->ids_state], f->P > 0, f->ids, f->T, f->act, e->data, hist, rows);
+    if (!f->seqs) {
+        ngram_fill(f->c, p, f->s->buf[p->ids_state], f->P > 0, f->ids, f->T, f->act, e->data, hist, rows);
+        return ATH_OK;
+    }
+    const size_t row = (size_t)f->c->ple_dim * ath_dtype_size(f->act);
+    for (int64_t r = 0; r < f->T; r++)   /* a row per sequence (step 20) */
+        ngram_fill(f->c, p, f->seqs[r]->buf[p->ids_state], f->seqs[r]->n_past > 0, f->ids + r, 1, f->act,
+                   (char *)e->data + (size_t)r * row, hist, rows);
     return ATH_OK;
 }
 
@@ -614,13 +669,15 @@ static ath_status ple_queue(fwd *f, const ath_tensor *ids)
         ATH_CHECK(tmp(f, &f->ple_rows[i], f->act, 2, T, D, 0));
     ATH_CHECK(ath_event_record(d, &ws->ready, ATH_STREAM_COMPUTE));
     ATH_CHECK(ath_stream_wait(d, ATH_STREAM_D2H, &ws->ready));
-    for (int64_t t0 = 0; t0 < T; t0 += WS_TOKENS) {
-        const int64_t n = T - t0 < WS_TOKENS ? T - t0 : WS_TOKENS;
+    /* pieces of the call's tokens, or (f->seqs, step 20) a row per sequence */
+    const int64_t piece = f->seqs ? 1 : WS_TOKENS;
+    for (int64_t t0 = 0; t0 < T; t0 += piece) {
+        const int64_t n = T - t0 < piece ? T - t0 : piece;
         ple_job *j;
         ATH_CHECK(ws_job(ws, &j));
         *j = (ple_job){.ws = ws, .T = (int32_t)n, .act = f->act};
         for (int32_t i = 0; i < c->n_ple; i++)
-            j->ids_state[i] = f->s->buf[f->q->ple[i].ids_state];
+            j->ids_state[i] = seq(f, t0)->buf[f->q->ple[i].ids_state];
         ATH_CHECK(ath_copy(d, ws->in, (const int32_t *)ids->data + t0, (size_t)n * sizeof(int32_t), ATH_STREAM_D2H));
         ATH_CHECK(ath_copy(d, ws->in + WS_TOKENS, (const int32_t *)f->pos.data + t0, sizeof(int32_t), ATH_STREAM_D2H));
         ATH_CHECK(ath_host_call(d, ATH_STREAM_D2H, ple_run, j));
@@ -725,8 +782,16 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
     ATH_CHECK(ath_rmsnorm_groups(f->dev, &gv, W(f, p->norm_conv), G, NOFF, f->eps, &gvn));
     ATH_CHECK(tmp(f, &cv, act, 2, T, HC, 0));
     const int64_t S = (int64_t)(c->ple_conv - 1) * c->ngram;   /* the convolution's last inputs */
-    ATH_CHECK(wrap(f, &conv_state, act, f->s->buf[p->conv_state], 2, S, HC, 0));
-    ATH_CHECK(ath_conv_dilated(f->dev, &gvn, W(f, p->conv), &conv_state, c->ngram, ATH_ACT_SILU, &cv));
+    const int64_t per = f->seqs ? 1 : T;   /* a row per sequence (step 20) */
+    for (int64_t t0 = 0; t0 < T; t0 += per) {
+        ath_tensor xs = gvn, ys = cv;
+        ATH_CHECK(wrap(f, &conv_state, act, seq(f, t0)->buf[p->conv_state], 2, S, HC, 0));
+        if (per == 1) {
+            ATH_CHECK(ath_tensor_slice(&gvn, 0, t0, 1, &xs));
+            ATH_CHECK(ath_tensor_slice(&cv, 0, t0, 1, &ys));
+        }
+        ATH_CHECK(ath_conv_dilated(f->dev, &xs, W(f, p->conv), &conv_state, c->ngram, ATH_ACT_SILU, &ys));
+    }
     ATH_CHECK(ath_add(f->dev, &gv, &cv, &gv));
     return ath_add(f->dev, X, &gv, X);
 }
@@ -749,16 +814,12 @@ static ath_status layer(fwd *f, int32_t l, ath_tensor *X)
     return ath_hc_inject(f->dev, X, &y, &w, G, X);
 }
 
-ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
-                             ath_arena *scratch, const ath_exec *x_)
+static ath_status run(fwd *fp, const ath_batch *b, const ath_hooks *h, ath_arena *scratch)
 {
-    const ath_qwen4_model *q = m->family_data;
-    const ath_qwen4_config *c = &q->c;
-    fwd f = {
-        .m = m, .q = q, .c = c, .s = s, .a = scratch, .pool = x_->pool, .dev = x_->dev, .da = x_->scratch,
-        .w = x_->dev ? x_->weights : NULL, .x = x_, .act = s->act, .T = b->n_tokens, .P = s->n_past,
-        .eps = (float)c->rms_eps,
-    };
+    fwd f = *fp;
+    const ath_model *m = f.m;
+    const ath_qwen4_model *q = f.q;
+    const ath_qwen4_config *c = f.c;
     const int64_t T = f.T, H = c->hidden, G = c->hc;
     const bool on_dev = b->flags & ATH_BATCH_DEVICE;
     if (b->hidden) {
@@ -778,7 +839,7 @@ ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *
         ath_tensor pos_host;
         ATH_CHECK(htmp(&f, &pos_host, ATH_DTYPE_I32, 1, T, 0, 0));
         for (int64_t i = 0; i < T; i++)
-            ((int32_t *)pos_host.data)[i] = (int32_t)(f.P + i);
+            ((int32_t *)pos_host.data)[i] = f.seqs ? f.seqs[i]->n_past : (int32_t)(f.P + i);
         if (f.dev) {
             ATH_CHECK(tmp(&f, &ids, ATH_DTYPE_I32, 1, T, 0, 0));
             ATH_CHECK(tmp(&f, &f.pos, ATH_DTYPE_I32, 1, T, 0, 0));
@@ -827,4 +888,32 @@ ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *
         return ATH_OK;
     ATH_CHECK(ath_copy(f.dev, b->logits->data, logits.data, ath_tensor_nbytes(&logits), ATH_STREAM_COMPUTE));
     return ath_stream_sync(f.dev, ATH_STREAM_COMPUTE);
+}
+
+ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
+                             ath_arena *scratch, const ath_exec *x_)
+{
+    const ath_qwen4_model *q = m->family_data;
+    fwd f = {
+        .m = m, .q = q, .c = &q->c, .s = s, .a = scratch, .pool = x_->pool, .dev = x_->dev, .da = x_->scratch,
+        .w = x_->dev ? x_->weights : NULL, .x = x_, .act = s->act, .T = b->n_tokens, .P = s->n_past,
+        .eps = (float)q->c.rms_eps,
+    };
+    return run(&f, b, h, scratch);
+}
+
+/* A row per sequence (step 20): the ops with a state (the n-gram rows and
+ * their convolution, the GDN's, attend) run a row at a time on its own,
+ * the others on every row at once, as they give each row the bits it gets
+ * alone. */
+ath_status ath_qwen4_forward_seqs(const ath_model *m, const ath_batch *b, ath_state *const *states,
+                                  ath_arena *scratch, const ath_exec *x_)
+{
+    const ath_qwen4_model *q = m->family_data;
+    fwd f = {
+        .m = m, .q = q, .c = &q->c, .s = states[0], .a = scratch, .pool = x_->pool, .dev = x_->dev,
+        .da = x_->scratch, .w = x_->dev ? x_->weights : NULL, .x = x_, .act = states[0]->act, .T = b->n_tokens,
+        .P = states[0]->n_past, .eps = (float)q->c.rms_eps, .seqs = states,
+    };
+    return run(&f, b, NULL, scratch);
 }

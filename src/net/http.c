@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -272,6 +273,14 @@ typedef struct {
     ath_arena a;          /* the request's memory, reset after each one         */
     ath_buf   in;         /* bytes read and not yet taken by a request          */
     bool      continued;  /* 100-continue sent for the request being read        */
+    /* step 20: each connection has a thread, so that a request runs while
+     * another one does (the generation decides how they share the model) */
+    pthread_t          th;
+    bool               running;    /* th exists (the accepting thread's)   */
+    int                finished;   /* th is through (atomic)               */
+    ath_http_handler   h;
+    void              *ctx;
+    const volatile int *stop;
 } conn;
 
 ath_status ath_http_listen(ath_http_server *s, const char *host, int port)
@@ -371,61 +380,92 @@ static bool serve_conn(conn *c, ath_http_handler h, void *ctx)
     }
 }
 
-ath_status ath_http_run(ath_http_server *s, ath_http_handler h, void *ctx, const volatile int *stop)
+/* A connection's thread: its requests one after the other, until it
+ * closes or the server stops. */
+static void *conn_main(void *arg)
 {
-    conn conns[ATH_HTTP_MAX_CONNS];
-    for (int i = 0; i < ATH_HTTP_MAX_CONNS; i++)
-        conns[i].fd = -1;
-    struct pollfd pf[ATH_HTTP_MAX_CONNS + 1];
-    int map[ATH_HTTP_MAX_CONNS + 1];
-    while (!stop || !*stop) {
-        int n = 0;
-        pf[n] = (struct pollfd){.fd = s->listen_fd, .events = POLLIN};
-        map[n++] = -1;
-        for (int i = 0; i < ATH_HTTP_MAX_CONNS; i++)
-            if (conns[i].fd >= 0) {
-                pf[n] = (struct pollfd){.fd = conns[i].fd, .events = POLLIN};
-                map[n++] = i;
-            }
-        int r = poll(pf, (nfds_t)n, 300);
+    conn *c = arg;
+    char buf[65536];
+    for (;;) {
+        if (c->stop && *c->stop)
+            break;
+        struct pollfd p = {.fd = c->fd, .events = POLLIN};
+        int r = poll(&p, 1, 300);
         if (r < 0 && errno == EINTR)
             continue;
         if (r < 0)
-            return ATH_ERR_IO;
-        for (int k = 0; k < n; k++) {
-            if (!pf[k].revents)
-                continue;
-            if (map[k] < 0) {
-                int fd = accept(s->listen_fd, NULL, NULL);
-                if (fd < 0)
-                    continue;
-                int slot = -1;
-                for (int i = 0; i < ATH_HTTP_MAX_CONNS && slot < 0; i++)
-                    if (conns[i].fd < 0)
-                        slot = i;
-                if (slot < 0) {
-                    close(fd);
-                    continue;
-                }
-                int one = 1;
-                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   /* events go out at once */
-                conns[slot].fd = fd;
-                conns[slot].continued = false;
-                ath_arena_init(&conns[slot].a, 0);
-                ath_buf_init(&conns[slot].in, &conns[slot].a);
-                continue;
-            }
-            conn *c = &conns[map[k]];
-            char buf[65536];
-            ssize_t got = recv(c->fd, buf, sizeof buf, 0);
-            if (got < 0 && errno == EINTR)
-                continue;
-            if (got <= 0 || ath_buf_append(&c->in, buf, (size_t)got) != ATH_OK || !serve_conn(c, h, ctx))
-                conn_close(c);
+            break;
+        if (r == 0)
+            continue;
+        ssize_t got = recv(c->fd, buf, sizeof buf, 0);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0 || ath_buf_append(&c->in, buf, (size_t)got) != ATH_OK || !serve_conn(c, c->h, c->ctx))
+            break;
+    }
+    conn_close(c);
+    __atomic_store_n(&c->finished, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* The connections whose threads are through: joined, their places free. */
+static void reap(conn *conns, bool all)
+{
+    for (int i = 0; i < ATH_HTTP_MAX_CONNS; i++) {
+        conn *c = &conns[i];
+        if (c->running && (all || __atomic_load_n(&c->finished, __ATOMIC_ACQUIRE))) {
+            pthread_join(c->th, NULL);
+            c->running = false;
         }
     }
+}
+
+ath_status ath_http_run(ath_http_server *s, ath_http_handler h, void *ctx, const volatile int *stop)
+{
+    static conn conns[ATH_HTTP_MAX_CONNS];   /* the threads point here: not on this stack's frame */
+    memset(conns, 0, sizeof conns);
     for (int i = 0; i < ATH_HTTP_MAX_CONNS; i++)
-        if (conns[i].fd >= 0)
-            conn_close(&conns[i]);
-    return ATH_OK;
+        conns[i].fd = -1;
+    ath_status st = ATH_OK;
+    while (!stop || !*stop) {
+        reap(conns, false);
+        struct pollfd pf = {.fd = s->listen_fd, .events = POLLIN};
+        int r = poll(&pf, 1, 300);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            st = ATH_ERR_IO;
+            break;
+        }
+        if (r == 0)
+            continue;
+        int fd = accept(s->listen_fd, NULL, NULL);
+        if (fd < 0)
+            continue;
+        int slot = -1;
+        for (int i = 0; i < ATH_HTTP_MAX_CONNS && slot < 0; i++)
+            if (!conns[i].running)
+                slot = i;
+        if (slot < 0) {
+            close(fd);
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   /* events go out at once */
+        conn *c = &conns[slot];
+        *c = (conn){.fd = fd, .h = h, .ctx = ctx, .stop = stop};
+        ath_arena_init(&c->a, 0);
+        ath_buf_init(&c->in, &c->a);
+        if (pthread_create(&c->th, NULL, conn_main, c)) {
+            conn_close(c);
+            continue;
+        }
+        c->running = true;
+    }
+    /* stopping: a request still running sees its socket go, and ends */
+    for (int i = 0; i < ATH_HTTP_MAX_CONNS; i++)
+        if (conns[i].running && !__atomic_load_n(&conns[i].finished, __ATOMIC_ACQUIRE) && conns[i].fd >= 0)
+            shutdown(conns[i].fd, SHUT_RDWR);
+    reap(conns, true);
+    return st;
 }
