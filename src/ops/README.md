@@ -213,7 +213,7 @@ Backward functions for each op are added in phase 4 (T1) in the same files, with
 | Path | Where | Bits |
 | --- | --- | --- |
 | reference | `matmul.c` (`dot_mxfp4_ref`), `moe.c` (`ath_moe_expert_ref` with `gate` NULL) | canonical |
-| CPU | `mxfp4.c`: per 64 weights a byte shuffle and three `vpdpbusd`; read by `ath_matmul_fast` and `moe_cpu.c` | canonical |
+| CPU | `mxfp4.c`: per 64 weights a byte shuffle and three `vpdpbusd`; read by `ath_matmul_fast` and `moe_cpu.c`. The activations' quantization 16 lanes at a time too, and block by block (`ath_fp4_prepare_block`, 2026-12-23): `moe_cpu.c` quantizes h as its first phase computes it, one run of the pool fewer per share | canonical |
 | GPU, decode | `cuda/mxfp4.cu`, `fp4_rows`: 32 rows per block, a half-warp each, 256 contiguous bytes of weights per load | canonical |
 | GPU, prompts | `cuda/mxfp4.cu`, `fp4_mma`: `mma` m16n8k32 with `block_scale`, e2m1 by e4m3, the scales as exponent bytes; needs `sm_120a`, for which the Makefile compiles this file alone | within a bf16 step; the same bits wherever an expert is |
 

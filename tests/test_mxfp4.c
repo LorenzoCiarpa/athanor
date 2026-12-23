@@ -162,6 +162,49 @@ ATH_TEST(mxfp4_activations)
     ATH_EXPECT(isnan(inf.d) && ath_fp4_act(INFINITY, inf.inv) == 0);
 }
 
+/* The quantization with AVX-512 against the one-lane one, byte for byte,
+ * whole rows and block by block in any order: zeros, ties of both
+ * roundings, an infinity, a NaN, a negative zero. */
+ATH_TEST(mxfp4_prepare)
+{
+    static const int64_t Ks[] = {32, 96, 160, 768, 4096};
+    static float x[4096];
+    static uint8_t one[4 * 4096 + 1024] __attribute__((aligned(64))), all[sizeof one] __attribute__((aligned(64)));
+    static uint8_t blk[sizeof one] __attribute__((aligned(64)));
+    int64_t blocks = 0;
+    for (size_t ki = 0; ki < ATH_ARRAY_LEN(Ks); ki++) {
+        const int64_t K = Ks[ki], nb = K / 32;
+        for (int64_t b = 0; b < nb; b++) {
+            const int e = (int)(b * 37 % 240) - 120;             /* the block's scale, about 2^e */
+            for (int i = 0; i < 32; i++) {
+                const float sgn = i & 1 ? -1.0f : 1.0f;
+                float v;
+                switch (b % 6) {
+                case 0: v = 0.0f; break;
+                case 1: v = ldexpf(rnd(-1, 1), e); break;
+                case 2: v = i == 0 ? ldexpf(448.0f, e) : sgn * ldexpf((float)(i % 16) + 0.5f, e - 9); break;
+                case 3: v = i == 0 ? ldexpf(448.0f, e) : sgn * ldexpf((float)(17 + 2 * (i % 8)), e - 9 + i % 5); break;
+                case 4: v = i == 7 ? (b & 1 ? -INFINITY : NAN) : rnd(-1, 1); break;
+                default: v = i == 3 ? -0.0f : ldexpf(rnd(-1, 1), e) * (i % 4 ? 1.0f : 0x1p-12f); break;
+                }
+                x[32 * b + i] = v;
+            }
+        }
+        const size_t n = ath_fp4_act_bytes(K);
+        memset(one, 0x5a, n), memset(all, 0x5a, n), memset(blk, 0x5a, n);
+        setenv("ATH_CPU_NO_AVX512", "1", 1);
+        ath_fp4_prepare(x, K, one);
+        unsetenv("ATH_CPU_NO_AVX512");
+        ath_fp4_prepare(x, K, all);
+        for (int64_t b = nb - 1; b >= 0; b--)
+            ath_fp4_prepare_block(x + 32 * b, K, b, blk, ath_fp4_simd());
+        ATH_EXPECT(memcmp(one, all, n) == 0 && memcmp(one, blk, n) == 0);
+        blocks += nb;
+    }
+    printf("  %lld blocks quantized alike by both paths and block by block (AVX-512 %s)\n", (long long)blocks,
+           ath_fp4_simd() ? "yes" : "no: one path");
+}
+
 ATH_TEST(mxfp4_relu2_tanh)
 {
     double worst = 0;
@@ -515,7 +558,8 @@ ATH_TEST(gpu_mxfp4_experts)
 }
 
 static const ath_test_case tests[] = {
-    ATH_TEST_ENTRY(mxfp4_format),     ATH_TEST_ENTRY(mxfp4_activations), ATH_TEST_ENTRY(mxfp4_relu2_tanh),
+    ATH_TEST_ENTRY(mxfp4_format),     ATH_TEST_ENTRY(mxfp4_activations), ATH_TEST_ENTRY(mxfp4_prepare),
+    ATH_TEST_ENTRY(mxfp4_relu2_tanh),
     ATH_TEST_ENTRY(mxfp4_matmul),     ATH_TEST_ENTRY(mxfp4_experts_cpu),
     ATH_TEST_ENTRY(gpu_mxfp4_matmul), ATH_TEST_ENTRY(gpu_mxfp4_experts),
 };

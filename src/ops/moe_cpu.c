@@ -19,8 +19,8 @@
  * of the canonical tree.
  *
  * MXFP4 experts (step 19) have two matrices, no gate, and are read as the
- * checkpoint stores them: the activations are quantized once per token, then
- * once per hidden row (mxfp4.c).
+ * checkpoint stores them: the activations are quantized once per token, and
+ * h block by block as the first phase computes it (mxfp4.c).
  *
  * Without AVX-512 (or for Q8_0 host copies) the same operations run one lane
  * at a time; the tests compare both with the reference bit for bit.
@@ -193,28 +193,27 @@ static void down_task(void *ctx, int32_t t, int32_t n)
     }
 }
 
-/* The same three phases for MXFP4 experts: h = act(w1 x) over the rows of
- * w1, h quantized item by item, w2 h over the rows of w2. */
+/* MXFP4 experts in two phases: h = act(w1 x) over the rows of w1, block by
+ * block of 32 rows, each block of h quantized as soon as it is there (a
+ * block's scale is its own: ath_fp4_prepare_block); then w2 h over the rows
+ * of w2. (Until 2026-12-23 h was quantized item by item in a phase of its
+ * own: 22 of a decode share's 246 µs.) */
 static void fp4_up_task(void *ctx, int32_t t, int32_t n)
 {
     const job *j = ctx;
-    const int64_t rows = j->n_groups * j->I, H = j->H, E = j->ex->n_experts;
-    for (int64_t r = rows * t / n; r < rows * (t + 1) / n; r++) {
-        const group *g = &j->gr[r / j->I];
-        const int64_t i = r % j->I;
+    const int64_t nb = j->I / ATH_MXFP4_BLOCK, units = j->n_groups * nb, H = j->H, E = j->ex->n_experts;
+    for (int64_t u = units * t / n; u < units * (t + 1) / n; u++) {
+        const group *g = &j->gr[u / nb];
+        const int64_t b = u % nb;
         const uint8_t *w = j->ex->host_tab[E + g->e], *s = w + j->I * H / 2;
+        for (int64_t i = b * ATH_MXFP4_BLOCK; i < (b + 1) * ATH_MXFP4_BLOCK; i++)
+            for (int64_t m = g->first; m < g->first + g->n; m++)
+                j->h[m * j->I + i] = ath_round_to(
+                    j->act, ath_relu2_tanh(ath_fp4_dot(w + i * H / 2, s + i * H / ATH_MXFP4_BLOCK,
+                                                       j->xa + (size_t)j->it[m].t * j->xb, H, j->avx512)));
         for (int64_t m = g->first; m < g->first + g->n; m++)
-            j->h[m * j->I + i] = ath_round_to(
-                j->act, ath_relu2_tanh(ath_fp4_dot(w + i * H / 2, s + i * H / ATH_MXFP4_BLOCK,
-                                                   j->xa + (size_t)j->it[m].t * j->xb, H, j->avx512)));
+            ath_fp4_prepare_block(j->h + m * j->I + b * ATH_MXFP4_BLOCK, j->I, b, j->ha + (size_t)m * j->hb, j->avx512);
     }
-}
-
-static void fp4_mid_task(void *ctx, int32_t t, int32_t n)
-{
-    const job *j = ctx;
-    for (int64_t m = j->n_items * t / n; m < j->n_items * (t + 1) / n; m++)
-        ath_fp4_prepare(j->h + m * j->I, j->I, j->ha + (size_t)m * j->hb);
 }
 
 static void fp4_down_task(void *ctx, int32_t t, int32_t n)
@@ -250,7 +249,6 @@ static ath_status fp4_run(job *j, const ath_tensor *x, ath_pool *pool, ath_arena
     }
     const int32_t threads = ath_pool_threads(pool);
     ath_pool_run(pool, threads, fp4_up_task, j);
-    ath_pool_run(pool, threads, fp4_mid_task, j);
     ath_pool_run(pool, threads, fp4_down_task, j);
     return ATH_OK;
 }

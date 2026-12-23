@@ -155,6 +155,10 @@ static inline ATH_HD float ath_relu2_tanh(float x)
 size_t ath_fp4_act_bytes(int64_t K);
 /* x [K] quantized, in the layout the dot product reads. */
 void   ath_fp4_prepare(const float *x, int64_t K, void *act);
+/* Block b alone (x its 32 values): blocks are quantized independently, so
+ * threads can each write their own (2026-12-23: the CPU's experts quantize
+ * h as they compute it). simd as ath_fp4_dot's. */
+void   ath_fp4_prepare_block(const float *x, int64_t K, int64_t b, void *act, bool simd);
 /* One canonical dot product: w a row's K / 2 bytes, s its K / 32 scales. */
 float  ath_fp4_dot(const uint8_t *w, const uint8_t *s, const void *act, int64_t K, bool simd);
 /* Whether this CPU has what the fast path needs (and ATH_CPU_NO_AVX512 is

@@ -12,6 +12,12 @@
  * each byte of |a| and adds groups of four in int32. The three sums are
  * combined with shifts, and eight registers (16 blocks) reduce to one that
  * holds the 16 block sums S_b, one per lane, which is the canonical P.
+ *
+ * The quantization (2026-12-23) takes 16 activations at a time with AVX-512
+ * too: both roundings of ath_fp4_act on every lane, the one for its
+ * magnitude kept, the same bytes as one lane at a time (the tests compare
+ * them). A block depends on its own 32 values only, so ath_fp4_prepare_block
+ * lets threads quantize the blocks they computed.
  */
 #include "ops/mxfp4.h"
 
@@ -36,31 +42,25 @@ size_t ath_fp4_act_bytes(int64_t K)
     return (n + 63) / 64 * 64;
 }
 
-void ath_fp4_prepare(const float *x, int64_t K, void *act)
+/* One block's 32 activations x into its place p in the planes, its scale to *d. */
+static void block_scalar(const float *x, uint8_t *p, float *d)
 {
-    uint8_t *planes = act;
-    float *da = (float *)(planes + chunks(K) * 4 * CHUNK);
-    if (K % CHUNK)
-        memset(planes + (chunks(K) - 1) * 4 * CHUNK, 0, 4 * CHUNK);
-    for (int64_t b = 0; b < K / 32; b++) {
-        uint32_t amax = 0;
-        for (int i = 0; i < 32; i++) {
-            uint32_t u;
-            memcpy(&u, &x[32 * b + i], sizeof u);
-            u &= 0x7fffffffu;
-            amax = u > amax ? u : amax;
-        }
-        const ath_fp4_sa sa = ath_fp4_block(amax);
-        da[b] = sa.d;
-        uint8_t *p = planes + b / 2 * 4 * CHUNK + b % 2 * 32;
-        for (int i = 0; i < 32; i++) {
-            const int32_t a = ath_fp4_act(x[32 * b + i], sa.inv);
-            const uint32_t m = (uint32_t)(a < 0 ? -a : a);
-            p[i] = (uint8_t)m;
-            p[CHUNK + i] = (uint8_t)(m >> 8);
-            p[2 * CHUNK + i] = (uint8_t)(m >> 16);
-            p[3 * CHUNK + i] = a < 0 ? 8 : 0;
-        }
+    uint32_t amax = 0;
+    for (int i = 0; i < 32; i++) {
+        uint32_t u;
+        memcpy(&u, &x[i], sizeof u);
+        u &= 0x7fffffffu;
+        amax = u > amax ? u : amax;
+    }
+    const ath_fp4_sa sa = ath_fp4_block(amax);
+    *d = sa.d;
+    for (int i = 0; i < 32; i++) {
+        const int32_t a = ath_fp4_act(x[i], sa.inv);
+        const uint32_t m = (uint32_t)(a < 0 ? -a : a);
+        p[i] = (uint8_t)m;
+        p[CHUNK + i] = (uint8_t)(m >> 8);
+        p[2 * CHUNK + i] = (uint8_t)(m >> 16);
+        p[3 * CHUNK + i] = a < 0 ? 8 : 0;
     }
 }
 
@@ -105,6 +105,40 @@ AVX512 static inline __m512i add4(const __m512i r[4])
     const __m512i a = _mm512_add_epi32(_mm512_unpacklo_epi32(r[0], r[1]), _mm512_unpackhi_epi32(r[0], r[1]));
     const __m512i b = _mm512_add_epi32(_mm512_unpacklo_epi32(r[2], r[3]), _mm512_unpackhi_epi32(r[2], r[3]));
     return _mm512_add_epi32(_mm512_unpacklo_epi64(a, b), _mm512_unpackhi_epi64(a, b));
+}
+
+/* The same, 16 activations at a time: both roundings of ath_fp4_act on
+ * every lane, the one for its magnitude kept. */
+AVX512 static void block_avx512(const float *x, uint8_t *p, float *d)
+{
+    const __m512i mag = _mm512_set1_epi32(0x7fffffff);
+    const __m512 x0 = _mm512_loadu_ps(x), x1 = _mm512_loadu_ps(x + 16);
+    const __m512i u0 = _mm512_and_si512(_mm512_castps_si512(x0), mag), u1 = _mm512_and_si512(_mm512_castps_si512(x1), mag);
+    const ath_fp4_sa sa = ath_fp4_block(_mm512_reduce_max_epu32(_mm512_max_epu32(u0, u1)));
+    *d = sa.d;
+    if (sa.inv == 0.0f) {                       /* zeros, or not finite */
+        for (int q = 0; q < 4; q++)
+            memset(p + q * CHUNK, 0, 32);
+        return;
+    }
+    const __m512 inv = _mm512_set1_ps(sa.inv), sixteen = _mm512_set1_ps(16.0f);
+    for (int h = 0; h < 2; h++) {
+        const __m512 xv = h ? x1 : x0;
+        const __m512 v = _mm512_mul_ps(_mm512_castsi512_ps(h ? u1 : u0), inv);
+        const __m512 low = _mm512_roundscale_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512i ub = _mm512_castps_si512(v);
+        ub = _mm512_add_epi32(ub, _mm512_add_epi32(_mm512_set1_epi32(0x7ffff),
+                                                   _mm512_and_si512(_mm512_srli_epi32(ub, 20), _mm512_set1_epi32(1))));
+        ub = _mm512_and_si512(ub, _mm512_set1_epi32((int)0xfff00000u));
+        const __m512 r = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v, sixteen, _CMP_LT_OQ), _mm512_castsi512_ps(ub), low);
+        const __m512i m = _mm512_cvttps_epi32(r);
+        const __mmask16 neg = _mm512_cmp_ps_mask(xv, _mm512_setzero_ps(), _CMP_LT_OQ) & _mm512_test_epi32_mask(m, m);
+        _mm_storeu_si128((__m128i *)(p + 16 * h), _mm512_cvtepi32_epi8(m));
+        _mm_storeu_si128((__m128i *)(p + CHUNK + 16 * h), _mm512_cvtepi32_epi8(_mm512_srli_epi32(m, 8)));
+        _mm_storeu_si128((__m128i *)(p + 2 * CHUNK + 16 * h), _mm512_cvtepi32_epi8(_mm512_srli_epi32(m, 16)));
+        _mm_storeu_si128((__m128i *)(p + 3 * CHUNK + 16 * h),
+                         _mm512_cvtepi32_epi8(_mm512_maskz_mov_epi32(neg, _mm512_set1_epi32(8))));
+    }
 }
 
 AVX512 static float dot_avx512(const uint8_t *w, const uint8_t *s, const uint8_t *planes, const float *da, int64_t K)
@@ -158,6 +192,30 @@ bool ath_fp4_simd(void)
 #else
     return false;
 #endif
+}
+
+void ath_fp4_prepare_block(const float *x, int64_t K, int64_t b, void *act, bool simd)
+{
+    uint8_t *planes = act;
+    float *da = (float *)(planes + chunks(K) * 4 * CHUNK);
+    if (K % CHUNK && b == K / 32 - 1)           /* the last chunk's other half: zeros */
+        memset(planes + (chunks(K) - 1) * 4 * CHUNK, 0, 4 * CHUNK);
+    uint8_t *p = planes + b / 2 * 4 * CHUNK + b % 2 * 32;
+#ifdef HAVE_X86
+    if (simd) {
+        block_avx512(x, p, da + b);
+        return;
+    }
+#endif
+    (void)simd;
+    block_scalar(x, p, da + b);
+}
+
+void ath_fp4_prepare(const float *x, int64_t K, void *act)
+{
+    const bool simd = ath_fp4_simd();
+    for (int64_t b = 0; b < K / 32; b++)
+        ath_fp4_prepare_block(x + 32 * b, K, b, act, simd);
 }
 
 float ath_fp4_dot(const uint8_t *w, const uint8_t *s, const void *act, int64_t K, bool simd)
