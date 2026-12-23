@@ -12,6 +12,13 @@
 #include <string.h>
 #include <time.h>
 
+static double mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
 #define DEFAULT_CHUNK 4096
 
 static ath_status par_open(ath_gen *g, int32_t n, ath_dtype kv);
@@ -306,11 +313,16 @@ static ath_status prefill(ath_gen *g, const ath_tokens *ids, size_t shared, size
     if (start < stable && 4 * stable < g->snap_n && g->snap_misses < 2)
         stable = start;   /* no new snapshot */
     if (start < stable) {
-        ATH_CHECK(feed(g, ids->ids, start, stable, false, sink, cancel));
+        /* a template that marks no answer's start (Mistral 5): the stable
+         * part is the whole prompt, and its last piece gives the logits */
+        const bool whole = stable == ids->n;
+        ATH_CHECK(feed(g, ids->ids, start, stable, whole, sink, cancel));
         if (*cancel)
             return ATH_OK;
         ATH_CHECK(keep_snapshot(g, ids, stable));
         g->snap_misses = 0;
+        if (whole)
+            return ATH_OK;
         if (sink->wait && !sink->wait(sink->u)) {
             *cancel = true;
             return ATH_OK;
@@ -569,8 +581,10 @@ static ath_status run_one(ath_gen *g, const ath_gen_request *r, const ath_gen_si
     double carry = -1;
     if (g->mtp)
         g->spec.p = r->sampler;
-    if (limit > 0)
+    if (limit > 0) {
         ATH_CHECK(ath_sample_ref(&g->logits, &r->sampler, ath_rng_uniform(&g->rng), &g->scratch, &next));
+        res->first_at = mono_s();
+    }
     for (; n_gen < limit && !e.cancel && e.stop_hit < 0; n_gen++) {
         if (n_gen > 0 && g->mtp) {
             if (qi == nq) {
@@ -638,7 +652,7 @@ static ath_status run_one(ath_gen *g, const ath_gen_request *r, const ath_gen_si
  * strings, the sink), while the engine's thread (sched_main) does all the
  * work on the device: it gives a waiting job a free slot (the one whose
  * state its prompt continues, else the one unused the longest), runs a
- * piece of one slot's prompt per round (smaller while others decode), and
+ * piece of one slot's prompt per round (up to the chunk), and
  * one step of every decoding slot at once (ath_seqdec). Each user gets the
  * tokens the model gives them alone, whatever the others do. Snapshots go
  * to the store (host memory, disk): the shared part, the stable part.
@@ -658,6 +672,7 @@ struct ath_gen_job {
     int32_t        n_out;
     int32_t        pieces;       /* prompt pieces run: a keep-alive each       */
     size_t         cached;       /* prompt tokens that did not run              */
+    double         first_at;     /* when the first token was chosen (mono_s)   */
     bool           begun;        /* cached is known                             */
     bool           ended;        /* the end token                               */
     bool           cancel;       /* the connection asks to stop                 */
@@ -778,7 +793,7 @@ static ath_status slot_piece(ath_gen *g, ath_gen_slot *sl, int32_t chunk, bool *
     int kind = 0;   /* 1: the shared part, 2: the stable part */
     if (j->shared > at && j->shared < j->n && !ath_prefix_has(g->store, j->ids, (int32_t)j->shared))
         goal = j->shared, kind = 1;
-    else if (j->stable > at && j->stable < j->n)
+    else if (j->stable > at && j->stable <= j->n)   /* the whole prompt, when nothing marks the answer's start */
         goal = j->stable, kind = 2;
     const size_t end = goal - at > (size_t)chunk ? at + (size_t)chunk : goal;
     for (size_t i = at; i < end; i++)
@@ -815,6 +830,8 @@ static void slot_finish(ath_gen *g, ath_gen_slot *sl, ath_status err)
 static bool slot_token(ath_gen *g, ath_gen_slot *sl, int32_t t)
 {
     ath_gen_job *j = sl->job;
+    if (!j->first_at)
+        j->first_at = mono_s();
     pthread_cond_signal(&j->cv);
     if (t == g->eos[0] || t == g->eos[1]) {
         j->ended = true;
@@ -897,14 +914,19 @@ static void *sched_main(void *arg)
 
         /* a piece of a prompt */
         ath_status pst = ATH_OK;
-        bool pf_done = false, pf_begun = false;
+        bool pf_done = false;
         int32_t first = -1;
-        size_t kept = 0;
         if (pf) {
             if (!pf->begun) {
                 pst = slot_reuse(g, pf, pf->job);
-                pf->begun = pf_begun = pst == ATH_OK;
-                kept = pf->seen.n;   /* before the first piece */
+                if (pst == ATH_OK) {   /* the client hears of it before the first piece runs */
+                    pf->begun = true;
+                    pthread_mutex_lock(&g->mu);
+                    pf->job->cached = pf->seen.n;
+                    pf->job->begun = true;
+                    pthread_cond_signal(&pf->job->cv);
+                    pthread_mutex_unlock(&g->mu);
+                }
             }
             if (pst == ATH_OK)
                 pst = slot_piece(g, pf, g->chunk, &pf_done);
@@ -936,10 +958,6 @@ static void *sched_main(void *arg)
         pthread_mutex_lock(&g->mu);
         if (pf) {
             ath_gen_job *j = pf->job;
-            if (pf_begun) {
-                j->cached = kept;
-                j->begun = true;
-            }
             j->pieces++;
             pthread_cond_signal(&j->cv);
             if (pst != ATH_OK) {
@@ -1052,6 +1070,7 @@ static ath_status run_par(ath_gen *g, const ath_gen_request *r, const ath_gen_si
         pthread_cond_wait(&j->cv, &g->mu);
     const bool ended = j->ended;
     const ath_status err = j->err;
+    res->first_at = j->first_at;
     pthread_mutex_unlock(&g->mu);
     pthread_cond_destroy(&j->cv);
     ATH_CHECK(st);

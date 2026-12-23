@@ -32,7 +32,7 @@ Paths work with and without the `/v1` prefix; a query string is ignored (Claude 
 
 ## The prompt's state
 
-A recurrent state cannot be rolled back, so `gen.c` keeps a snapshot after each prompt's stable part (the conversation up to its last message, as `athanor chat` does) and a request goes on from:
+A recurrent state cannot be rolled back, so `gen.c` keeps a snapshot after each prompt's stable part (the conversation up to its last message, as `athanor chat` does; with a template that marks no answer's start, Mistral 5's, the whole prompt) and a request goes on from:
 
 1. the state itself, when it holds a prefix of the new prompt (an agent's loop of tool calls usually does: the model's turn renders back as it was generated);
 2. else the longest prefix of the new prompt among the snapshot on the device and the store's snapshots (step 14: `src/infer/prefix.h`, in host memory and, with `--snapshots <dir>`, on disk across restarts);

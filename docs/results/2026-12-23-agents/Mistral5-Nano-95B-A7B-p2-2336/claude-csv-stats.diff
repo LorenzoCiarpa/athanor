@@ -1,0 +1,33 @@
+ result.txt |  1 +
+ stats.py   | 17 +++++++++++++++++
+ 2 files changed, 18 insertions(+)
+diff --git a/result.txt b/result.txt
+new file mode 100644
+index 0000000..d92cc64
+--- /dev/null
++++ b/result.txt
+@@ -0,0 +1 @@
++69.42
+diff --git a/stats.py b/stats.py
+new file mode 100644
+index 0000000..4908528
+--- /dev/null
++++ b/stats.py
+@@ -0,0 +1,17 @@
++import csv
++from pathlib import Path
++
++
++def main():
++    data_path = Path(__file__).with_name("data.csv")
++    with data_path.open(newline="", encoding="utf-8") as file:
++        scores = [float(row["score"]) for row in csv.DictReader(file)]
++
++    if not scores:
++        raise ValueError("The score column contains no values.")
++
++    print(f"{sum(scores) / len(scores):.2f}")
++
++
++if __name__ == "__main__":
++    main()

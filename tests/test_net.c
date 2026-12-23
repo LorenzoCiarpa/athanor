@@ -849,6 +849,100 @@ ATH_TEST(serve_mtp_same_answers)
     ath_arena_free(&a);
 }
 
+/* ---- several users at once (step 20) ------------------------------------------------ */
+
+typedef struct {
+    ath_gen       *g;
+    const ath_msg *m;
+    int32_t        n;
+    const char    *out;
+    bool           ok;
+    ath_arena      a;
+} par_job;
+
+static void *par_job_run(void *u)
+{
+    par_job *j = u;
+    collect c;
+    ath_buf_init(&c.text, &j->a);
+    const ath_gen_sink sink = {.text = c_text, .thinking = c_text, .tool_begin = c_begin, .tool_args = c_text,
+                               .tool_end = c_end, .u = &c};
+    ath_gen_request r = {.msgs = j->m, .n_msgs = j->n, .sampler = {0, 0, 1, 0, 0}, .max_tokens = 40};
+    ath_gen_result res;
+    j->ok = ath_gen_run(j->g, &r, &sink, &res, &j->a) == ATH_OK;
+    j->out = ath_buf_str(&c.text);
+    return NULL;
+}
+
+/* Greedy answers (thinking included) to three conversations, from a
+ * server on dir with `parallel` slots; with together, all at once, each
+ * from a thread of its own. No conversation starts with another's text: a
+ * prompt resumed from a snapshot runs in other pieces than one that is not,
+ * and pieces may differ in the last bits on a GPU (test_engine,
+ * engine_pieces), so the server one at a time and the slots must see the
+ * same pieces. */
+static bool par_answers(ath_test *t_, const char *dir, int32_t parallel, bool together, const char **out, ath_arena *a)
+{
+    static ath_gen g;
+    const ath_gen_opts go = {.ctx = 1024, .experts = -1, .seed = 1, .parallel = parallel, .dense_q8 = true};
+    if (ath_gen_open(&g, dir, &go, a) != ATH_OK) {
+        ATH_EXPECT(!"gen opens");
+        return false;
+    }
+    ATH_EXPECT(g.par == (parallel > 1 ? parallel : 0));
+    static const ath_msg m1[] = {{.role = ATH_MSG_USER, .content = "Write three sentences about the sea."}};
+    static const ath_msg m2[] = {{.role = ATH_MSG_USER, .content = "Name three rivers."},
+                                 {.role = ATH_MSG_ASSISTANT, .content = "The Nile, the Amazon and the Danube."},
+                                 {.role = ATH_MSG_USER, .content = "Now three lakes, with a list."}};
+    static const ath_msg m3[] = {{.role = ATH_MSG_USER, .content = "What is 17 times 23? Show the steps."}};
+    const ath_msg *convs[] = {m1, m2, m3};
+    const int32_t lens[] = {1, 3, 1};
+    par_job jobs[3];
+    pthread_t th[3];
+    for (int i = 0; i < 3; i++) {
+        jobs[i] = (par_job){.g = &g, .m = convs[i], .n = lens[i]};
+        ath_arena_init(&jobs[i].a, 0);
+        if (!together)
+            par_job_run(&jobs[i]);
+        else if (pthread_create(&th[i], NULL, par_job_run, &jobs[i]))
+            jobs[i].ok = false, together = false;   /* no thread: the rest one after the other */
+    }
+    bool ok = true;
+    for (int i = 0; i < 3; i++) {
+        if (together)
+            pthread_join(th[i], NULL);
+        ok &= jobs[i].ok;
+        out[i] = jobs[i].out ? ath_arena_strndup(a, jobs[i].out, strlen(jobs[i].out)) : "";
+        ath_arena_free(&jobs[i].a);
+    }
+    ath_gen_close(&g);
+    ATH_EXPECT(ok);
+    return ok;
+}
+
+/* With slots, each user gets the answer the server gives one at a time:
+ * requests one after the other, and all at once. ATH_SEQS_DIR: a family
+ * with forward_seqs (Mistral 5, Qwen4; their dense weights in Q8_0). It
+ * found the first token of Mistral 5's answers chosen from stale logits
+ * one at a time (its template marks no answer's start). */
+ATH_TEST(serve_parallel_same_answers)
+{
+    const char *dir = getenv("ATH_SEQS_DIR");
+    if (!dir || !*dir)
+        ATH_SKIP("set ATH_SEQS_DIR to a checkpoint whose family runs several sequences at once");
+    ath_arena a;
+    ath_arena_init(&a, 0);
+    const char *one[3], *slots[3], *together[3];
+    if (par_answers(t_, dir, 1, false, one, &a) && par_answers(t_, dir, 2, false, slots, &a) &&
+        par_answers(t_, dir, 2, true, together, &a))
+        for (int i = 0; i < 3; i++) {
+            ATH_EXPECT_STR_EQ(slots[i], one[i]);
+            ATH_EXPECT_STR_EQ(together[i], one[i]);
+            printf("    answer %d: %.70s\n", i, one[i]);
+        }
+    ath_arena_free(&a);
+}
+
 /* ---- prefix snapshots across a restart (step 14) ------------------------------------ */
 
 /* One greedy answer to msgs from a server opened on the snapshot folder
@@ -956,6 +1050,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(http_loopback),
     ATH_TEST_ENTRY(serve_real_model),
     ATH_TEST_ENTRY(serve_mtp_same_answers),
+    ATH_TEST_ENTRY(serve_parallel_same_answers),
     ATH_TEST_ENTRY(serve_snapshots_resume),
 };
 

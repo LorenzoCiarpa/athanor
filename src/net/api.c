@@ -1360,8 +1360,10 @@ static void serve_generate(ath_api *api, ath_api_kind kind, const ath_http_req *
     }
     if (api->log) {
         static const char *const fin[] = {"end", "tool_calls", "length", "stop", "cancelled"};
-        const double pre = (w.t_first ? w.t_first : t1) - (w.t_begin ? w.t_begin : t0);
-        const double dec = w.t_first ? t1 - w.t_first : 0;
+        /* from the first token chosen; the first text, when the engine does not say */
+        const double first = res.first_at ? res.first_at : w.t_first;
+        const double pre = (first ? first : t1) - (w.t_begin ? w.t_begin : t0);
+        const double dec = first ? t1 - first : 0;
         fprintf(api->log,
                 "serve: %s%s %s: prompt %d (%d cached) in %.2f s, %d out in %.2f s (%.1f/s), %s%s%s\n",
                 kind_name[kind], r.stream ? " stream" : "", r.g.think ? "think" : "no-think", res.prompt_tokens,

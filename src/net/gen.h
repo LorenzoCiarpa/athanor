@@ -66,6 +66,10 @@ typedef struct {
     int32_t        prompt_tokens, cached_tokens, output_tokens;
     ath_gen_finish finish;
     int32_t        stop_index;       /* ATH_GEN_STOP: which stop string        */
+    double         first_at;         /* CLOCK_MONOTONIC seconds when the first
+                                      * token was chosen (0: none): the end of
+                                      * the prompt, though a tool call shows no
+                                      * text until it is whole                 */
 } ath_gen_result;
 
 /* The writer of one API. begin comes once, after the prompt is tokenized
