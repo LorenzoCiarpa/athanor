@@ -536,13 +536,37 @@ typedef struct ath_moe_experts {
     uint32_t          *uses;                       /* host memory: [n] choices counted by the
                                                     * CPU's pass (the placement's statistics),
                                                     * or NULL                                  */
-    uint64_t          *stats;                      /* 2026-12-22, host memory: [2] the choices
-                                                    * the CPU's pass saw and those it computed
-                                                    * (away from the device), added to; or NULL */
+    uint64_t          *stats;                      /* 2026-12-22, host memory: [3] the choices
+                                                    * the CPU's pass saw, those it computed
+                                                    * (away from the device) and those it left
+                                                    * to the bus, added to; or NULL           */
     const struct ath_moe_experts *next;            /* step 17: the next MoE layer of the pass,
                                                     * whose first streamed experts are copied
                                                     * as this layer's ring frees, or NULL     */
+    /* 2026-12-23: the bus, a second path for the experts away from the
+     * device (below, ATH_MOE_BUS_PICK). Only for host copies in the device's
+     * dtype and layout (MXFP4), in pinned memory, which the GPU reads where
+     * it is. */
+    const void *const *bus_tab;                    /* device memory: host_tab's 3n pointers
+                                                    * (pinned host memory), or NULL           */
+    const void       **bus_pass;                   /* device memory: 3n pointers, a pass's
+                                                    * table (dev_tab with the bus's experts)  */
+    int32_t            bus;                        /* percent of the experts away from the
+                                                    * device that go over the bus; 0: none    */
 } ath_moe_experts;
+
+/* The bus (2026-12-23). In a pass of a few tokens, the distinct experts
+ * away from the device, in the order the choices (row-major in ids) first
+ * name them, are numbered j = 0, 1, …; expert j goes over the bus when
+ * ATH_MOE_BUS_PICK(j, bus) holds, and to the CPU otherwise: with bus 50 the
+ * first, third, … over the bus. The GPU computes those with its own kernels
+ * from their pinned host copies, read over PCIe (no copy, nothing for the
+ * host to do, so a recorded pass keeps it), while the CPU computes the
+ * others: both at once, from the same memory. Same kernels, same bits
+ * (invariant 7). The rule depends on the choices and the places only, so
+ * the CPU and the device apply it alike. */
+#define ATH_MOE_BUS_PICK(j, bus) ((((int64_t)(j) + 1) * (bus) + 99) / 100 > ((int64_t)(j) * (bus) + 99) / 100)
+#define ATH_MOE_BUS_CHOICES 64   /* passes with more choices than this leave it all to the CPU */
 
 /* Q8_0 rows regrouped for the CPU (core/tensor.h, ATH_DTYPE_Q8_0_R16): the
  * same values. src Q8_0 [rows, K], dst Q8_0_R16 [rows, K], K a multiple of
@@ -617,8 +641,10 @@ ath_status ath_moe_ws_stream_min(ath_moe_ws *ws, int64_t min_tokens);
  * the CPU's outputs merged into y. Everything is queued on the device's
  * streams and nothing waits on the host, so a decode step that contains it
  * can be captured in a graph and replayed: the CPU's share runs again at
- * every replay, for the experts away from the device at that time. The
- * bits do not depend on where an expert is (invariant 7). A pass of at
+ * every replay, for the experts away from the device at that time. With
+ * ex->bus, a share of those is read over the bus by the GPU instead
+ * (ATH_MOE_BUS_PICK). The bits do not depend on where an expert is
+ * (invariant 7). A pass of at
  * least the working state's min_tokens (ath_moe_ws_stream, step 17), not
  * recorded, streams instead the experts away from the device into the
  * ring and computes them there: the same bits. x [T, H], ids [T, k] on the

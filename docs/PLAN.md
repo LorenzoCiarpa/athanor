@@ -245,3 +245,5 @@ Decisions, 2026-12-22:
 
 *Note, 2026-12-23, later.* The real model is here: 19.0 to 19.4 closed (`docs/STATUS.md`), the pages released, the draft head (one guess per step) in place.
 
+*Note, 2026-12-23, afternoon.* At the maintainer's request, 19.6 goes on with the draft head in recorded steps and the bus for missing experts, then proposals for more speed. The bus is in (`ATH_MOE_BUS_PICK`): the GPU reads half of the experts away from it straight from pinned memory while the CPU computes the other half, the same bits; with a stall of the tier's table removed, decode after 4096 tokens goes from 58.2 to 68.5 tokens/s (`docs/STATUS.md`).
+

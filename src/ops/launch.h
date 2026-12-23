@@ -173,6 +173,11 @@ ath_status ath_moe_fp4_mma_launch(const ath_device *d, const ath_tensor *x, int6
                                   int64_t inter, ath_tensor *h, ath_tensor *y);
 ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, const void *const *tab,
                                 int64_t n_experts, const void *src, ath_tensor *y);
+/* The bus (ops.h, ATH_MOE_BUS_PICK): a pass's table of experts into pass,
+ * from dev_tab and bus_tab, for the choices in ids (at most
+ * ATH_MOE_BUS_CHOICES). */
+ath_status ath_moe_bus_plan_launch(const ath_device *d, const ath_tensor *ids, const void *const *dev_tab,
+                                   const void *const *bus_tab, int64_t n_experts, int32_t bus, const void **pass);
 
 #ifdef __cplusplus
 }

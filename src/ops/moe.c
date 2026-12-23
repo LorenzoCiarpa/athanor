@@ -556,6 +556,13 @@ ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const
         ATH_CHECK(ath_tensor_slice(ids, 0, t0, n, &ic));
         ATH_CHECK(ath_tensor_slice(h, 0, t0, n, &hc));
         ATH_CHECK(ath_tensor_slice(y, 0, t0, n, &yc));
+        /* the bus: the pass's table, with the host copies of its experts
+         * (the device computes those, the merge leaves them) */
+        const void *const *tab = ex->dev_tab;
+        if (ex->host_tab && ex->bus > 0 && ex->bus_tab && ex->bus_pass && n * k <= ATH_MOE_BUS_CHOICES) {
+            ATH_CHECK(ath_moe_bus_plan_launch(d, &ic, ex->dev_tab, ex->bus_tab, ex->n_experts, ex->bus, ex->bus_pass));
+            tab = (const void *const *)ex->bus_pass;
+        }
         if (ex->host_tab) {
             /* the side stream: inputs to pinned memory, then the CPU */
             cpu_job *j;
@@ -569,10 +576,10 @@ ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const
             ATH_CHECK(ath_event_record(d, &ws->done, ATH_STREAM_D2H));
         }
         /* the device's experts meanwhile, then the CPU's outputs merged in */
-        ATH_CHECK(ath_moe_experts_gpu(d, &xc, &ic, ex->dev_tab, ex->dev_dtype, ex->n_experts, ex->inter, &hc, &yc));
+        ATH_CHECK(ath_moe_experts_gpu(d, &xc, &ic, tab, ex->dev_dtype, ex->n_experts, ex->inter, &hc, &yc));
         if (ex->host_tab) {
             ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->done));
-            ATH_CHECK(ath_moe_merge_launch(d, &ic, ex->dev_tab, ex->n_experts, ws->y, &yc));
+            ATH_CHECK(ath_moe_merge_launch(d, &ic, tab, ex->n_experts, ws->y, &yc));
         }
     }
     return ATH_OK;

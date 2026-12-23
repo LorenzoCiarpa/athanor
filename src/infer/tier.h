@@ -59,12 +59,16 @@ typedef struct {
                               * experts away from the device into a ring there and compute
                               * them on the GPU, the same bits (step 17); 0:
                               * ATH_PLACE_STREAM_TOKENS; -1: never                         */
+    int32_t  bus;            /* 2026-12-23: percent of the experts away from the device
+                              * that short passes read over the bus (ops.h,
+                              * ATH_MOE_BUS_PICK), MXFP4 only; 0: ATH_PLACE_BUS; -1: none   */
 } ath_place_opts;
 
 #define ATH_PLACE_RESERVE ((uint64_t)2 << 30)   /* 2 GiB */
 #define ATH_PLACE_STREAM_TOKENS 64              /* below, the CPU's share is cheaper     */
 #define ATH_PLACE_RING 96                       /* experts in the ring: chunks of 16      */
 #define ATH_PLACE_STREAM_MAX 4096               /* tokens of one streamed pass at most    */
+#define ATH_PLACE_BUS 50                        /* the bus's percent (measured: STATUS)   */
 
 typedef struct {
     const ath_model  *m;
@@ -77,11 +81,13 @@ typedef struct {
     int32_t           first;                        /* its first one: 0 gate, or 1 up (MXFP4)  */
     ath_moe_experts  *layers;                       /* [n_layers], for ath_exec.experts      */
     const void      **host_tab;                     /* [n_layers][3 n]                       */
-    void            **dev_host;                     /* [n_layers][3 n]: host mirror of dev   */
+    void            **dev_host;                     /* [n_layers][3 n]: host mirror of dev,
+                                                     * pinned                                */
     void             *dev_tab;                      /* device [n_layers][3 n]                */
     uint8_t          *on_dev;                       /* [n_layers][n]                         */
     uint32_t         *uses;                         /* [n_layers][n]                         */
     ath_event        *copied;                       /* [n_layers]: a layer's moves copied     */
+    ath_event         tab_ready;                    /* the device's table copied (2026-12-23) */
     uint8_t          *moving;                       /* [n_layers]: its moves wait for copied  */
     int32_t          *slot_of;                      /* [n_layers][n]: slot or -1             */
     int32_t          *in_slot;                      /* [n_layers][slots]: expert or -1       */
@@ -93,9 +99,10 @@ typedef struct {
     ath_moe_ws       *ws;
     int64_t           passes;                       /* updates seen, for the period          */
     uint64_t          moved;                        /* experts moved into slots so far       */
-    uint64_t          stats[2];                     /* choices the CPU's share saw, and those
-                                                     * it computed, over every layer (the
-                                                     * experts' stats)                       */
+    uint64_t          stats[3];                     /* choices the CPU's share saw, those it
+                                                     * computed and those it left to the bus,
+                                                     * over every layer (the experts' stats) */
+    void             *bus_tab, *bus_pass;           /* device [n_layers][3 n]: the bus's     */
 } ath_placement;
 
 /* Place the routed experts of m on device d: every expert read into host

@@ -368,6 +368,13 @@ ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, cons
     return none("moe_merge");
 }
 
+ath_status ath_moe_bus_plan_launch(const ath_device *d, const ath_tensor *ids, const void *const *dev_tab,
+                                   const void *const *bus_tab, int64_t n_experts, int32_t bus, const void **pass)
+{
+    (void)d, (void)ids, (void)dev_tab, (void)bus_tab, (void)n_experts, (void)bus, (void)pass;
+    return none("moe_bus_plan");
+}
+
 ath_status ath_presence_launch(const ath_device *d, ath_tensor *logits, uint8_t *seen, const int32_t *token,
                                float penalty)
 {

@@ -167,6 +167,8 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         t->o.stream_tokens = ATH_PLACE_STREAM_TOKENS;
     if (!t->o.moves)
         t->o.moves = 2;
+    if (!t->o.bus)
+        t->o.bus = ATH_PLACE_BUS;
     t->n_layers = m->n_layers + (t->o.draft ? m->n_draft_layers : 0);
     t->n_experts = m->n_experts;
     const int64_t E = t->n_experts, L = t->n_layers;
@@ -267,7 +269,13 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
 
     /* tables */
     t->layers = ath_arena_zalloc(a, (size_t)L * sizeof *t->layers, _Alignof(ath_moe_experts));
-    t->dev_host = ath_arena_zalloc(a, (size_t)(L * 3 * E) * sizeof *t->dev_host, _Alignof(void *));
+    /* the host mirror of the device's table in pinned memory: its copies
+     * are queued without waiting (ath_place_update) */
+    void *dh = NULL;
+    if (ath_pinned_alloc(d, (size_t)(L * 3 * E) * sizeof *t->dev_host, &dh) == ATH_OK) {
+        memset(dh, 0, (size_t)(L * 3 * E) * sizeof *t->dev_host);
+        t->dev_host = dh;
+    }
     t->host_tab = ath_arena_zalloc(a, (size_t)(L * 3 * E) * sizeof *t->host_tab, _Alignof(void *));
     t->on_dev = ath_arena_zalloc(a, (size_t)(L * E) + 1, 1);
     t->uses = ath_arena_zalloc(a, (size_t)(L * E) * sizeof *t->uses + 1, _Alignof(uint32_t));
@@ -309,6 +317,8 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         st = ath_dev_alloc(d, (size_t)(moe_layers * slots) * t->expert_bytes, &t->slot_mem);
     for (int64_t l = 0; st == ATH_OK && !all && l < L; l++)
         st = ath_event_create(d, &t->copied[l], false);
+    if (st == ATH_OK && !all)
+        st = ath_event_create(d, &t->tab_ready, false);
     if (st == ATH_OK)
         st = ath_dev_alloc(d, (size_t)(L * 3 * E) * sizeof(void *), &t->dev_tab);
     for (int32_t l = 0; st == ATH_OK && l < L; l++) {
@@ -359,6 +369,27 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         st = ath_copy(d, t->dev_tab, t->dev_host, (size_t)(L * 3 * E) * sizeof(void *), ATH_STREAM_H2D);
     if (st == ATH_OK)
         st = ath_stream_sync(d, ATH_STREAM_H2D);
+    /* the bus (ops.h, ATH_MOE_BUS_PICK): host copies the device reads where
+     * they are, in pinned memory (an address of the unified space, the same
+     * for the GPU), so only when they have the slots' layout (MXFP4) */
+    if (st == ATH_OK && !all && lay == ATH_DTYPE_MXFP4 && t->o.bus > 0) {
+        const size_t tb = (size_t)(L * 3 * E) * sizeof(void *);
+        st = ath_dev_alloc(d, tb, &t->bus_tab);
+        if (st == ATH_OK)
+            st = ath_dev_alloc(d, tb, &t->bus_pass);
+        if (st == ATH_OK)
+            st = ath_copy(d, t->bus_tab, t->host_tab, tb, ATH_STREAM_H2D);
+        if (st == ATH_OK)
+            st = ath_copy(d, t->bus_pass, t->dev_host, tb, ATH_STREAM_H2D);
+        if (st == ATH_OK)
+            st = ath_stream_sync(d, ATH_STREAM_H2D);
+        for (int64_t l = 0; st == ATH_OK && l < L; l++)
+            if (t->layers[l].host_tab) {
+                t->layers[l].bus_tab = (const void *const *)((void **)t->bus_tab + (size_t)l * 3 * E);
+                t->layers[l].bus_pass = (const void **)((void **)t->bus_pass + (size_t)l * 3 * E);
+                t->layers[l].bus = t->o.bus;
+            }
+    }
     if (st == ATH_OK)
         st = ath_moe_ws_create(&t->ws, d, &t->pool, t->o.cpu_tokens, m->n_experts_active, t->hidden, t->inter, a);
     if (st == ATH_OK && !all && split && t->o.stream_tokens > 0)
@@ -391,14 +422,14 @@ static void put_in(ath_placement *t, int32_t l)
     t->moving[l] = 0;
 }
 
-/* Start up to opts.moves moves in layer l: the most chosen expert away from
+/* Choose up to opts.moves moves in layer l: the most chosen expert away from
  * the device into the slot of the least chosen one on it, while the first
  * is chosen more. The one going out leaves the tables now; the one coming
- * in is copied on the copy stream. Sets *started if it started any. */
-static ath_status start_moves(ath_placement *t, int32_t l, bool *started)
+ * in is copied later (start_copies), after the table. Sets *started if it
+ * chose any. */
+static void choose_moves(ath_placement *t, int32_t l, bool *started)
 {
     const int64_t E = t->n_experts;
-    const size_t mb = t->expert_bytes / (uint64_t)(3 - t->first);
     const uint32_t *u = t->uses + (size_t)l * E;
     int32_t n = 0;
     for (; n < t->o.moves; n++) {
@@ -414,21 +445,33 @@ static ath_status start_moves(ath_placement *t, int32_t l, bool *started)
         if (best < 0 || worst < 0 || u[best] <= u[worst] + 1)
             break;
         const int32_t s = t->slot_of[l * E + worst];
-        for (int mx = t->first; mx < 3; mx++) {
+        for (int mx = t->first; mx < 3; mx++)
             t->dev_host[((size_t)l * 3 + (size_t)mx) * E + (size_t)worst] = NULL;
-            ATH_CHECK(ath_copy(t->d, slot_addr(t, l, s, mx, mb),
-                               t->host_tab[((size_t)l * 3 + (size_t)mx) * E + (size_t)best], mb, ATH_STREAM_H2D));
-        }
         t->on_dev[l * E + worst] = 0;
         t->slot_of[l * E + worst] = -1;
         t->slot_of[l * E + best] = s;
         t->in_slot[l * t->slots + s] = best;
-    }
-    if (n) {
-        ATH_CHECK(ath_event_record(t->d, &t->copied[l], ATH_STREAM_H2D));
-        t->moving[l] = 1;
+        t->moving[l] = 2;   /* chosen, not copied yet */
         *started = true;
     }
+}
+
+/* The copies of layer l's chosen moves (the experts holding a slot and not
+ * on the device), on the copy stream, then the layer's event. */
+static ath_status start_copies(ath_placement *t, int32_t l)
+{
+    const int64_t E = t->n_experts;
+    const size_t mb = t->expert_bytes / (uint64_t)(3 - t->first);
+    for (int32_t s = 0; s < t->slots; s++) {
+        const int32_t e = t->in_slot[l * t->slots + s];
+        if (e < 0 || t->on_dev[l * E + e])
+            continue;
+        for (int mx = t->first; mx < 3; mx++)
+            ATH_CHECK(ath_copy(t->d, slot_addr(t, l, s, mx, mb),
+                               t->host_tab[((size_t)l * 3 + (size_t)mx) * E + (size_t)e], mb, ATH_STREAM_H2D));
+    }
+    ATH_CHECK(ath_event_record(t->d, &t->copied[l], ATH_STREAM_H2D));
+    t->moving[l] = 1;
     return ATH_OK;
 }
 
@@ -452,15 +495,24 @@ ath_status ath_place_update(ath_placement *t)
         busy = busy || !done;
     }
     const bool due = ++t->passes % t->o.period == 0;
+    bool started = false;
     for (int32_t l = 0; l < L && due && !busy; l++)
         if (t->layers[l].host_tab)
-            ATH_CHECK(start_moves(t, l, &changed));
+            choose_moves(t, l, &started);
     for (int64_t i = 0; due && i < L * E; i++)   /* age the counts: recent choices weigh more */
         t->uses[i] -= t->uses[i] / 4;
-    if (!changed)
+    if (!changed && !started)
         return ATH_OK;
-    /* the table, before the next pass: the experts taken out and put in */
-    return ath_copy(t->d, t->dev_tab, t->dev_host, (size_t)(L * 3 * E) * sizeof(void *), ATH_STREAM_COMPUTE);
+    /* the table first, on the copy stream ahead of the moves' copies, and
+     * the next pass waits for it alone (2026-12-23: queued on the compute
+     * stream from pageable memory it waited behind the copies, 3.5 ms) */
+    ATH_CHECK(ath_copy(t->d, t->dev_tab, t->dev_host, (size_t)(L * 3 * E) * sizeof(void *), ATH_STREAM_H2D));
+    ATH_CHECK(ath_event_record(t->d, &t->tab_ready, ATH_STREAM_H2D));
+    ATH_CHECK(ath_stream_wait(t->d, ATH_STREAM_COMPUTE, &t->tab_ready));
+    for (int32_t l = 0; l < L && started; l++)
+        if (t->moving[l] == 2)
+            ATH_CHECK(start_copies(t, l));
+    return ATH_OK;
 }
 
 void ath_place_close(ath_placement *t)
@@ -471,8 +523,12 @@ void ath_place_close(ath_placement *t)
     ath_moe_ws_free(t->ws);
     for (int32_t l = 0; t->copied && l < t->n_layers; l++)
         ath_event_destroy(t->d, &t->copied[l]);
+    ath_event_destroy(t->d, &t->tab_ready);
+    ath_pinned_free(t->d, t->dev_host);
     ath_dev_free(t->d, t->slot_mem);
     ath_dev_free(t->d, t->dev_tab);
+    ath_dev_free(t->d, t->bus_tab);
+    ath_dev_free(t->d, t->bus_pass);
     ath_pinned_free(t->d, t->host_mem);
     ath_pinned_free(t->d, t->staging);
     ath_pool_free(&t->pool);

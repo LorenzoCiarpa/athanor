@@ -749,6 +749,54 @@ static __global__ void merge_kernel(const int32_t *ids, const void *const *tab, 
     }
 }
 
+/* The bus (ops.h, ATH_MOE_BUS_PICK): a pass's table, for the experts its n
+ * choices name: dev_tab's pointer for an expert on the device, the host
+ * copy's for one that goes over the bus, NULL for the CPU's. One block; the
+ * entries of the experts not named keep what they had (no kernel reads
+ * them). n at most ATH_MOE_BUS_CHOICES. */
+static __global__ void bus_plan_kernel(const int32_t *ids, int n, const void *const *dev_tab,
+                                       const void *const *bus_tab, int64_t E, int bus, const void **pass)
+{
+    __shared__ int32_t first[ATH_MOE_BUS_CHOICES], away[ATH_MOE_BUS_CHOICES];
+    const int i = threadIdx.x;
+    int32_t e = -1;
+    if (i < n) {
+        e = ids[i];
+        e = e >= 0 && e < E ? e : -1;
+        int f = 1;   /* the first choice to name e */
+        for (int j = 0; j < i && f; j++)
+            f = ids[j] != e;
+        first[i] = e >= 0 && f;
+        away[i] = first[i] && dev_tab[2 * E + e] == NULL;
+    }
+    __syncthreads();
+    if (i >= n || !first[i])
+        return;
+    int64_t j = 0;   /* e's number among the experts away */
+    for (int q = 0; q < i; q++)
+        j += away[q];
+    const bool over = away[i] && ATH_MOE_BUS_PICK(j, bus);
+    for (int mx = 0; mx < 3; mx++) {
+        const int64_t at = (int64_t)mx * E + e;
+        pass[at] = over ? bus_tab[at] : dev_tab[at];
+    }
+}
+
+extern "C" ath_status ath_moe_bus_plan_launch(const ath_device *d, const ath_tensor *ids, const void *const *dev_tab,
+                                              const void *const *bus_tab, int64_t n_experts, int32_t bus,
+                                              const void **pass)
+{
+    const int64_t n = ath_tensor_numel(ids);
+    if (n > ATH_MOE_BUS_CHOICES)
+        return ATH_ERR_INVALID_ARG;
+    if (n == 0)
+        return ATH_OK;
+    ATH_CHECK(ath_gpu_use(d));
+    bus_plan_kernel<<<1, ATH_MOE_BUS_CHOICES, 0, k_stream(d)>>>((const int32_t *)ids->data, (int)n, dev_tab, bus_tab,
+                                                               n_experts, bus, pass);
+    return ath_gpu_launched("bus_plan_kernel");
+}
+
 extern "C" ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, const void *const *tab,
                                            int64_t n_experts, const void *src, ath_tensor *y)
 {

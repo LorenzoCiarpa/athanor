@@ -292,7 +292,13 @@ ath_status ath_moe_experts_cpu(const ath_tensor *x, const ath_tensor *ids, const
     item *it = ath_arena_alloc(a, (size_t)(T * k) * sizeof *it + 1, _Alignof(item));
     if (!it)
         return ATH_ERR_NOMEM;
-    int64_t n = 0;
+    int64_t n = 0, n_bus = 0;
+    /* the bus (ops.h, ATH_MOE_BUS_PICK): the distinct experts away from the
+     * device in the order the choices first name them, and which go over it */
+    const bool bus = ex->bus > 0 && ex->bus_tab && ex->bus_pass && T * k <= ATH_MOE_BUS_CHOICES;   /* as moe.c */
+    int32_t away[ATH_MOE_BUS_CHOICES];
+    bool picked[ATH_MOE_BUS_CHOICES];
+    int64_t n_away = 0;
     for (int64_t t = 0; t < T; t++)
         for (int64_t c = 0; c < k; c++) {
             const int32_t e = id[t * k + c];
@@ -302,12 +308,27 @@ ath_status ath_moe_experts_cpu(const ath_tensor *x, const ath_tensor *ids, const
             }
             if (ex->uses)
                 ex->uses[e]++;
-            if (!ex->on_dev[e])
-                it[n++] = (item){t, c, e};
+            if (ex->on_dev[e])
+                continue;
+            if (bus) {
+                int64_t j = 0;
+                while (j < n_away && away[j] != e)
+                    j++;
+                if (j == n_away) {
+                    away[n_away] = e;
+                    picked[n_away++] = ATH_MOE_BUS_PICK(j, ex->bus);
+                }
+                if (picked[j]) {
+                    n_bus++;
+                    continue;
+                }
+            }
+            it[n++] = (item){t, c, e};
         }
     if (ex->stats) {
         ex->stats[0] += (uint64_t)(T * k);
         ex->stats[1] += (uint64_t)n;
+        ex->stats[2] += (uint64_t)n_bus;
     }
     if (n == 0)
         goto done;
