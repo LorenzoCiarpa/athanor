@@ -136,6 +136,19 @@ ath_status ath_wide_read_launch(const ath_device *d, const ath_tensor *x, const 
     return none("wide_read");
 }
 
+bool ath_wide_read_norm_fits(const ath_tensor *x, const ath_tensor *w, const ath_tensor *out)
+{
+    (void)x, (void)w, (void)out;
+    return false;
+}
+
+ath_status ath_wide_read_norm_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *logits,
+                                     const ath_tensor *w, float w_offset, float eps, ath_tensor *out)
+{
+    (void)d, (void)x, (void)logits, (void)w, (void)w_offset, (void)eps, (void)out;
+    return none("wide_read_norm");
+}
+
 ath_status ath_wide_write_launch(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
                           const ath_tensor *retention, float max_forget, ath_tensor *x)
 {

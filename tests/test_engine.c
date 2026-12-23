@@ -463,11 +463,12 @@ ATH_TEST(engine_decoder_presence)
 /* The prompt's logits and those of 12 decoded steps (the decoder: the
  * first step direct, then a captured graph replayed while the experts move
  * between steps), with `slots` experts per layer in device memory. */
-static bool moe_run(ath_test *t_, const ath_model *m, int32_t slots, float *logits, int32_t *toks, ath_arena *a)
+static bool moe_run(ath_test *t_, const ath_model *m, int32_t slots, int32_t bus, float *logits, int32_t *toks,
+                    ath_arena *a)
 {
     enum { NP = 40, NG = 12 };
     ath_engine e;
-    const ath_place_opts po = {.slots = slots, .period = 1, .moves = 4};
+    const ath_place_opts po = {.slots = slots, .period = 1, .moves = 4, .bus = bus};
     if (ath_engine_open_tier(&e, m, 0, &po, a) != ATH_OK)
         return false;
     ath_arena scratch;
@@ -525,15 +526,16 @@ ATH_TEST(engine_moe_placement)
     float *want = ath_arena_alloc(&a, (size_t)n * sizeof(float), 64), *got = ath_arena_alloc(&a, (size_t)n * sizeof(float), 64);
     ATH_REQUIRE(want && got);
     int32_t wt[12], gt[12];
-    static const int32_t slots[] = {-1, 0, 24};
-    ATH_REQUIRE(moe_run(t_, &m, slots[0], want, wt, &a));
+    /* 2026-12-23: and with half the experts away read over the bus (MXFP4) */
+    static const int32_t slots[] = {-1, 0, 24, 24}, bus[] = {-1, -1, -1, 50};
+    ATH_REQUIRE(moe_run(t_, &m, slots[0], bus[0], want, wt, &a));
     for (size_t i = 1; i < ATH_ARRAY_LEN(slots); i++) {
-        ATH_REQUIRE(moe_run(t_, &m, slots[i], got, gt, &a));
+        ATH_REQUIRE(moe_run(t_, &m, slots[i], bus[i], got, gt, &a));
         int64_t differ = 0;
         for (int64_t k = 0; k < n; k++)
             differ += memcmp(&got[k], &want[k], sizeof(float)) != 0;
-        printf("    %d experts per layer against as many as fit: %lld of %lld logits differ\n", slots[i],
-               (long long)differ, (long long)n);
+        printf("    %d experts per layer%s against as many as fit: %lld of %lld logits differ\n", slots[i],
+               bus[i] > 0 ? ", half the others over the bus" : "", (long long)differ, (long long)n);
         ATH_EXPECT(differ == 0);
         ATH_EXPECT(memcmp(gt, wt, sizeof wt) == 0);
     }

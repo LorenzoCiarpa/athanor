@@ -15,11 +15,6 @@
 
 #define WT 128                /* threads per block */
 
-static __device__ __forceinline__ float k_sigmoid(float x)
-{
-    return 1.0f / (1.0f + expf(-x));
-}
-
 static __global__ void quant_kernel(const void *x, int xdt, int group, void *out, int odt, int64_t n)
 {
     __shared__ uint32_t top[WT / ATH_WARP];

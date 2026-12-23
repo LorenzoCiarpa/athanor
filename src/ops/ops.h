@@ -652,6 +652,26 @@ ath_status ath_moe_ws_stream_min(ath_moe_ws *ws, int64_t min_tokens);
 ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
                                  const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y);
 
+/* ath_moe_experts_split in two halves (2026-12-23), so that other work runs
+ * while the experts do: _begin queues the CPU's share on its side stream as
+ * the split does, and the device's experts (those in slots, and those over
+ * the bus) on ATH_STREAM_AUX, forked from the compute stream; _end makes the
+ * compute stream wait for both and merges. The work queued on the compute
+ * stream in between runs beside them, and must not touch x, ids, h or y. A
+ * pass that streams its experts, or has more tokens than the working state
+ * holds at a time, runs whole in _begin. The same bits as the split. */
+typedef struct {
+    const ath_moe_experts *ex;
+    ath_moe_ws            *ws;
+    ath_tensor             ids, y;
+    const void *const     *tab;
+    bool                   open;   /* _end has work to do */
+} ath_moe_pending;
+ath_status ath_moe_experts_begin(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
+                                 const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y,
+                                 ath_moe_pending *p);
+ath_status ath_moe_experts_end(const ath_device *d, ath_moe_pending *p);
+
 /* The layer's output: out[t] = Σ_j w[t, j] · y[t, j] + sigmoid(sg[t]) · ys[t],
  * the routed sum as a chain of fused multiply-adds in the order of j (the
  * experts by index, ath_moe_route), the shared term added last, rounded
@@ -686,6 +706,15 @@ ath_status ath_wide_read_ref(const ath_tensor *x, const ath_tensor *logits, ath_
 ath_status ath_wide_read_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, ath_tensor *out);
 ath_status ath_wide_write_ref(const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
                               const ath_tensor *retention, float max_forget, ath_tensor *x);
+/* 2026-12-23: the read and then ath_rmsnorm of its output, out [T, D] =
+ * rmsnorm(read(x)); r [T, D] in x's dtype is working memory (the read's
+ * output where the two run apart; its contents are not defined after). On
+ * a GPU with bf16 rows of at most 4096, one kernel with the two kernels'
+ * bits. */
+ath_status ath_wide_read_rmsnorm_ref(const ath_tensor *x, const ath_tensor *logits, const ath_tensor *w,
+                                     float w_offset, float eps, ath_tensor *r, ath_tensor *out);
+ath_status ath_wide_read_rmsnorm_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *logits,
+                                     const ath_tensor *w, float w_offset, float eps, ath_tensor *r, ath_tensor *out);
 ath_status ath_wide_write_gpu(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
                               const ath_tensor *retention, float max_forget, ath_tensor *x);
 
@@ -759,6 +788,8 @@ ath_status ath_scatter_rows(const ath_device *d, const ath_tensor *src, const at
 /* step 19: Mistral 5's ops */
 ath_status ath_e4m3_quant(const ath_device *d, const ath_tensor *x, int64_t block, ath_tensor *out);
 ath_status ath_wide_read(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, ath_tensor *out);
+ath_status ath_wide_read_rmsnorm(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, const ath_tensor *w,
+                                 float w_offset, float eps, ath_tensor *r, ath_tensor *out);
 ath_status ath_wide_write(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
                           const ath_tensor *retention, float max_forget, ath_tensor *x);
 ath_status ath_layernorm(const ath_device *d, const ath_tensor *x, const ath_tensor *w, const ath_tensor *b, float eps,

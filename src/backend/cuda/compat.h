@@ -56,6 +56,9 @@ typedef hipDeviceProp_t cudaDeviceProp;
 #define cudaMemcpy2DAsync            hipMemcpy2DAsync
 #define cudaMemsetAsync              hipMemsetAsync
 #define cudaStreamCreateWithFlags    hipStreamCreateWithFlags
+#define cudaStreamCreateWithPriority hipStreamCreateWithPriority
+#define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
+#define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
 #define cudaStreamDestroy            hipStreamDestroy
 #define cudaStreamSynchronize        hipStreamSynchronize
 #define cudaStreamWaitEvent          hipStreamWaitEvent

@@ -62,13 +62,20 @@ typedef struct {
     int32_t  bus;            /* 2026-12-23: percent of the experts away from the device
                               * that short passes read over the bus (ops.h,
                               * ATH_MOE_BUS_PICK), MXFP4 only; 0: ATH_PLACE_BUS; -1: none   */
+    bool     embed_dev;      /* 2026-12-23: the embedding table on the device; otherwise,
+                              * for a model with routed experts, in pinned host memory,
+                              * its rows read over the bus (one per token) and its room
+                              * given to experts                                           */
 } ath_place_opts;
 
 #define ATH_PLACE_RESERVE ((uint64_t)2 << 30)   /* 2 GiB */
 #define ATH_PLACE_STREAM_TOKENS 64              /* below, the CPU's share is cheaper     */
 #define ATH_PLACE_RING 96                       /* experts in the ring: chunks of 16      */
 #define ATH_PLACE_STREAM_MAX 4096               /* tokens of one streamed pass at most    */
-#define ATH_PLACE_BUS 50                        /* the bus's percent (measured: STATUS)   */
+/* The bus's percent by default: none since the experts run beside the
+ * mixer (2026-12-23): its reads then slow the mixer's kernels more than
+ * they save (STATUS); 50 was best before. */
+#define ATH_PLACE_BUS 0
 
 typedef struct {
     const ath_model  *m;

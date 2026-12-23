@@ -249,3 +249,5 @@ Decisions, 2026-12-22:
 
 The draft head runs in recorded steps on the device (`src/infer/spec.h`): 73.0 tokens/s with 68% of the guesses kept, from 29.1. Its gain over plain decoding is small because a pass of two tokens reads about twice the experts away from the device, and the host memory's bandwidth bounds that.
 
+*Note, 2026-12-23, evening.* The proposals after the profile: the experts beside the mixer (the router reads the streams before it), the norms in one fast kernel with the wide read, the embedding in pinned memory (93 slots per layer instead of 76), the CPU's pool a thread smaller, stream priorities; the bus off by default since its kernels slow the mixer once the experts run beside it. Decode after 4096 tokens 68.5 → 91.4 tokens/s, with the draft head 73.0 → 98.7 (`docs/STATUS.md`). A smaller draft vocabulary was measured and dropped. Next: the CPU's share (37 of 62 GB/s; the GPU waits 2.5 ms per token for it), then fewer small kernels.
+

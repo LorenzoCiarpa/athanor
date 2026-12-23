@@ -35,6 +35,8 @@ typedef struct {
     ath_dev_arena    state_mem;      /* sequence states (ath_engine_state)            */
     ath_dev_arena    scratch;        /* working memory of one forward pass            */
     ath_tensor      *weights;        /* [n_params]: device copies; empty for ignored  */
+    void            *host_embed;     /* 2026-12-23: the embedding's pinned copy, or NULL
+                                      * (ath_place_opts.embed_dev)                       */
     uint64_t         weight_bytes;   /* bytes copied to the device                    */
     uint32_t         n_copied;       /* params copied                                 */
     uint32_t         n_q8;           /* of them, quantized to Q8_0 on the way (step 16) */

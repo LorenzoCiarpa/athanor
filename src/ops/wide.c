@@ -99,6 +99,27 @@ ath_status ath_wide_read_gpu(const ath_device *d, const ath_tensor *x, const ath
     return ath_wide_read_launch(d, x, logits, out);
 }
 
+ath_status ath_wide_read_rmsnorm_ref(const ath_tensor *x, const ath_tensor *logits, const ath_tensor *w,
+                                     float w_offset, float eps, ath_tensor *r, ath_tensor *out)
+{
+    ATH_CHECK(ath_wide_read_ref(x, logits, r));
+    return ath_rmsnorm_ref(r, w, w_offset, eps, out);
+}
+
+ath_status ath_wide_read_rmsnorm_gpu(const ath_device *d, const ath_tensor *x, const ath_tensor *logits,
+                                     const ath_tensor *w, float w_offset, float eps, ath_tensor *r, ath_tensor *out)
+{
+    ATH_CHECK(read_args(x, logits, r, OPS_GPU));
+    if (!w || r->dtype != x->dtype || out->ndim != 2 || out->shape[0] != r->shape[0] || out->shape[1] != r->shape[1] ||
+        w->ndim != 1 || w->shape[0] != r->shape[1])
+        return ops_fail(ATH_ERR_INVALID_ARG, "wide_read_rmsnorm", "r [T, D] in x's dtype, w [D], out [T, D]");
+    ATH_CHECK(OPS_PLACE("wide_read_rmsnorm", OPS_GPU, w, out));
+    if (ath_wide_read_norm_fits(x, w, out))
+        return ath_wide_read_norm_launch(d, x, logits, w, w_offset, eps, out);
+    ATH_CHECK(ath_wide_read_launch(d, x, logits, r));
+    return ath_rmsnorm_gpu(d, r, w, w_offset, eps, out);
+}
+
 static ath_status write_args(const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
                              const ath_tensor *retention, const ath_tensor *x, ops_where where)
 {

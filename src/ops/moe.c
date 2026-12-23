@@ -238,6 +238,7 @@ struct ath_moe_ws {
     int64_t           max_tokens, k, H, I;
     void             *x, *ids, *y;     /* pinned: [max_tokens, H], [max_tokens, k], [max_tokens, k, H] */
     ath_event         ready, done;
+    ath_event         aux_done;        /* the device's experts on ATH_STREAM_AUX (ath_moe_experts_begin) */
     ath_arena         cpu;             /* the CPU's working memory                                    */
     ath_arena         kept;            /* jobs of captured passes: they live as long as ws            */
     cpu_job           ring[JOB_RING];
@@ -278,6 +279,8 @@ ath_status ath_moe_ws_create(ath_moe_ws **out, const ath_device *d, ath_pool *po
         s = ath_event_create(d, &ws->ready, false);
     if (s == ATH_OK)
         s = ath_event_create(d, &ws->done, false);
+    if (s == ATH_OK)
+        s = ath_event_create(d, &ws->aux_done, false);
     if (s != ATH_OK) {
         ath_moe_ws_free(ws);
         return s;
@@ -303,8 +306,11 @@ void ath_moe_ws_free(ath_moe_ws *ws)
     ws->xring = NULL, ws->order = NULL;
     if (ws->ready.handle || ws->done.handle)
         ath_stream_sync(ws->d, ATH_STREAM_D2H);    /* no CPU job may still be running */
+    if (ws->aux_done.handle)
+        ath_stream_sync(ws->d, ATH_STREAM_AUX);
     ath_event_destroy(ws->d, &ws->ready);
     ath_event_destroy(ws->d, &ws->done);
+    ath_event_destroy(ws->d, &ws->aux_done);
     ath_pinned_free(ws->d, ws->x);
     ath_pinned_free(ws->d, ws->ids);
     ath_pinned_free(ws->d, ws->y);
@@ -533,6 +539,58 @@ static ath_status new_job(ath_moe_ws *ws, cpu_job **out)
     return ATH_OK;
 }
 
+/* A chunk of at most ws->max_tokens tokens queued: the bus's plan, the
+ * CPU's share on the side stream, the device's experts on the compute
+ * stream or (aux) on ATH_STREAM_AUX forked from it; *tab the table the
+ * merge reads. */
+static ath_status chunk_begin(const ath_device *d, const ath_tensor *xc, const ath_tensor *ic,
+                              const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *hc, ath_tensor *yc, bool aux,
+                              const void *const **tab)
+{
+    const int64_t n = xc->shape[0], H = xc->shape[1], k = ic->shape[1];
+    /* the bus: the pass's table, with the host copies of its experts
+     * (the device computes those, the merge leaves them) */
+    *tab = ex->dev_tab;
+    if (ex->host_tab && ex->bus > 0 && ex->bus_tab && ex->bus_pass && n * k <= ATH_MOE_BUS_CHOICES) {
+        ATH_CHECK(ath_moe_bus_plan_launch(d, ic, ex->dev_tab, ex->bus_tab, ex->n_experts, ex->bus, ex->bus_pass));
+        *tab = (const void *const *)ex->bus_pass;
+    }
+    if (ex->host_tab || aux)
+        ATH_CHECK(ath_event_record(d, &ws->ready, ATH_STREAM_COMPUTE));
+    if (ex->host_tab) {
+        /* the side stream: inputs to pinned memory, then the CPU */
+        cpu_job *j;
+        ATH_CHECK(new_job(ws, &j));
+        *j = (cpu_job){.ws = ws, .ex = ex, .T = n, .dt = xc->dtype};
+        ATH_CHECK(ath_stream_wait(d, ATH_STREAM_D2H, &ws->ready));
+        ATH_CHECK(ath_copy(d, ws->x, xc->data, (size_t)(n * H) * ath_dtype_size(xc->dtype), ATH_STREAM_D2H));
+        ATH_CHECK(ath_copy(d, ws->ids, ic->data, (size_t)(n * k) * sizeof(int32_t), ATH_STREAM_D2H));
+        ATH_CHECK(ath_host_call(d, ATH_STREAM_D2H, cpu_run, j));
+        ATH_CHECK(ath_event_record(d, &ws->done, ATH_STREAM_D2H));
+    }
+    /* the device's experts meanwhile: on the side, the same kernels on a
+     * copy of the device whose compute stream is the side stream */
+    if (!aux)
+        return ath_moe_experts_gpu(d, xc, ic, *tab, ex->dev_dtype, ex->n_experts, ex->inter, hc, yc);
+    ath_device side = *d;
+    side.stream[ATH_STREAM_COMPUTE] = d->stream[ATH_STREAM_AUX];
+    ATH_CHECK(ath_stream_wait(d, ATH_STREAM_AUX, &ws->ready));
+    ATH_CHECK(ath_moe_experts_gpu(&side, xc, ic, *tab, ex->dev_dtype, ex->n_experts, ex->inter, hc, yc));
+    return ath_event_record(d, &ws->aux_done, ATH_STREAM_AUX);
+}
+
+/* The compute stream waits for the chunk's experts, then merges the CPU's. */
+static ath_status chunk_end(const ath_device *d, const ath_tensor *ic, const ath_moe_experts *ex, ath_moe_ws *ws,
+                            const void *const *tab, ath_tensor *yc, bool aux)
+{
+    if (aux)
+        ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->aux_done));
+    if (!ex->host_tab)
+        return ATH_OK;
+    ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->done));
+    return ath_moe_merge_launch(d, ic, tab, ex->n_experts, ws->y, yc);
+}
+
 ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
                                  const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y)
 {
@@ -548,7 +606,6 @@ ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const
         if (!capturing)
             return stream_split(d, x, ids, ex, ws, h, y);
     }
-    const size_t xes = ath_dtype_size(x->dtype);
     for (int64_t t0 = 0; t0 < T; t0 += ws->max_tokens) {
         const int64_t n = T - t0 < ws->max_tokens ? T - t0 : ws->max_tokens;
         ath_tensor xc, ic, hc, yc;
@@ -556,31 +613,38 @@ ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const
         ATH_CHECK(ath_tensor_slice(ids, 0, t0, n, &ic));
         ATH_CHECK(ath_tensor_slice(h, 0, t0, n, &hc));
         ATH_CHECK(ath_tensor_slice(y, 0, t0, n, &yc));
-        /* the bus: the pass's table, with the host copies of its experts
-         * (the device computes those, the merge leaves them) */
-        const void *const *tab = ex->dev_tab;
-        if (ex->host_tab && ex->bus > 0 && ex->bus_tab && ex->bus_pass && n * k <= ATH_MOE_BUS_CHOICES) {
-            ATH_CHECK(ath_moe_bus_plan_launch(d, &ic, ex->dev_tab, ex->bus_tab, ex->n_experts, ex->bus, ex->bus_pass));
-            tab = (const void *const *)ex->bus_pass;
-        }
-        if (ex->host_tab) {
-            /* the side stream: inputs to pinned memory, then the CPU */
-            cpu_job *j;
-            ATH_CHECK(new_job(ws, &j));
-            *j = (cpu_job){.ws = ws, .ex = ex, .T = n, .dt = x->dtype};
-            ATH_CHECK(ath_event_record(d, &ws->ready, ATH_STREAM_COMPUTE));
-            ATH_CHECK(ath_stream_wait(d, ATH_STREAM_D2H, &ws->ready));
-            ATH_CHECK(ath_copy(d, ws->x, xc.data, (size_t)(n * H) * xes, ATH_STREAM_D2H));
-            ATH_CHECK(ath_copy(d, ws->ids, ic.data, (size_t)(n * k) * sizeof(int32_t), ATH_STREAM_D2H));
-            ATH_CHECK(ath_host_call(d, ATH_STREAM_D2H, cpu_run, j));
-            ATH_CHECK(ath_event_record(d, &ws->done, ATH_STREAM_D2H));
-        }
-        /* the device's experts meanwhile, then the CPU's outputs merged in */
-        ATH_CHECK(ath_moe_experts_gpu(d, &xc, &ic, tab, ex->dev_dtype, ex->n_experts, ex->inter, &hc, &yc));
-        if (ex->host_tab) {
-            ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->done));
-            ATH_CHECK(ath_moe_merge_launch(d, &ic, tab, ex->n_experts, ws->y, &yc));
-        }
+        const void *const *tab;
+        ATH_CHECK(chunk_begin(d, &xc, &ic, ex, ws, &hc, &yc, false, &tab));
+        ATH_CHECK(chunk_end(d, &ic, ex, ws, tab, &yc, false));
     }
     return ATH_OK;
+}
+
+ath_status ath_moe_experts_begin(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
+                                 const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y,
+                                 ath_moe_pending *p)
+{
+    static const char op[] = "moe_experts_begin";
+    if (!p)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "a pending record");
+    *p = (ath_moe_pending){0};
+    if (!ex || !ws || ws->d != d)
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "an expert table and the device's working state");
+    const int64_t T = x->shape[0], H = x->shape[1], k = ids->ndim == 2 ? ids->shape[1] : 0;
+    if (ex->host_tab && (k != ws->k || H != ws->H || ex->inter != ws->I))
+        return ops_fail(ATH_ERR_INVALID_ARG, op, "the working state was made for other shapes");
+    if (T > ws->max_tokens || (T >= ws->stream_min && streams(ws, ex)))
+        return ath_moe_experts_split(d, x, ids, ex, ws, h, y);   /* whole, now */
+    const void *const *tab;
+    ATH_CHECK(chunk_begin(d, x, ids, ex, ws, h, y, true, &tab));
+    *p = (ath_moe_pending){.ex = ex, .ws = ws, .ids = *ids, .y = *y, .tab = tab, .open = true};
+    return ATH_OK;
+}
+
+ath_status ath_moe_experts_end(const ath_device *d, ath_moe_pending *p)
+{
+    if (!p || !p->open)
+        return ATH_OK;
+    p->open = false;
+    return chunk_end(d, &p->ids, p->ex, p->ws, p->tab, &p->y, true);
 }

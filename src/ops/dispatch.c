@@ -196,6 +196,13 @@ ath_status ath_wide_read(const ath_device *d, const ath_tensor *x, const ath_ten
     return d ? ath_wide_read_gpu(d, x, logits, out) : ath_wide_read_ref(x, logits, out);
 }
 
+ath_status ath_wide_read_rmsnorm(const ath_device *d, const ath_tensor *x, const ath_tensor *logits, const ath_tensor *w,
+                                 float w_offset, float eps, ath_tensor *r, ath_tensor *out)
+{
+    return d ? ath_wide_read_rmsnorm_gpu(d, x, logits, w, w_offset, eps, r, out)
+             : ath_wide_read_rmsnorm_ref(x, logits, w, w_offset, eps, r, out);
+}
+
 ath_status ath_wide_write(const ath_device *d, const ath_tensor *u, const ath_tensor *v, const ath_tensor *write,
                           const ath_tensor *retention, float max_forget, ath_tensor *x)
 {

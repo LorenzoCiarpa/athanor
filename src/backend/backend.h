@@ -46,6 +46,9 @@ typedef enum {
     ATH_STREAM_COMPUTE,
     ATH_STREAM_H2D,
     ATH_STREAM_D2H,
+    /* 2026-12-23: kernels that run beside the compute stream's, forked from
+     * it and joined back by events (ath_moe_experts_begin) */
+    ATH_STREAM_AUX,
     ATH_STREAM_COUNT
 } ath_stream;
 

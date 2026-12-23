@@ -291,7 +291,11 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     for (int64_t i = 0; i < L * slots; i++)
         t->in_slot[i] = -1;
 
-    ath_status st = ath_pool_init(&t->pool, ath_pool_default_threads(), a);
+    /* 2026-12-23: a thread fewer than the CPUs, so that the one waiting for
+     * the GPU keeps a core (with every CPU, a Mistral 5 decode ran at 83.5
+     * tokens/s; with 5 to 7, 89 to 92: docs/STATUS.md) */
+    const int32_t cpus = ath_pool_default_threads();
+    ath_status st = ath_pool_init(&t->pool, cpus > 2 ? cpus - 1 : cpus, a);
     /* FP8 to Q8_0: one matrix in Q8_0 per task, before it is regrouped */
     const size_t q8b = dt == ATH_DTYPE_F8_E4M3 && q8 ? ath_dtype_bytes(ATH_DTYPE_Q8_0, t->inter * t->hidden) : 0;
     void *q8buf = NULL;

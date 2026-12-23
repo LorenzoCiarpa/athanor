@@ -15,6 +15,10 @@ static ath_status args(const ath_tensor *table, const ath_tensor *ids, const ath
     if (table->ndim != 2 || ids->ndim != 1 || out->ndim != 2 || out->shape[0] != ids->shape[0] ||
         out->shape[1] != table->shape[1])
         return ops_fail(ATH_ERR_INVALID_ARG, op, "shapes must be table [V, H], ids [n], out [n, H]");
+    /* 2026-12-23: on a GPU the table may be in pinned host memory, which the
+     * kernel reads over the bus (the engine's for a MoE model) */
+    if (where == OPS_GPU && table->tier == ATH_TIER_PINNED)
+        return OPS_PLACE(op, where, ids, out);
     return OPS_PLACE(op, where, table, ids, out);
 }
 

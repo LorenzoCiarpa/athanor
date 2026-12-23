@@ -37,6 +37,21 @@ static bool copied(const ath_model *m, const ath_param *p, const ath_place_opts 
     return !(m->n_experts > 0 && (p->role == ATH_ROLE_EXPERT_IN || p->role == ATH_ROLE_EXPERT_OUT || p->expert >= 0));
 }
 
+/* Whether p is the embedding table and goes to pinned host memory: a model
+ * with routed experts and an output matrix of its own (a tied one would read
+ * the table whole at every token), unless asked to keep it on the device
+ * (2026-12-23). */
+static bool host_embed(const ath_model *m, const ath_param *p, const ath_place_opts *tier)
+{
+    if (p->role != ATH_ROLE_EMBED || m->n_experts == 0 || !tier || tier->embed_dev || p->t.ndim != 2)
+        return false;
+    for (uint32_t i = 0; i < m->n_params; i++)
+        if (m->params[i].role == ATH_ROLE_LM_HEAD && !(m->params[i].flags & ATH_P_UNUSED) &&
+            m->params[i].t.data != p->t.data)
+            return true;
+    return false;
+}
+
 /* The bytes of p on the device: in Q8_0 when asked and it qualifies. */
 static size_t dev_bytes(const ath_param *p, const ath_place_opts *tier)
 {
@@ -65,7 +80,7 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
     size_t e4_max = 0;   /* and the largest of those put on the e4m3 grid before */
     for (uint32_t i = 0; i < m->n_params; i++) {
         const ath_param *p = &m->params[i];
-        if (!copied(m, p, tier))
+        if (!copied(m, p, tier) || host_embed(m, p, tier))
             continue;
         const size_t b = dev_bytes(p, tier);
         total += (b ? b : 1) + ATH_DEV_ALIGN;
@@ -108,6 +123,17 @@ ath_status ath_engine_open_tier(ath_engine *e, const ath_model *m, int32_t devic
         const bool q8 = bytes != ath_tensor_nbytes(&p->t);
         ath_tensor *t = &e->weights[i];
         *t = p->t;
+        if (host_embed(m, p, tier) && !e->host_embed) {
+            /* in pinned memory, which the device reads with the same address */
+            st = ath_pinned_alloc(&e->dev, bytes ? bytes : 1, &e->host_embed);
+            if (st != ATH_OK)
+                break;
+            memcpy(e->host_embed, p->t.data, bytes);
+            t->data = e->host_embed;
+            t->tier = ATH_TIER_PINNED;
+            ath_log(ATH_LOG_INFO, "engine: %s in pinned host memory (%.2f GiB)", p->name, (double)bytes / 1073741824.0);
+            continue;
+        }
         t->tier = ATH_TIER_VRAM;
         t->data = ath_dev_arena_alloc(&e->weights_mem, bytes ? bytes : 1, 0);
         if (!t->data) {
@@ -179,6 +205,8 @@ void ath_engine_close(ath_engine *e)
     ath_dev_arena_free(&e->scratch);
     ath_dev_arena_free(&e->state_mem);
     ath_dev_arena_free(&e->weights_mem);
+    if (e->host_embed)
+        ath_pinned_free(&e->dev, e->host_embed);
     ath_device_close(&e->dev);
     memset(e, 0, sizeof *e);
 }

@@ -85,6 +85,8 @@ void ath_cmd_bench_usage(FILE *out)
             "                        (default) or quantized to Q8_0 at load (step 16)\n"
             "  --mtp                 decode speculatively with the model's draft head (multi-token\n"
             "                        prediction, step 13): tg tests also report the guesses kept\n"
+            "  --embed-dev           MoE: keep the embedding table on the device (default: in pinned\n"
+            "                        host memory, its room given to experts)\n"
             "  --no-hash             do not hash the weight files for the report\n",
             MAX_REPS);
 }
@@ -101,6 +103,7 @@ typedef struct {
     uint64_t    seed;
     bool        hash, direct;
     bool        mtp;        /* decode with the draft head (step 13) */
+    bool        embed_dev;  /* MoE: the embedding table on the device (2026-12-23) */
     bool        kv8;        /* the KV cache in int8 (step 14) */
     bool        q8;         /* the dense weights in Q8_0 on a GPU (step 16) */
 } options;
@@ -606,6 +609,8 @@ static int parse(int argc, char **argv, options *o)
             o->direct = true, takes = false;
         else if (!strcmp(a, "--mtp"))
             o->mtp = true, takes = false;
+        else if (!strcmp(a, "--embed-dev"))
+            o->embed_dev = true, takes = false;
         else if (!strcmp(a, "--kv") && v && (!strcmp(v, "bf16") || !strcmp(v, "q8")))
             o->kv8 = !strcmp(v, "q8");
         else if (!strcmp(a, "--weights") && v && (!strcmp(v, "bf16") || !strcmp(v, "q8_0")))
@@ -690,7 +695,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
         }
         b.e = ath_arena_zalloc(a, sizeof *b.e, _Alignof(ath_engine));
         const ath_place_opts po = {
-            .slots = o.experts, .draft = o.mtp, .dense_q8 = o.q8, .moves = o.moves, .bus = o.bus};
+            .slots = o.experts, .draft = o.mtp, .dense_q8 = o.q8, .moves = o.moves, .bus = o.bus,
+            .embed_dev = o.embed_dev};
         st = b.e ? ath_engine_open_tier(b.e, &b.m, 0, &po, a) : ATH_ERR_NOMEM;
         if (st == ATH_OK) {
             b.exec = b.e->exec;

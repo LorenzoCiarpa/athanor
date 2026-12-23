@@ -1785,6 +1785,19 @@ ATH_TEST(gpu_wide_ops)
             ATH_EXPECT_OK(ath_wide_read_gpu(&g.d, &xd, &l_, &hd));
             snprintf(what, sizeof what, "wide_read %lld, %s", (long long)D, dt_name(dt));
             EXPECT_CLOSE(g, what, hd, h, 1e-6, 1);
+            {   /* 2026-12-23: the read and the norm, in one kernel with bf16 rows: the bits of the two */
+                ath_tensor nw = rand_t(&g, k ? ATH_DTYPE_BF16 : ATH_DTYPE_F32, 0.5f, 1.5f, SHAPE(D));
+                ath_tensor rr = host(&g, dt, SHAPE(T, D)), o = host(&g, dt, SHAPE(T, D));
+                ath_tensor nwd = up(&g, &nw), rrd = up(&g, &rr), od = up(&g, &o), od2 = up(&g, &o);
+                ATH_REQUIRE_OK(ath_wide_read_rmsnorm_ref(&x, &l, &nw, 0.0f, 1e-5f, &rr, &o));
+                ATH_EXPECT_OK(ath_wide_read_rmsnorm_gpu(&g.d, &xd, &l_, &nwd, 0.0f, 1e-5f, &rrd, &od));
+                snprintf(what, sizeof what, "wide_read_rmsnorm %lld, %s, %s weights", (long long)D, dt_name(dt),
+                         dt_name(nw.dtype));
+                EXPECT_CLOSE(g, what, od, o, 4e-6, 1);
+                ATH_EXPECT_OK(ath_wide_read_gpu(&g.d, &xd, &l_, &rrd));
+                ATH_EXPECT_OK(ath_rmsnorm_gpu(&g.d, &rrd, &nwd, 0.0f, 1e-5f, &od2));
+                ATH_EXPECT(same_bits(&g, &od, &od2));
+            }
             for (int two = 0; two < 2; two++) {
                 ATH_REQUIRE_OK(ath_wide_write_ref(&u, two ? &v : NULL, &l, &r, 0.1f, &x));
                 ATH_EXPECT_OK(ath_wide_write_gpu(&g.d, &ud, two ? &vd : NULL, &l_, &rd, 0.1f, &xd));

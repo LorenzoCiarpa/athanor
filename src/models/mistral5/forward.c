@@ -154,8 +154,7 @@ static ath_status read_norm(fwd *f, const ath_tensor *X, const ath_param *logits
     ath_tensor r;
     ATH_CHECK(tmp(f, &r, f->act, 2, X->shape[0], f->c->hidden, 0));
     ATH_CHECK(tmp(f, h, f->act, 2, X->shape[0], f->c->hidden, 0));
-    ATH_CHECK(ath_wide_read(f->dev, X, W(f, logits), &r));
-    return ath_rmsnorm(f->dev, &r, W(f, norm), 0.0f, f->eps, h);
+    return ath_wide_read_rmsnorm(f->dev, X, W(f, logits), W(f, norm), 0.0f, f->eps, &r, h);
 }
 
 static ath_status write_out(fwd *f, const ath_m5_conn *k, const ath_tensor *u, const ath_tensor *v, ath_tensor *X)
@@ -379,24 +378,30 @@ static ath_status cpu_experts(fwd *f, const ath_m5_layer *L, ath_moe_experts *ex
     return ATH_OK;
 }
 
-/* The routed experts' part of a MoE, from c, the streams before the mixer. */
-static ath_status routed(fwd *f, int32_t l, const ath_m5_layer *L, const ath_tensor *x, ath_tensor *out)
+/* The routed experts' part of a MoE, from c, the streams before the
+ * mixer. Begun before the mixer (2026-12-23): on a GPU the experts then run
+ * beside the mixer and the shared expert (ath_moe_experts_begin: the CPU's
+ * share, the bus's and the slots'), and routed_end finishes them after. */
+typedef struct {
+    ath_tensor      w, y;
+    ath_moe_pending p;
+} moe_run;
+
+static ath_status routed_begin(fwd *f, int32_t l, const ath_m5_layer *L, const ath_tensor *x, moe_run *r)
 {
     const ath_m5_config *c = f->c;
     const int64_t T = f->T, Z = c->latent, k = c->n_active;
     const ath_dtype act = f->act;
-    ath_tensor logits, z, ids, w, y, s, sn;
+    ath_tensor logits, z, ids;
     ATH_CHECK(tmp(f, &logits, act, 2, T, c->n_experts, 0));
     ATH_CHECK(tmp(f, &z, act, 2, T, Z, 0));
     const ath_tensor *pw[] = {W(f, L->router), W(f, L->down)};
     ath_tensor *po[] = {&logits, &z};
     ATH_CHECK(ath_matmul_n(f->dev, f->pool, x, 2, pw, po));
     ATH_CHECK(tmp(f, &ids, ATH_DTYPE_I32, 2, T, k, 0));
-    ATH_CHECK(tmp(f, &w, ATH_DTYPE_F32, 2, T, k, 0));
-    ATH_CHECK(ath_moe_route_sigmoid(f->dev, &logits, W(f, L->router_bias), (float)c->routed_scale, &ids, &w));
-
-    ATH_CHECK(tmp(f, &y, act, 3, T, k, Z));
-    ATH_CHECK(tmp(f, &s, act, 2, T, Z, 0));
+    ATH_CHECK(tmp(f, &r->w, ATH_DTYPE_F32, 2, T, k, 0));
+    ATH_CHECK(ath_moe_route_sigmoid(f->dev, &logits, W(f, L->router_bias), (float)c->routed_scale, &ids, &r->w));
+    ATH_CHECK(tmp(f, &r->y, act, 3, T, k, Z));
     if (f->dev) {
         const ath_moe_experts *ex = f->x->experts ? &f->x->experts[l] : NULL;
         if (!ex || !ex->dev_tab || !f->x->moe_ws) {
@@ -405,42 +410,69 @@ static ath_status routed(fwd *f, int32_t l, const ath_m5_layer *L, const ath_ten
         }
         ath_tensor hb;
         ATH_CHECK(tmp(f, &hb, act, 3, T, k, c->expert_inter));
-        ATH_CHECK(ath_moe_experts_split(f->dev, &z, &ids, ex, f->x->moe_ws, &hb, &y));
-        ATH_CHECK(ath_moe_combine_gpu(f->dev, &y, &w, NULL, NULL, &s));
-    } else {
-        ath_moe_experts ex;
-        ATH_CHECK(cpu_experts(f, L, &ex));
-        ATH_CHECK(ath_moe_experts_cpu(&z, &ids, &ex, &y, f->pool, f->a));
-        ATH_CHECK(ath_moe_combine_ref(&y, &w, NULL, NULL, &s));
+        return ath_moe_experts_begin(f->dev, &z, &ids, ex, f->x->moe_ws, &hb, &r->y, &r->p);
     }
-    ATH_CHECK(tmp(f, &sn, act, 2, T, Z, 0));
+    ath_moe_experts ex;
+    ATH_CHECK(cpu_experts(f, L, &ex));
+    return ath_moe_experts_cpu(&z, &ids, &ex, &r->y, f->pool, f->a);
+}
+
+static ath_status routed_end(fwd *f, const ath_m5_layer *L, moe_run *r, ath_tensor *out)
+{
+    const int64_t T = f->T, Z = f->c->latent;
+    ath_tensor s, sn;
+    ATH_CHECK(tmp(f, &s, f->act, 2, T, Z, 0));
+    if (f->dev) {
+        ATH_CHECK(ath_moe_experts_end(f->dev, &r->p));
+        ATH_CHECK(ath_moe_combine_gpu(f->dev, &r->y, &r->w, NULL, NULL, &s));
+    } else {
+        ATH_CHECK(ath_moe_combine_ref(&r->y, &r->w, NULL, NULL, &s));
+    }
+    ATH_CHECK(tmp(f, &sn, f->act, 2, T, Z, 0));
     ATH_CHECK(ath_rmsnorm(f->dev, &s, W(f, L->latent_norm), 0.0f, f->eps, &sn));
     return mm(f, &sn, L->up, out);
 }
 
 /* ---- the pass -------------------------------------------------------------------------------- */
 
-static ath_status block(fwd *f, int32_t l, ath_tensor *X)
+/* The part of a block between the routed experts' start and their end. */
+static ath_status block_mid(fwd *f, const ath_m5_layer *L, const ath_m5_block *B, ath_tensor *X, ath_tensor *u)
 {
-    const ath_m5_layer *L = &f->q->layer[l];
-    const ath_m5_block *B = &f->c->block[l];
-    ath_tensor h, c, y, u, r;
+    ath_tensor h, y;
     ATH_CHECK(read_norm(f, X, L->mix_conn.read, L->mix_norm, &h));
-    if (B->ffn == ATH_M5_MOE)
-        ATH_CHECK(read_norm(f, X, L->moe_read, L->moe_norm, &c));
     ATH_CHECK(tmp(f, &y, f->act, 2, f->T, f->c->hidden, 0));
     ATH_CHECK(B->mixer == ATH_M5_GDP ? gdp(f, L, &h, &y) : attention(f, L, &h, &y));
     ATH_CHECK(write_out(f, &L->mix_conn, &y, NULL, X));
     if (B->ffn == ATH_M5_NO_FFN)
         return ATH_OK;
     ATH_CHECK(read_norm(f, X, L->ffn_conn.read, L->ffn_norm, &h));
-    ATH_CHECK(tmp(f, &u, f->act, 2, f->T, f->c->hidden, 0));
-    ATH_CHECK(mlp(f, L, &h, &u));
-    if (B->ffn == ATH_M5_DENSE)
-        return write_out(f, &L->ffn_conn, &u, NULL, X);
-    ATH_CHECK(tmp(f, &r, f->act, 2, f->T, f->c->hidden, 0));
-    ATH_CHECK(routed(f, l, L, &c, &r));
-    return write_out(f, &L->ffn_conn, &u, &r, X);
+    ATH_CHECK(tmp(f, u, f->act, 2, f->T, f->c->hidden, 0));
+    return mlp(f, L, &h, u);
+}
+
+static ath_status block(fwd *f, int32_t l, ath_tensor *X)
+{
+    const ath_m5_layer *L = &f->q->layer[l];
+    const ath_m5_block *B = &f->c->block[l];
+    if (B->ffn == ATH_M5_MOE) {
+        /* the routed experts first, from the streams before the mixer */
+        ath_tensor c, u, r;
+        moe_run mr = {0};
+        ATH_CHECK(read_norm(f, X, L->moe_read, L->moe_norm, &c));
+        ATH_CHECK(routed_begin(f, l, L, &c, &mr));
+        ath_status st = block_mid(f, L, B, X, &u);
+        if (st != ATH_OK) {
+            if (f->dev)
+                (void)ath_moe_experts_end(f->dev, &mr.p);   /* the side streams joined back */
+            return st;
+        }
+        ATH_CHECK(tmp(f, &r, f->act, 2, f->T, f->c->hidden, 0));
+        ATH_CHECK(routed_end(f, L, &mr, &r));
+        return write_out(f, &L->ffn_conn, &u, &r, X);
+    }
+    ath_tensor u;
+    ATH_CHECK(block_mid(f, L, B, X, &u));
+    return B->ffn == ATH_M5_NO_FFN ? ATH_OK : write_out(f, &L->ffn_conn, &u, NULL, X);
 }
 
 /* The ids of the tokens and f->pos, where the pass runs: given in device
@@ -586,11 +618,21 @@ ath_status ath_m5_draft(const ath_model *m, const ath_draft *d, ath_state *s, at
 
     ATH_CHECK(ath_rmsnorm(f.dev, &r, W(&f, L->mix_norm), 0.0f, f.eps, &h));
     ATH_CHECK(ath_rmsnorm(f.dev, &r, W(&f, L->moe_norm), 0.0f, f.eps, &c));
-    ATH_CHECK(attention(&f, L, &h, &y));
-    ATH_CHECK(ath_add(f.dev, &r, &y, &r));
-    ATH_CHECK(ath_rmsnorm(f.dev, &r, W(&f, L->ffn_norm), 0.0f, f.eps, &h));
-    ATH_CHECK(mlp(&f, L, &h, &y));
-    ATH_CHECK(routed(&f, f.c->n_blocks, L, &c, &u));
+    moe_run mr = {0};   /* the routed experts beside the attention, as in a block */
+    ATH_CHECK(routed_begin(&f, f.c->n_blocks, L, &c, &mr));
+    ath_status st = attention(&f, L, &h, &y);
+    if (st == ATH_OK)
+        st = ath_add(f.dev, &r, &y, &r);
+    if (st == ATH_OK)
+        st = ath_rmsnorm(f.dev, &r, W(&f, L->ffn_norm), 0.0f, f.eps, &h);
+    if (st == ATH_OK)
+        st = mlp(&f, L, &h, &y);
+    if (st != ATH_OK) {
+        if (f.dev)
+            (void)ath_moe_experts_end(f.dev, &mr.p);
+        return st;
+    }
+    ATH_CHECK(routed_end(&f, L, &mr, &u));
     ATH_CHECK(ath_add(f.dev, &y, &u, &y));
     ATH_CHECK(ath_add(f.dev, &r, &y, &r));
     if (!d->logits)

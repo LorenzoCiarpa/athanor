@@ -123,6 +123,12 @@ static __device__ __forceinline__ float k_block_sum(float v, float *scratch)
     return total;
 }
 
+/* 1 / (1 + exp(−x)), as the reference writes it (wide.c, hc.c). */
+static __device__ __forceinline__ float k_sigmoid(float x)
+{
+    return 1.0f / (1.0f + expf(-x));
+}
+
 /* x / (1 + exp(−x)), as act.c writes it. */
 static __device__ __forceinline__ float k_silu(float x)
 {

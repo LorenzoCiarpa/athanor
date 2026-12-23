@@ -4,7 +4,7 @@ Device runtimes. The GPU runtime landed in step 6, for CUDA, written once for NV
 
 | File | Content | Step |
 | --- | --- | --- |
-| `backend.h` | the interface: devices and their properties, device and pinned host memory, copies, memset, three streams per device, events for ordering and timing, the device arena; the matmul library's handle and workspace in `ath_device` (step 7); `ath_copy_2d`, strided copies (step 8); `ath_host_call`, host work queued in a stream, which graphs record as host nodes, and `ath_stream_capturing` (step 12); `ath_event_done`, an event polled without waiting (2026-12-22, the tier's moves) | 6, 7, 8, 12 |
+| `backend.h` | the interface: devices and their properties, device and pinned host memory, copies, memset, three streams per device, events for ordering and timing, the device arena; the matmul library's handle and workspace in `ath_device` (step 7); `ath_copy_2d`, strided copies (step 8); `ath_host_call`, host work queued in a stream, which graphs record as host nodes, and `ath_stream_capturing` (step 12); `ath_event_done`, an event polled without waiting (2026-12-22, the tier's moves); 2026-12-23: a fourth stream, `ATH_STREAM_AUX`, for kernels beside the compute stream's, and stream priorities: the compute stream first when SMs come free, the side stream last, recorded graphs keeping each kernel's (`cudaGraphInstantiateFlagUseNodePriority`) | 6, 7, 8, 12, 19 |
 | `cuda/gpu.cu` | the CUDA implementation (HIP through `compat.h`), in the C subset of CUDA C++ with C linkage; built by `make cuda`; creates the cuBLASLt handle and workspace with the device (step 7) | 6, 7 |
 | `cuda/gpu.h` | private to GPU code (`.cu` files): runtime errors mapped to a status (`ath_gpu_fail`, `ATH_GPU_CHECK`), the device made current, its streams, the check after a kernel launch (`ath_gpu_launched`) | 7 |
 | `gpu_none.c` | the same interface in a build without a GPU backend (`make`): no devices, every call `ATH_ERR_UNSUPPORTED` | 6 |
@@ -62,7 +62,7 @@ ATH_CHECK(ath_stream_sync(&d, ATH_STREAM_COMPUTE));
 - **Several devices.** Every call selects the device its handle names first, because the runtime keeps a current device per host thread.
 - **Device arena.** Small and frequent device allocations go through `ath_dev_arena`, so that the runtime's slow allocator is called once per block (256 MiB by default).
 - **The matmul library.** `ath_device_open` also creates a cuBLASLt handle and a 32 MiB workspace (`ATH_BLAS_WORKSPACE`, what cuBLASLt's documentation recommends from Hopper on); `ath_device_close` frees them. One workspace per device is enough because every op runs on the compute stream, one after the other.
-- **Kernel launchers** (`src/ops/cuda/*.cu`) include `cuda/gpu.h`: `ath_gpu_use` makes the device current, the kernels go on `ath_gpu_stream(d, ATH_STREAM_COMPUTE)`, and `ath_gpu_launched` reports an invalid launch at once; a fault while a kernel runs is reported by the next call that waits for the stream.
+- **Kernel launchers** (`src/ops/cuda/*.cu`) include `cuda/gpu.h`: `ath_gpu_use` makes the device current, the kernels go on `ath_gpu_stream(d, ATH_STREAM_COMPUTE)`, and `ath_gpu_launched` reports an invalid launch at once; a fault while a kernel runs is reported by the next call that waits for the stream. To run an op on the side stream, `ath_moe_experts_begin` (2026-12-23) passes a copy of the device whose compute stream is `ATH_STREAM_AUX`, forked from the compute stream and joined back by events.
 
 ## Graphs (step 9)
 

@@ -67,12 +67,18 @@ ath_status ath_device_open(ath_device *d, int32_t index)
                 d->warp, ATH_WARP);
         return ATH_ERR_UNSUPPORTED;
     }
+    /* 2026-12-23: the compute stream first when SMs come free, the side
+     * stream last: kernels beside the compute stream's (experts read over the
+     * bus, whose blocks wait on it) do not hold back the ones on the path */
+    int least = 0, greatest = 0;
+    ATH_GPU_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     for (int s = 0; s < ATH_STREAM_COUNT; s++) {
         cudaStream_t st;
-        cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+        const int prio = s == ATH_STREAM_COMPUTE ? greatest : s == ATH_STREAM_AUX ? least : (least + greatest) / 2;
+        cudaError_t e = cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, prio);
         if (e != cudaSuccess) {
             ath_device_close(d);
-            return ath_gpu_fail(e, "cudaStreamCreateWithFlags");
+            return ath_gpu_fail(e, "cudaStreamCreateWithPriority");
         }
         d->stream[s] = st;
     }
@@ -269,7 +275,8 @@ ath_status ath_graph_end(const ath_device *d, ath_stream s, ath_graph *g)
     if (!graph)
         return ATH_OK;
     cudaGraphExec_t exec = NULL;
-    e = cudaGraphInstantiateWithFlags(&exec, graph, 0);
+    /* each kernel with the priority of the stream it was captured on */
+    e = cudaGraphInstantiateWithFlags(&exec, graph, cudaGraphInstantiateFlagUseNodePriority);
     if (e != cudaSuccess) {
         cudaGraphDestroy(graph);
         return ath_gpu_fail(e, "cudaGraphInstantiateWithFlags");

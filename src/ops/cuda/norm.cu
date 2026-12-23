@@ -176,10 +176,17 @@ static __global__ void norm_kernel(int kind, const void *x, int xdt, const void 
  * (4 rows of 2048) between the GEMV kernels. Each thread also loads its
  * elements, weights and gate at once into registers before it writes. */
 #define NORM_REG_PER 16
-#define NORM_REG_MAX (NORM_REG_PER * NORM_THREADS)
+#define NORM_WIDE_THREADS 1024
+#define NORM_WIDE_PER 4
+#define NORM_REG_MAX (NORM_WIDE_PER * NORM_WIDE_THREADS)
 
-template <int kind>
-static __global__ void __launch_bounds__(NORM_THREADS)
+/* 2026-12-23: NT threads of PER elements each: 128 of 16 up to 2048 (as
+ * before: Qwen4), 1024 of 4 up to 4096 (Mistral 5's rows of 3072 took
+ * norm_kernel at 12 µs each in the decode graph; one block of 128 threads
+ * waits on its loads: a row's work is one SM's either way). Thread t adds
+ * elements t, t + NT, ... in turn, then k_block_sum. */
+template <int kind, int PER, int NT>
+static __global__ void __launch_bounds__(NT)
 norm_reg(const void *x, int xdt, const void *z, int zdt, const void *w, int wdt, float w_offset, float eps, void *out,
          int odt, int64_t rows, int64_t D, int64_t wgroups)
 {
@@ -188,10 +195,10 @@ norm_reg(const void *x, int xdt, const void *z, int zdt, const void *w, int wdt,
     const bool gated = kind == ATH_NORM_RMS_GATED || kind == ATH_NORM_RMS_GATED_SIG;
     for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
         const int64_t base = r * D, wbase = (r % wgroups) * D;
-        float v[NORM_REG_PER], wv[NORM_REG_PER], zv[NORM_REG_PER];
+        float v[PER], wv[PER], zv[PER];
 #pragma unroll
-        for (int k = 0; k < NORM_REG_PER; k++) {
-            const int64_t i = threadIdx.x + (int64_t)k * NORM_THREADS;
+        for (int k = 0; k < PER; k++) {
+            const int64_t i = threadIdx.x + (int64_t)k * NT;
             const bool in = i < D;
             v[k] = in ? k_ld(x, xdt, base + i) : 0.0f;
             wv[k] = in && kind != ATH_NORM_L2 ? k_ld(w, wdt, wbase + i) : 0.0f;
@@ -199,14 +206,14 @@ norm_reg(const void *x, int xdt, const void *z, int zdt, const void *w, int wdt,
         }
         float ss = 0.0f;
 #pragma unroll
-        for (int k = 0; k < NORM_REG_PER; k++)
-            if (threadIdx.x + (int64_t)k * NORM_THREADS < D)
+        for (int k = 0; k < PER; k++)
+            if (threadIdx.x + (int64_t)k * NT < D)
                 ss += v[k] * v[k];
         ss = k_block_sum(ss, scratch);
         const float inv = 1.0f / sqrtf(ss / div + eps);
 #pragma unroll
-        for (int k = 0; k < NORM_REG_PER; k++) {
-            const int64_t i = threadIdx.x + (int64_t)k * NORM_THREADS;
+        for (int k = 0; k < PER; k++) {
+            const int64_t i = threadIdx.x + (int64_t)k * NT;
             if (i >= D)
                 continue;
             float y;
@@ -222,22 +229,32 @@ norm_reg(const void *x, int xdt, const void *z, int zdt, const void *w, int wdt,
     }
 }
 
+template <int PER, int NT>
+static void norm_reg_go(const ath_device *d, int kind, unsigned blocks, const void *x, int xdt, const void *z, int zdt,
+                        const void *w, int wdt, float w_offset, float eps, void *out, int odt, int64_t rows, int64_t D,
+                        int64_t wgroups)
+{
+    if (kind == ATH_NORM_RMS)
+        norm_reg<ATH_NORM_RMS, PER, NT><<<blocks, NT, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps,
+                                                                               out, odt, rows, D, wgroups);
+    else if (kind == ATH_NORM_RMS_GATED)
+        norm_reg<ATH_NORM_RMS_GATED, PER, NT><<<blocks, NT, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset,
+                                                                                     eps, out, odt, rows, D, wgroups);
+    else if (kind == ATH_NORM_RMS_GATED_SIG)
+        norm_reg<ATH_NORM_RMS_GATED_SIG, PER, NT><<<blocks, NT, 0, k_stream(d)>>>(
+            x, xdt, z, zdt, w, wdt, w_offset, eps, out, odt, rows, D, wgroups);
+    else
+        norm_reg<ATH_NORM_L2, PER, NT><<<blocks, NT, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps,
+                                                                              out, odt, rows, D, wgroups);
+}
+
 static void norm_reg_launch(const ath_device *d, int kind, unsigned blocks, const void *x, int xdt, const void *z,
                             int zdt, const void *w, int wdt, float w_offset, float eps, void *out, int odt,
                             int64_t rows, int64_t D, int64_t wgroups)
 {
-    if (kind == ATH_NORM_RMS)
-        norm_reg<ATH_NORM_RMS><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps, out,
-                                                                          odt, rows, D, wgroups);
-    else if (kind == ATH_NORM_RMS_GATED)
-        norm_reg<ATH_NORM_RMS_GATED><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps,
-                                                                                out, odt, rows, D, wgroups);
-    else if (kind == ATH_NORM_RMS_GATED_SIG)
-        norm_reg<ATH_NORM_RMS_GATED_SIG><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset,
-                                                                                    eps, out, odt, rows, D, wgroups);
-    else
-        norm_reg<ATH_NORM_L2><<<blocks, NORM_THREADS, 0, k_stream(d)>>>(x, xdt, z, zdt, w, wdt, w_offset, eps, out,
-                                                                         odt, rows, D, wgroups);
+    (D <= NORM_REG_PER * NORM_THREADS ? norm_reg_go<NORM_REG_PER, NORM_THREADS>
+                                       : norm_reg_go<NORM_WIDE_PER, NORM_WIDE_THREADS>)(
+        d, kind, blocks, x, xdt, z, zdt, w, wdt, w_offset, eps, out, odt, rows, D, wgroups);
 }
 
 /* The warp kernel over rows of x, after x += y where y is given (the
@@ -335,4 +352,91 @@ extern "C" ath_status ath_norm_groups_launch(const ath_device *d, const ath_tens
                                                           w->data, w->dtype, w_offset, eps, out->data, out->dtype,
                                                           rows, D, groups);
     return ath_gpu_launched("norm_kernel");
+}
+
+/* ---- the wide read and the RMSNorm in one kernel (2026-12-23) ------------------------- */
+
+/* ath_wide_read_rmsnorm's rows with bf16 x and out and bf16 or f32 weights:
+ * the read's fp32 chain and its rounding to bf16, then norm_reg's sums in
+ * norm_reg's order and its expressions, so the bits of the two kernels. The
+ * dtypes are known when compiling: a decode's norm is one block on an SM
+ * whose instructions are cold, and norm_reg's code for every dtype was 34 KB
+ * (8.4 µs in Mistral 5's decode graph, 2.6 µs warm). */
+template <typename WT> static __device__ __forceinline__ float rn_w(const WT *w, int64_t i);
+template <> __device__ __forceinline__ float rn_w<uint16_t>(const uint16_t *w, int64_t i) { return k_bf16_to_f32(w[i]); }
+template <> __device__ __forceinline__ float rn_w<float>(const float *w, int64_t i) { return w[i]; }
+
+template <typename WT, int PER, int NT>
+static __global__ void __launch_bounds__(NT)
+read_norm_kernel(const uint16_t *x, const void *l, int ldt, int S, const WT *w, float w_offset, float eps, uint16_t *out,
+                 int64_t rows, int64_t D)
+{
+    __shared__ float scratch[32];
+    float sw[ATH_WIDE_MAX];
+#pragma unroll
+    for (int s = 0; s < ATH_WIDE_MAX; s++)
+        sw[s] = s < S ? k_round(ATH_DTYPE_BF16, k_sigmoid(k_ld(l, ldt, s))) : 0.0f;   /* as read_kernel */
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
+        const uint16_t *xr = x + r * S * D;
+        float v[PER];
+#pragma unroll
+        for (int k = 0; k < PER; k++) {
+            const int64_t i = threadIdx.x + (int64_t)k * NT;
+            float a = 0.0f;
+            if (i < D) {
+                a = __fmul_rn(sw[0], k_bf16_to_f32(xr[i]));
+#pragma unroll
+                for (int s = 1; s < ATH_WIDE_MAX; s++)
+                    if (s < S)
+                        a = __fmaf_rn(sw[s], k_bf16_to_f32(xr[s * D + i]), a);
+                a = k_round(ATH_DTYPE_BF16, a);                 /* the read's output, stored as bf16 */
+            }
+            v[k] = a;
+        }
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; k++)
+            if (threadIdx.x + (int64_t)k * NT < D)
+                ss += v[k] * v[k];
+        ss = k_block_sum(ss, scratch);
+        const float inv = 1.0f / sqrtf(ss / (float)D + eps);
+#pragma unroll
+        for (int k = 0; k < PER; k++) {
+            const int64_t i = threadIdx.x + (int64_t)k * NT;
+            if (i < D)
+                out[r * D + i] = k_f32_to_bf16(v[k] * inv * (w_offset + rn_w(w, i)));   /* as norm_one */
+        }
+    }
+}
+
+extern "C" bool ath_wide_read_norm_fits(const ath_tensor *x, const ath_tensor *w, const ath_tensor *out)
+{
+    const int64_t D = out->ndim == 2 ? out->shape[1] : 0;
+    return x->dtype == ATH_DTYPE_BF16 && out->dtype == ATH_DTYPE_BF16 &&
+           (w->dtype == ATH_DTYPE_BF16 || w->dtype == ATH_DTYPE_F32) && D > 0 && D <= NORM_REG_MAX;
+}
+
+extern "C" ath_status ath_wide_read_norm_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *logits,
+                                                const ath_tensor *w, float w_offset, float eps, ath_tensor *out)
+{
+    const int64_t rows = out->shape[0], D = out->shape[1];
+    if (rows == 0)
+        return ATH_OK;
+    ATH_CHECK(ath_gpu_use(d));
+    const unsigned blocks = (unsigned)(rows < ((int64_t)1 << 20) ? rows : (int64_t)1 << 20);
+    const int S = (int)logits->shape[0];
+    const uint16_t *xp = (const uint16_t *)x->data;
+    uint16_t *op = (uint16_t *)out->data;
+#define RN_GO(WT_, PER_, NT_)                                                                            \
+    read_norm_kernel<WT_, PER_, NT_><<<blocks, NT_, 0, k_stream(d)>>>(xp, logits->data, logits->dtype, S,         \
+                                                                      (const WT_ *)w->data, w_offset, eps, op,     \
+                                                                      rows, D)
+    const bool f32 = w->dtype == ATH_DTYPE_F32;
+    if (D <= NORM_REG_PER * NORM_THREADS) {   /* norm_reg's shapes, so its bits */
+        if (f32) RN_GO(float, NORM_REG_PER, NORM_THREADS); else RN_GO(uint16_t, NORM_REG_PER, NORM_THREADS);
+    } else {
+        if (f32) RN_GO(float, NORM_WIDE_PER, NORM_WIDE_THREADS); else RN_GO(uint16_t, NORM_WIDE_PER, NORM_WIDE_THREADS);
+    }
+#undef RN_GO
+    return ath_gpu_launched("read_norm");
 }

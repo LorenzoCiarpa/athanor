@@ -15,11 +15,6 @@
 #include "ops/cuda/kernel.cuh"
 #include "ops/mxfp4.h"
 
-static __device__ __forceinline__ float k_sigmoid(float x)
-{
-    return 1.0f / (1.0f + expf(-x));
-}
-
 static __global__ void act_kernel(const void *x, int xdt, int act, float scale, float mult, void *out, int odt,
                                   int64_t n)
 {
