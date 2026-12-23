@@ -710,8 +710,11 @@ static ath_status par_open(ath_gen *g, int32_t n, ath_dtype kv)
         if (st == ATH_OK)
             st = ath_seqdec_seen(&g->sd, &sl->pres);
         if (st != ATH_OK) {
-            ath_log(ATH_LOG_ERROR, "serve: slot %d of %d does not fit in device memory (%s); fewer slots or a "
-                                   "shorter --ctx", i + 1, n, ath_status_str(st));
+            if (st == ATH_ERR_NOMEM)
+                ath_log(ATH_LOG_ERROR, "serve: slot %d of %d does not fit in device memory; fewer slots or a shorter "
+                                       "--ctx", i + 1, n);
+            else
+                ath_log(ATH_LOG_ERROR, "serve: slot %d of %d cannot be made (%s)", i + 1, n, ath_status_str(st));
             g->par = i;
             return st;
         }

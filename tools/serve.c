@@ -195,8 +195,12 @@ int ath_cmd_serve(ath_arena *a, int argc, char **argv)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    fprintf(stderr, "athanor serve: %s on %s, context %d; listening on http://%s:%d (Ctrl-C stops)\n", name,
-            g->engine ? g->engine->dev.name : "the CPU", go.ctx, host, srv.port);
+    char slots[96] = "";
+    if (g->engine && g->engine->tier)
+        snprintf(slots, sizeof slots, ", %d of %d experts per layer on the device", g->engine->tier->slots,
+                 g->engine->tier->n_experts);
+    fprintf(stderr, "athanor serve: %s on %s, context %d%s%s; listening on http://%s:%d (Ctrl-C stops)\n", name,
+            g->engine ? g->engine->dev.name : "the CPU", go.ctx, g->par ? " per slot" : "", slots, host, srv.port);
     st = ath_http_run(&srv, ath_api_handle, &api, &stop_flag);
     fprintf(stderr, "athanor serve: stopped\n");
     ath_gen_close(g);

@@ -375,7 +375,11 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
         st = ath_stream_sync(d, ATH_STREAM_H2D);
     /* the bus (ops.h, ATH_MOE_BUS_PICK): host copies the device reads where
      * they are, in pinned memory (an address of the unified space, the same
-     * for the GPU), so only when they have the slots' layout (MXFP4) */
+     * for the GPU), so only when they have the slots' layout. Q8_0 regrouped
+     * has it too and gives the same bits (engine_moe_placement), but twice
+     * MXFP4's bytes per weight, and the device waits for them:
+     * Qwen4 decoded slower with every share tried (2026-12-24: agents 62 ->
+     * 40 to 43 tok/s, 4 users 129 -> 92 to 105), so MXFP4 only */
     if (st == ATH_OK && !all && lay == ATH_DTYPE_MXFP4 && t->o.bus > 0) {
         const size_t tb = (size_t)(L * 3 * E) * sizeof(void *);
         st = ath_dev_alloc(d, tb, &t->bus_tab);

@@ -34,3 +34,8 @@ All 20 runs pass (5 tasks, 2 harnesses, 2 models; `*/results.txt`, diffs beside 
 - Turns resumed with 64 to 2,000 new tokens cost 0.6 to 0.8 s each, the experts away from the device streamed whole. The CPU could compute part of them while the bus carries the rest: two paths to host memory.
 - The prompt of a new session: the shared part ends at the memory folder in the system prompt. Within one project it would be stored; across projects nothing can be shared after it.
 - Decode at depth with two large slots: `--kv q8`, or a single slot for one agent.
+
+## Decode at depth, and the bus for Q8_0 experts (2026-12-24)
+
+- `athanor bench` decodes Qwen4 at 120.6 tokens/s after 13,000 tokens (122.9 after 1,024), against the agents' 62: the depth is not the cause. With `--ctx 65536 --parallel 2` the server keeps 55 of 256 experts per layer on the device (72 with `--ctx 8192 --parallel 4`). The bench's measured runs also repeat the tokens its warm-up taught the slots, while an agent's text moves on.
+- The bus with Q8_0 experts (the tier's MXFP4 condition lifted, same bits: `engine_moe_placement` on Qwen4, 0 of 12,912,640 logits differ with half the others over the bus) was slower every time: the set above at 39.6 to 39.8 tokens/s with `--bus 50` (`bus-Qwen4-35B-A3B-FP8-p2-2358/`) and 43.2 to 43.9 with `--bus 25` (`bus-…-0002/`), against 62.1; 4 users of `loadgen.py` 92.4 (`--bus 25`) and 104.5 (`--bus 10`) against 128.8. Not kept.
