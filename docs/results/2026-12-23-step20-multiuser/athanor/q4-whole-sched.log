@@ -1,0 +1,9 @@
+1 users: 512 tokens in 7.0 s = 73.5 tok/s; TTFT median 0.55 s; between tokens median 11.3 ms; a user's decode median 87.1 tok/s; errors 0
+4 users: 2048 tokens in 15.9 s = 128.8 tok/s; TTFT median 0.64 s; between tokens median 23.6 ms; a user's decode median 35.2 tok/s; errors 0
+sched: pieces 26 in 6.66 s; idle 0.11 s; rounds with a piece and a step 19 in 5.39 s; records 20 of 1098 steps
+sched: decode 1.51 of 8 experts per layer and token on the CPU, 0.00 over the bus; 72 slots per layer
+sched: 1 rows: 518 steps in 6.00 s, 11.59 ms each, 86.3 tok/s
+sched: 2 rows: 10 steps in 0.21 s, 20.94 ms each, 95.5 tok/s
+sched: 3 rows: 16 steps in 0.42 s, 25.97 ms each, 115.5 tok/s
+sched: 4 rows: 554 steps in 14.04 s, 25.35 ms each, 157.8 tok/s
+ALLDONE

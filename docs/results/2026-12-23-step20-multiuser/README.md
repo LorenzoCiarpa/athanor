@@ -46,6 +46,11 @@ The runs vary by ±8% (min and max in the logs).
 | | 4 | 69.1 | 11.29 s | 77.1 |
 | Qwen4, athanor `--parallel 4` | 1 | 71.7 | 0.58 s | 85.5 |
 | | 4 | 108.7 | 1.17 s | 30.0 |
+| Qwen4, athanor `--parallel 4`, prompts whole (below) | 1 | 73.5 | 0.55 s | 87.1 |
+| | 4 | 128.8 | 0.64 s | 35.2 |
+| Mistral 5, athanor `--parallel 4`, prompts whole | 1 | 67.5 | 0.82 s | 85.8 |
+| | 4 | 96.4 | 2.47 s | 30.8 |
+| Mistral 5, the same with `--bus 25` | 4 | 99.1 | 2.53 s | 32.8 |
 | Qwen4, llama-server `-np 4` | 1 | 31.8 | 2.69 s | 47.6 |
 | | 4 | 47.1 | 7.82 s | 18.1 |
 
@@ -53,8 +58,17 @@ athanor's commands: `athanor serve <model> --weights q8_0 --ctx 8192 --no-think 
 
 With 4 users, `--parallel 4` gives 29% (Mistral 5) and 57% (Qwen4) more tokens than one request at a time, and the first token in 2.9 s and 1.2 s instead of 12.4 s and 11.3 s; one user decodes as fast as before. Qwen4 against llama-server: 2.3 times the tokens with 4 users, the first token 6.7 times sooner, a user alone 1.8 times faster.
 
+## Where the server's time went, and prompts whole
+
+Counters in the scheduler (time in prompt pieces and in steps by rows, the tier's choices during steps; for the measurement, not kept), Qwen4, 4 users:
+
+- A step of 4 rows took 24.7 ms (162 tok/s), against 17.3 in the bench: 4 users with texts of their own route 1.43 of 8 experts per token to the CPU, the bench's 4 sequences, cut from one text, 0.31 (with the server's 72 slots per layer as well: `--experts 72`, 248.8 tok/s after 1024 tokens). More moves per update of the slots (8 and 32, against 2) brought 1.23 and 1.22, the same speed.
+- A prompt piece took 450 to 525 ms whatever its length (122 tokens: 453 ms, 1024: 485): the experts away from the device the piece streams to the GPU. The prompts were cut at 1024 tokens while others decoded, so most cost two pieces. Whole (up to `--chunk`, 4096), the rows "prompts whole" above: Qwen4 108.7 → 128.8 tok/s with 4 users and the first token in 0.64 s instead of 1.17; Mistral 5 84.3 → 96.4, 2.90 → 2.47 s.
+- Records of the step: 19 of 592 steps; the snapshots the prompts leave in the store: 12 to 16 ms each.
+
 ## What stays
 
-- The server's 109 tok/s with 4 users of Qwen4 are far from the engine's 231: a new request's prompt stops the others' decoding while each of its pieces runs (1024 tokens while others decode), and every user that comes or goes changes the rows, so the step is recorded again.
+- A prompt still stops the others' decoding for its 0.45 s (Mistral 5: 0.8 s), and prompts that come together pay the experts' streaming each: one pass with several states' tokens (prompts and decoding rows) would share it.
+- 4 users of Qwen4 route 5 times the bench's share of experts to the CPU: the Q8_0 experts have no bus yet (the MXFP4 ones of Mistral 5 do).
 - Mistral 5 with several users is bound by the host memory's bandwidth for the experts away from the device; the share that goes over the bus could follow the number of sequences (25 at 4, 50 at 8).
 - Slots have a fixed size (`--ctx` each); no paged KV memory.

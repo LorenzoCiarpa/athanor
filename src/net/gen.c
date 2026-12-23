@@ -13,7 +13,6 @@
 #include <time.h>
 
 #define DEFAULT_CHUNK 4096
-#define BUSY_CHUNK    1024   /* prompt tokens per piece while other slots decode (step 20) */
 
 static ath_status par_open(ath_gen *g, int32_t n, ath_dtype kv);
 static ath_status par_start(ath_gen *g);
@@ -908,7 +907,7 @@ static void *sched_main(void *arg)
                 kept = pf->seen.n;   /* before the first piece */
             }
             if (pst == ATH_OK)
-                pst = slot_piece(g, pf, n ? BUSY_CHUNK : g->chunk, &pf_done);
+                pst = slot_piece(g, pf, g->chunk, &pf_done);
             if (pst == ATH_OK && pf_done) {
                 /* the first token, from the prompt's logits (no penalty yet) */
                 const ath_gen_job *j = pf->job;

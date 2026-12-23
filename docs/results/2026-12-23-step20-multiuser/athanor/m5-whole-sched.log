@@ -1,0 +1,18 @@
+== m5 par4
+1 users: 512 tokens in 7.6 s = 67.5 tok/s; TTFT median 0.82 s; between tokens median 11.4 ms; a user's decode median 85.8 tok/s; errors 0
+4 users: 2048 tokens in 21.2 s = 96.4 tok/s; TTFT median 2.47 s; between tokens median 28.4 ms; a user's decode median 30.8 tok/s; errors 0
+sched: pieces 14 in 11.04 s; idle 0.14 s; rounds with a piece and a step 10 in 8.03 s; records 4 of 1091 steps
+sched: decode 3.53 of 10 experts per layer and token on the CPU, 0.00 over the bus; 88 slots per layer
+sched: 1 rows: 514 steps in 6.05 s, 11.77 ms each, 85.0 tok/s
+sched: 2 rows: 7 steps in 0.16 s, 22.87 ms each, 87.4 tok/s
+sched: 3 rows: 6 steps in 0.19 s, 31.34 ms each, 95.7 tok/s
+sched: 4 rows: 564 steps in 17.37 s, 30.80 ms each, 129.9 tok/s
+== m5 par4 bus25
+4 users: 2048 tokens in 20.7 s = 99.1 tok/s; TTFT median 2.53 s; between tokens median 27.2 ms; a user's decode median 32.8 tok/s; errors 0
+sched: pieces 12 in 9.48 s; idle 0.27 s; rounds with a piece and a step 10 in 8.12 s; records 1 of 582 steps
+sched: decode 2.55 of 10 experts per layer and token on the CPU, 1.00 over the bus; 88 slots per layer
+sched: 1 rows: 6 steps in 0.15 s, 24.31 ms each, 41.1 tok/s
+sched: 2 rows: 6 steps in 0.15 s, 25.61 ms each, 78.1 tok/s
+sched: 3 rows: 6 steps in 0.20 s, 33.54 ms each, 89.4 tok/s
+sched: 4 rows: 564 steps in 16.74 s, 29.68 ms each, 134.8 tok/s
+ALLDONE
