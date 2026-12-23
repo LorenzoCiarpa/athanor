@@ -93,6 +93,7 @@ typedef struct {
     bool    cpu;             /* run on the CPU even with a GPU                     */
     bool    mtp;             /* decode speculatively with the draft head (step 13) */
     bool    kv8;             /* the KV cache in int8 (step 14)                     */
+    bool    dense_q8;        /* on a GPU, the dense weights in Q8_0 (step 16)      */
     const char *snap_dir;    /* prefix snapshots on disk (step 14); NULL: none     */
     uint64_t snap_ram;       /* their budget in host memory, 0: the default        */
     uint64_t snap_disk;      /* on disk, 0: the default                            */

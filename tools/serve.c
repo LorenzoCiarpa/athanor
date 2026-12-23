@@ -48,6 +48,8 @@ void ath_cmd_serve_usage(FILE *out)
             "  --chunk <n>          prompt tokens per forward call (default 4096)\n"
             "  --kv <bf16|q8>       the KV cache in bf16 (default) or in int8 with a scale per\n"
             "                       32 values: about half the memory for long contexts\n"
+            "  --weights <bf16|q8_0> on a GPU, the dense matmul weights as in the checkpoint\n"
+            "                       (default) or in Q8_0: more room for a MoE's experts\n"
             "  --snapshots <dir>    keep prefix snapshots in dir too, across restarts: a\n"
             "                       conversation or a system prompt seen before starts from\n"
             "                       its snapshot (default: in host memory only)\n"
@@ -119,6 +121,7 @@ int ath_cmd_serve(ath_arena *a, int argc, char **argv)
         else if (!strcmp(o, "--seed") && num(v, 0, 1.8e19, &x)) go.seed = (uint64_t)x, seed_set = true;
         else if (!strcmp(o, "--device") && (!strcmp(v, "cpu") || !strcmp(v, "gpu"))) device = v;
         else if (!strcmp(o, "--kv") && (!strcmp(v, "bf16") || !strcmp(v, "q8"))) go.kv8 = !strcmp(v, "q8");
+        else if (!strcmp(o, "--weights") && (!strcmp(v, "bf16") || !strcmp(v, "q8_0"))) go.dense_q8 = !strcmp(v, "q8_0");
         else if (!strcmp(o, "--snapshots")) go.snap_dir = v;
         else if (!strcmp(o, "--snap-ram") && num(v, 0.001, 1 << 20, &x)) go.snap_ram = (uint64_t)(x * 1073741824.0);
         else if (!strcmp(o, "--snap-disk") && num(v, 0.001, 1 << 24, &x)) go.snap_disk = (uint64_t)(x * 1073741824.0);

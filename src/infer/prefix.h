@@ -47,6 +47,8 @@ typedef struct {
     uint64_t    ram_bytes;    /* 0: ATH_PREFIX_RAM_DEFAULT                                    */
     uint64_t    disk_bytes;   /* 0: ATH_PREFIX_DISK_DEFAULT                                   */
     int32_t     min_tokens;   /* 0: ATH_PREFIX_MIN_TOKENS                                     */
+    bool        dense_q8;     /* the states come from an engine with Q8_0 dense weights: on
+                               * disk another identity than the checkpoint's own              */
 } ath_prefix_opts;
 
 typedef struct {

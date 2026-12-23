@@ -136,7 +136,7 @@ static uint64_t xxh64(const void *data, size_t len)
 
 /* ---- identity, names, headers ------------------------------------------------------ */
 
-static void model_id(const ath_model *m, ath_dtype act, ath_dtype kv, uint8_t out[32])
+static void model_id(const ath_model *m, ath_dtype act, ath_dtype kv, bool dense_q8, uint8_t out[32])
 {
     ath_sha256 c;
     ath_sha256_init(&c);
@@ -170,6 +170,8 @@ static void model_id(const ath_model *m, ath_dtype act, ath_dtype kv, uint8_t ou
     }
     const uint32_t dt[2] = {(uint32_t)act, (uint32_t)kv};
     ath_sha256_update(&c, dt, sizeof dt);
+    if (dense_q8)   /* nothing otherwise: the files from before keep their names */
+        ath_sha256_update(&c, "dense q8_0", 10);
     ath_sha256_final(&c, out);
 }
 
@@ -618,7 +620,7 @@ ath_status ath_prefix_open(ath_prefix_store **out, const ath_model *m, ath_dtype
             free(ps);
             return ATH_ERR_IO;
         }
-        model_id(m, act, kv, ps->id);
+        model_id(m, act, kv, o->dense_q8, ps->id);
         const ath_status st = scan(ps);
         if (st != ATH_OK) {
             ath_prefix_close(ps);

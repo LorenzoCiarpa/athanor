@@ -68,6 +68,8 @@ void ath_cmd_chat_usage(FILE *out)
             "  --f32                f32 activations instead of bf16 (slower)\n"
             "  --kv <bf16|q8>       the KV cache in the activation dtype (default) or in int8\n"
             "                       with a scale per 32 values (about half the memory)\n"
+            "  --weights <bf16|q8_0> on a GPU, the dense matmul weights as in the checkpoint\n"
+            "                       (default) or in Q8_0: more room for a MoE's experts\n"
             "  --snapshots <dir>    keep prefix snapshots in dir too, across runs: a system\n"
             "                       prompt or conversation seen before starts from its snapshot\n"
             "                       (default: in host memory only; with -p, only with a dir)\n"
@@ -81,7 +83,7 @@ void ath_cmd_chat_usage(FILE *out)
 
 typedef struct {
     const char  *dir, *prompt, *system, *tools_file, *device, *snap_dir;
-    bool         think, f32, stats, mtp, kv8;
+    bool         think, f32, stats, mtp, kv8, q8;
     double       snap_ram, snap_disk;   /* GiB, 0: the defaults */
     ath_sampler  sampler;
     bool         temp_set, top_p_set;
@@ -549,6 +551,7 @@ static int parse_options(options *o, int argc, char **argv)
         else if (!strcmp(a, "--experts") && num(v, 0, 1e6, &x)) o->experts = (int32_t)x;
         else if (!strcmp(a, "--device") && (!strcmp(v, "cpu") || !strcmp(v, "gpu"))) o->device = v;
         else if (!strcmp(a, "--kv") && (!strcmp(v, "bf16") || !strcmp(v, "q8"))) o->kv8 = !strcmp(v, "q8");
+        else if (!strcmp(a, "--weights") && (!strcmp(v, "bf16") || !strcmp(v, "q8_0"))) o->q8 = !strcmp(v, "q8_0");
         else if (!strcmp(a, "--snapshots")) o->snap_dir = v;
         else if (!strcmp(a, "--snap-ram") && num(v, 0.001, 1 << 20, &x)) o->snap_ram = x;
         else if (!strcmp(a, "--snap-disk") && num(v, 0.001, 1 << 24, &x)) o->snap_disk = x;
@@ -659,7 +662,7 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
     bool gpu = o.device ? !strcmp(o.device, "gpu") : ath_gpu_count() > 0;
     if (st == ATH_OK && gpu) {
         s->engine = ath_arena_zalloc(a, sizeof *s->engine, _Alignof(ath_engine));
-        const ath_place_opts po = {.slots = s->opt->experts, .draft = o.mtp};
+        const ath_place_opts po = {.slots = s->opt->experts, .draft = o.mtp, .dense_q8 = o.q8};
         st = s->engine ? ath_engine_open_tier(s->engine, &s->m, 0, &po, a) : ATH_ERR_NOMEM;
         if (st != ATH_OK) {
             fprintf(stderr, "athanor chat: no GPU (%s)%s\n", ath_status_str(st),
@@ -698,7 +701,7 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
         s->has_snap = st == ATH_OK && !o.prompt;
     }
     if (st == ATH_OK) {
-        const ath_prefix_opts po = {.dir = o.snap_dir,
+        const ath_prefix_opts po = {.dir = o.snap_dir, .dense_q8 = o.q8 && s->engine,
                                     .ram_bytes = (uint64_t)(o.snap_ram * 1073741824.0),
                                     .disk_bytes = (uint64_t)(o.snap_disk * 1073741824.0)};
         st = ath_prefix_open(&s->store, &s->m, act, kv, &po);

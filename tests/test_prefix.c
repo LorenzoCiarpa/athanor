@@ -299,6 +299,11 @@ ATH_TEST(prefix_store_disk)
     ATH_REQUIRE_OK(ath_prefix_open(&ps, &t.m, ATH_DTYPE_BF16, ATH_DTYPE_I8, &po));
     ATH_EXPECT_EQ_INT(stats(ps).disk_count, 0);
     ath_prefix_close(ps);
+    ath_prefix_opts q8 = po;                               /* other weights */
+    q8.dense_q8 = true;
+    ATH_REQUIRE_OK(ath_prefix_open(&ps, &t.m, ATH_DTYPE_BF16, ATH_DTYPE_BF16, &q8));
+    ATH_EXPECT_EQ_INT(stats(ps).disk_count, 0);
+    ath_prefix_close(ps);
     ATH_EXPECT_EQ_INT(snap_files(dir, NULL), 1);           /* left where they are */
 
     /* damaged: the header checks out, the payload does not; the load

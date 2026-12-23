@@ -997,3 +997,19 @@ From step 14 (Qwen3.5-9B at 128k on the RTX 5080; `docs/results/2026-11-26-step1
   - KL gates over 121 tokens, against the f32 reference (the bf16 reference's own 1.66e-2; gate 8 times that): CPU bf16 1.30 times (greedy 118 of 121 as f32); GPU with the dense weights in Q8_0 0.49 (115), streamed experts 1.05 (114); dense weights as published 1.02 (120), streamed 0.93 (119). So the experts' activation with one rounding (19.2's open question) stands.
   - In f32 the streams of a whole pass part from the reference's at 1e-2 after a few blocks. Not an error: the reference parts from itself as far when its embeddings move by 1e-7, since a value between two e4m3 values goes to the other. `mistral5_real_blocks` therefore gives every block the reference's input: 143 of 1230 tokens past 1e-5, isolated or everything after a flipped key, logits within 1.2e-6.
   - Device memory with 2 GiB left free: dense weights 5.76 GiB in Q8_0 and 76 of 512 experts per layer; 9.31 GiB as published and 35. The engine opens in 37 to 48 s from the disk.
+- 2026-12-23: 19.5 and 19.6 on the real model.
+  - Invariant 7 (`engine_moe_placement`): 0 of 13,631,488 logits differ with 35, 24 and 0 experts per layer in device memory.
+  - `athanor bench --weights q8_0 --chunk 4096 -n 128 -r 2`, the text of the Strata report's prompts in Mistral's tokens, one engine per line, 76 experts per layer on the device (scratch numbers, not a report):
+
+    | Prompt | Prompt tokens/s | TTFT | Decode tokens/s | experts of 10 on the CPU |
+    | --- | --- | --- | --- | --- |
+    | 30 tokens | 69.4 | 432 ms | 59.2 | 2.94 |
+    | 4096 | 2,640 | 1.55 s | 58.2 | 2.53 |
+    | 4096, 6 threads | 2,643 | 1.55 s | 60.5 | 2.53 |
+    | 16,384 | 2,176 | 7.53 s | 56.1 | 2.65 |
+
+    The plan expected 1,500 to 2,500 and 50 to 70.
+  - `--mtp` keeps 68% of the guesses and halves the speed: 29.1 tokens/s after 4096 tokens, 30.2 after 30. Speculative passes are driven from the host, without the recorded graph (`src/infer/spec.h`), and a pass of two tokens asks for more experts. Drafts stay off.
+  - `athanor chat`, three turns (Italian, C code, a question on the first turn): right answers, about 36 tokens/s with the weights as published, 44 with the new `--weights q8_0` (chat and serve, as in bench; snapshots on disk get an identity of their own).
+  - Not done: a guess chain of 3, recorded speculative passes, missing experts over the bus, comparisons with llama.cpp, vLLM and Strata.
+  - 148 test cases, all pass; Qwen4 golden_gpu 0.84, streamed 0.68, unchanged.

@@ -43,7 +43,7 @@ ath_status ath_gen_open(ath_gen *g, const char *dir, const ath_gen_opts *o, ath_
         size_t sb = 0;
         ath_state_bytes_kv(&g->m, ATH_DTYPE_BF16, o->kv8 ? ATH_DTYPE_I8 : ATH_DTYPE_BF16, g->ctx, &sb);
         const ath_place_opts po = {.slots = o->experts, .vram_reserve = ATH_PLACE_RESERVE + 2 * (uint64_t)sb,
-                                   .draft = o->mtp};
+                                   .draft = o->mtp, .dense_q8 = o->dense_q8};
         ath_log(ATH_LOG_INFO, "serve: a state of %d tokens takes %.2f GiB; a second one, when it fits, holds the "
                               "snapshot", g->ctx, (double)sb / 1073741824.0);
         st = g->engine ? ath_engine_open_tier(g->engine, &g->m, 0, &po, a) : ATH_ERR_NOMEM;
@@ -83,7 +83,8 @@ ath_status ath_gen_open(ath_gen *g, const char *dir, const ath_gen_opts *o, ath_
         g->has_snap = st == ATH_OK;
     }
     if (st == ATH_OK) {
-        const ath_prefix_opts po = {.dir = o->snap_dir, .ram_bytes = o->snap_ram, .disk_bytes = o->snap_disk};
+        const ath_prefix_opts po = {.dir = o->snap_dir, .ram_bytes = o->snap_ram, .disk_bytes = o->snap_disk,
+                                    .dense_q8 = o->dense_q8 && g->engine};
         st = ath_prefix_open(&g->store, &g->m, ATH_DTYPE_BF16, kv, &po);
         g->snap_persist = o->snap_dir && o->snap_dir[0];
     }

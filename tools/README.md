@@ -64,6 +64,7 @@ check    488 checkpoint tensors (1.63 GiB): 488 bound to 488 params (168 in igno
 athanor chat <model_dir> [-p <text>] [--system <text>] [--think] [--tools <file.json>]
              [--temp t] [--top-k k] [--top-p p] [--min-p p] [--seed n] [--max-tokens n]
              [--ctx n] [--device cpu|gpu] [--threads n] [--f32] [--stats] [--kv bf16|q8]
+             [--weights bf16|q8_0]
              [--chunk n] [--snapshots dir] [--snap-ram GiB] [--snap-disk GiB] [--mtp]
 ```
 
@@ -76,6 +77,7 @@ A conversation, through the contract only: the family's chat template renders th
 - `--device`: the GPU by default when the build has a GPU backend (`make cuda`) and the machine a device; otherwise, or with `--device cpu`, the CPU. Without a usable GPU the default falls back to the CPU with a note; `--device gpu` then fails instead. On the GPU the weights are copied to the device at start (1.40 GiB for Qwen3.5-0.8B) and the state and its copy live there.
 - `--ctx` bounds the conversation (default 8192 tokens); the KV cache and the copy are allocated for it. `--f32` runs with f32 activations. `--stats` prints the device at start and, after each answer, how many prompt tokens ran and the speeds.
 - `--kv q8` keeps the KV cache in int8 (step 14: a scale per 32 values, about half the memory). `--chunk` (4096) is the prompt's piece per forward call: fewer tokens, less device memory, about the same speed (Qwen3.5-9B at 128k in bf16 needs 1024).
+- `--weights q8_0` puts the dense matmul weights in Q8_0 on the GPU, as `athanor bench` does (step 16): on Mistral 5 Nano 76 experts per layer fit instead of 35. Snapshots on disk are kept apart from those of the checkpoint's own weights.
 - `--snapshots <dir>` keeps prefix snapshots on disk too (step 14, `src/infer/README.md`): a conversation or a system prompt seen in an earlier run starts from its snapshot (with `--stats`, the line `[N tokens from a stored snapshot ...]`). `--snap-ram` and `--snap-disk` set the budgets (8 and 64 GiB). With `-p` the snapshots are kept only with a folder.
 
 ```
@@ -121,6 +123,7 @@ athanor bench models/Qwen3.5-0.8B -p 512,4096 -n 128 -d 0,4096,32768 -r 5 --json
 ```
 athanor serve <model_dir> [--host 127.0.0.1] [--port 8080] [--ctx 65536] [--experts n] [--no-think]
               [--max-tokens n] [--server-sampling] [--mtp] [--dump dir] [--quiet] [--kv bf16|q8]
+              [--weights bf16|q8_0]
               [--chunk n] [--snapshots dir] [--snap-ram GiB] [--snap-disk GiB]
 ```
 
@@ -138,4 +141,4 @@ serve: messages stream think: prompt 13267 (13138 cached) in 0.95 s, 129 out in 
 - `--no-think`: requests that do not say get no thinking. `--server-sampling`: the model card's sampling for every request.
 - `--mtp`: decode with the draft head: the same tokens; on a GPU slower than the default decoder until its passes are recorded too (`src/infer/README.md`).
 - `--dump <dir>`: every request body saved there, to see what a client sends.
-- `--kv q8`, `--chunk n`: as in `athanor chat`. `--snapshots <dir>` (step 14): prefix snapshots on disk, kept across restarts; the server writes them when it stops (SIGINT or SIGTERM) and when they leave host memory (`src/net/README.md`, The prompt's state).
+- `--kv q8`, `--weights q8_0`, `--chunk n`: as in `athanor chat`. `--snapshots <dir>` (step 14): prefix snapshots on disk, kept across restarts; the server writes them when it stops (SIGINT or SIGTERM) and when they leave host memory (`src/net/README.md`, The prompt's state).
