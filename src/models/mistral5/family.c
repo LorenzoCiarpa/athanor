@@ -79,6 +79,7 @@ const ath_family ath_family_mistral5 = {
     .load = load,
     .forward = ath_m5_forward,
     .draft = ath_m5_draft,
+    .snap = true,
     .pretokenize_regex = ath_m5_pretokenize_regex,
     .tokenizer_json = "tekken.json",
     .stop_tokens = stop_tokens,

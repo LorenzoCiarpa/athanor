@@ -30,12 +30,32 @@
  * not run yet are the spec's own (ath_spec.pend).
  *
  * This version drives each pass from the host (no recorded graphs) and
- * chooses on the host (ath_sample_ref, ath_presence_ref); the GPU decoder's
- * recording is later work. On the CPU and the GPU alike.
+ * chooses on the host (ath_sample_ref, ath_presence_ref). On the CPU and
+ * the GPU alike.
+ *
+ * The recorded step (2026-12-23). On a GPU, for a family whose pass writes
+ * the states after its first token (ath_family.snap) and whose draft head
+ * takes device rows, with a sampler the device applies (ath_sample_gpu_fits,
+ * no presence penalty), a step is one graph, as ath_decoder's (engine.h):
+ * the pending token p and the guess g in a pass of two, the states after p
+ * copied aside (ath_batch.snap); x and y chosen on the device from the two
+ * rows with u[0] and u[1]; the draft head on rows (n, x, h0) and (n + 1, y,
+ * h1), whose guesses g0 and g1 the device chooses greedily; x, y, g0, g1
+ * back to pinned memory. Row (n, x, h0) is right either way, as x is the
+ * token after n. The host then reads them: x == g keeps both tokens and g1
+ * (the draft's row n + 1 is right too); otherwise one token, g0, the states
+ * copied back from the side and n_past one less (the draft's row n + 1 is
+ * rewritten by the next step). So every pass has two tokens, nothing runs
+ * twice, and one launch and 16 bytes come back per step. The same tokens as
+ * plain decoding. A step whose pass would see both kinds of attention rows
+ * (model.h, graph_until) runs directly; the graph is recorded again when n
+ * crosses graph_until. The tier's slots follow use between steps
+ * (ath_spec.tier).
  */
 #ifndef ATH_INFER_SPEC_H
 #define ATH_INFER_SPEC_H
 
+#include "infer/tier.h"
 #include "model/model.h"
 #include "ops/ops.h"
 
@@ -63,12 +83,24 @@ typedef struct {
     /* counts since ath_spec_open */
     uint64_t         passes, guesses, accepted, reruns;
     bool             own_scratch_dev;
+    /* the recorded step (2026-12-23) */
+    ath_placement   *tier;           /* NULL, or the engine's tier: updated between steps */
+    bool             rec;            /* steps on the device, recorded                    */
+    struct ath_spec_io *io, *hio;    /* device, pinned host mirror                       */
+    ath_tensor       rlogits;        /* device f32 [2, vocab]: the pass's rows            */
+    ath_tensor       rdlogits;       /* device f32 [2, vocab]: the draft's rows           */
+    ath_graph        g;
+    int32_t          g_pos;          /* n_past g was recorded at                          */
+    int64_t          rsteps;         /* recorded-path steps run                           */
 } ath_spec;
 
 /* A speculative decoder for state s, run where x says (NULL: the CPU; a GPU
  * exec from an engine opened with the draft head: ath_place_opts.draft),
  * choosing with p. ATH_ERR_UNSUPPORTED if the model has no draft head.
- * Device buffers come from the device of x (freed by ath_spec_close). */
+ * Device buffers come from the device of x (freed by ath_spec_close). On a
+ * GPU it takes the recorded step when it can (above); set sp->tier to the
+ * engine's tier so that its slots follow use, and sp->rec = false before
+ * the first step for host-driven steps. */
 ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, const ath_exec *x, const ath_sampler *p,
                          int32_t chunk, ath_arena *a);
 void       ath_spec_close(ath_spec *sp);

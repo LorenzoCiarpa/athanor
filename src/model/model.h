@@ -312,6 +312,12 @@ typedef struct {
                              * dtype, where the pass runs (device memory on a GPU): every
                              * token's output after the final norm, the input of the
                              * output projection, which the draft head reads (step 13)   */
+    void *const   *snap;    /* 2026-12-23: NULL, or [n_states] buffers where the pass runs,
+                             * one per fixed-size state (convolution, recurrent; NULL for
+                             * the others), of the state buffer's size: a pass of two
+                             * tokens or more writes there those states as they are after
+                             * its first token, which undoes the rest of a speculative
+                             * pass with a copy. Families with ath_family.snap only      */
 } ath_batch;
 
 /* A batch whose tokens, positions and logits are in the memory of the
@@ -336,7 +342,8 @@ typedef struct {
     int32_t           n_tokens;
     int32_t           pos0;    /* host batch: pos[i] = pos0 + i                            */
     const int32_t    *pos;     /* ATH_BATCH_DEVICE: [n_tokens] positions; NULL otherwise    */
-    ath_tensor       *logits;  /* NULL, or f32 [1, vocab_size]: the guess of the last row   */
+    ath_tensor       *logits;  /* NULL, or f32 [1, vocab_size]: the guess of the last row, or
+                                * [n_tokens, vocab_size]: every row's (2026-12-23)          */
     uint32_t          flags;   /* ATH_BATCH_DEVICE: tokens, positions, logits on the device */
 } ath_draft;
 
@@ -381,6 +388,8 @@ struct ath_family {
      * caller's. NULL if the family has no draft head. */
     ath_status (*draft)(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch,
                         const ath_exec *x);
+    /* The forward pass writes ath_batch.snap (2026-12-23). */
+    bool snap;
     /* The family's working state for passes on device d (step 17: Qwen4's
      * n-gram rows, which the CPU gathers inside the device's stream), host
      * bookkeeping in a; the engine opens it after the weights, passes it in

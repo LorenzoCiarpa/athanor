@@ -45,6 +45,7 @@ typedef struct {
     int64_t              T, P;  /* tokens in this call, before them   */
     float                eps;
     ath_tensor           pos;   /* i32 [T], where the pass runs       */
+    void *const         *snap;  /* ath_batch.snap, or NULL            */
 } fwd;
 
 /* ---- tensors ------------------------------------------------------------------- */
@@ -162,6 +163,15 @@ static ath_status write_out(fwd *f, const ath_m5_conn *k, const ath_tensor *u, c
     return ath_wide_write(f->dev, u, v, W(f, k->write), W(f, k->retention), (float)f->c->max_forget, X);
 }
 
+/* n bytes from src to dst, where the pass runs (after the work queued so far). */
+static ath_status copy_bytes(const fwd *f, void *dst, const void *src, size_t n)
+{
+    if (f->dev)
+        return ath_copy(f->dev, dst, src, n, ATH_STREAM_COMPUTE);
+    memcpy(dst, src, n);
+    return ATH_OK;
+}
+
 /* ---- Gated DeltaProduct --------------------------------------------------------------- */
 
 static ath_status gdp(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_tensor *y)
@@ -182,16 +192,33 @@ static ath_status gdp(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_te
     for (int i = 0; i < 6; i += 3)   /* at most ATH_MATMUL_N_MAX at a time */
         ATH_CHECK(ath_matmul_n(f->dev, f->pool, h, 3, pw + i, po + i));
 
-    /* q, k and v, each through its convolution; their states one after the other */
+    /* q, k and v, each through its convolution; their states one after the
+     * other. With f->snap (ath_batch.snap) the two ops with a state run a
+     * token at a time, and the states after the first token are copied out:
+     * the same bits, as a pass of several tokens gives each the bits of a
+     * pass of one. */
+    const bool snap = f->snap && T > 1;
+    const int64_t per = snap ? 1 : T;   /* tokens per call of an op with a state */
     const ath_param *cw[3] = {L->q_conv, L->k_conv, L->v_conv};
-    ath_tensor o3[3];
+    ath_tensor o3[3], cs[3];
     char *st = f->s->buf[L->conv_state];
+    size_t conv_bytes = 0;
     for (int i = 0; i < 3; i++) {
-        ath_tensor cs;
-        ATH_CHECK(wrap(f, &cs, act, st, 2, c->gdp_conv - 1, dim[i], 0));
+        ATH_CHECK(wrap(f, &cs[i], act, st + conv_bytes, 2, c->gdp_conv - 1, dim[i], 0));
         ATH_CHECK(tmp(f, &o3[i], act, 2, T, dim[i], 0));
-        ATH_CHECK(ath_conv(f->dev, &p[i], W(f, cw[i]), &cs, ATH_ACT_SILU, &o3[i]));
-        st += ath_tensor_nbytes(&cs);
+        conv_bytes += ath_tensor_nbytes(&cs[i]);
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += per) {
+        for (int i = 0; i < 3; i++) {
+            ath_tensor pi = p[i], oi = o3[i];
+            if (snap) {
+                ATH_CHECK(ath_tensor_slice(&p[i], 0, t0, 1, &pi));
+                ATH_CHECK(ath_tensor_slice(&o3[i], 0, t0, 1, &oi));
+            }
+            ATH_CHECK(ath_conv(f->dev, &pi, W(f, cw[i]), &cs[i], ATH_ACT_SILU, &oi));
+        }
+        if (snap && t0 == 0)
+            ATH_CHECK(copy_bytes(f, f->snap[L->conv_state], st, conv_bytes));
     }
 
     ath_tensor q, k, v, g, beta, rec, o, o_flat, og, on;
@@ -203,8 +230,21 @@ static ath_status gdp(fwd *f, const ath_m5_layer *L, const ath_tensor *h, ath_te
     ATH_CHECK(ath_gdn_gates(f->dev, &a, &b, W(f, L->a_log), false, W(f, L->dt_bias), &g, &beta));
     ATH_CHECK(wrap(f, &rec, ATH_DTYPE_F32, f->s->buf[L->recurrent], 3, H, dk, dv));
     ATH_CHECK(tmp(f, &o, act, 3, T, H, dv));
-    ATH_CHECK(ath_gdn(f->dev, &q, &k, &v, &g, &beta, (float)(1.0 / sqrt((double)dk)), L2NORM_EPS, false, &rec, f->da,
-                      &o));
+    const float scale = (float)(1.0 / sqrt((double)dk));
+    for (int64_t t0 = 0; t0 < T; t0 += per) {
+        ath_tensor qs = q, ks = k, vs = v, gs = g, bs = beta, os = o;
+        if (snap) {
+            ATH_CHECK(ath_tensor_slice(&q, 0, t0, 1, &qs));
+            ATH_CHECK(ath_tensor_slice(&k, 0, t0, 1, &ks));
+            ATH_CHECK(ath_tensor_slice(&v, 0, t0, 1, &vs));
+            ATH_CHECK(ath_tensor_slice(&g, 0, t0, 1, &gs));
+            ATH_CHECK(ath_tensor_slice(&beta, 0, t0, 1, &bs));
+            ATH_CHECK(ath_tensor_slice(&o, 0, t0, 1, &os));
+        }
+        ATH_CHECK(ath_gdn(f->dev, &qs, &ks, &vs, &gs, &bs, scale, L2NORM_EPS, false, &rec, f->da, &os));
+        if (snap && t0 == 0)
+            ATH_CHECK(copy_bytes(f, f->snap[L->recurrent], rec.data, ath_tensor_nbytes(&rec)));
+    }
 
     ATH_CHECK(view(&o, &o_flat, 2, T, H * dv, 0));
     ATH_CHECK(tmp(f, &og, act, 2, T, H * dv, 0));
@@ -459,7 +499,8 @@ ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, 
 {
     const ath_m5_model *q = m->family_data;
     fwd f = {.m = m, .q = q, .c = &q->c, .s = s, .a = scratch, .pool = x->pool, .dev = x->dev, .da = x->scratch,
-             .x = x, .act = s->act, .T = b->n_tokens, .P = s->n_past, .eps = (float)q->c.norm_eps};
+             .x = x, .act = s->act, .T = b->n_tokens, .P = s->n_past, .eps = (float)q->c.norm_eps,
+             .snap = b->snap};
     const int64_t T = f.T, H = f.c->hidden, S = ATH_M5_STREAMS;
     const bool on_dev = b->flags & ATH_BATCH_DEVICE;
     ath_tensor ids, e, X;
@@ -512,7 +553,11 @@ ath_status ath_m5_forward(const ath_model *m, const ath_batch *b, ath_state *s, 
 
 /* Row i: the token after position p, and the main model's output at p. One
  * guess per row, of the token after that one; the reference applies the head
- * again on its own output for a second and a third (not here yet). */
+ * again on its own output for a second and a third (not here yet). A device
+ * batch (2026-12-23) has its tokens and positions on the device; d->pos0 is
+ * then the first row's position when the work is queued, which decides as
+ * for the main pass which rows see every token (a recorded draft is replayed
+ * on the same side of ix_topk). */
 ath_status ath_m5_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch, const ath_exec *x)
 {
     const ath_m5_model *q = m->family_data;
@@ -520,16 +565,13 @@ ath_status ath_m5_draft(const ath_model *m, const ath_draft *d, ath_state *s, at
     fwd f = {.m = m, .q = q, .c = &q->c, .s = s, .a = scratch, .pool = x->pool, .dev = x->dev, .da = x->scratch,
              .x = x, .act = s->act, .T = d->n_tokens, .P = d->pos0, .eps = (float)q->c.norm_eps};
     const int64_t T = f.T, H = f.c->hidden;
-    if (d->flags & ATH_BATCH_DEVICE) {
-        ath_log(ATH_LOG_ERROR, "mistral5: draft rows in device memory are not supported yet");
-        return ATH_ERR_UNSUPPORTED;   /* attention needs to know the positions here */
-    }
+    const bool on_dev = d->flags & ATH_BATCH_DEVICE;
     if (f.dev && !W(&f, q->d_norm)->data) {
         ath_log(ATH_LOG_ERROR, "mistral5: the draft head is not on the device (the engine places it on request)");
         return ATH_ERR_UNSUPPORTED;
     }
     ath_tensor ids, e, en, hn, cat, cq, r, h, c, y, u, last, out;
-    ATH_CHECK(inputs(&f, d->tokens, NULL, &ids));
+    ATH_CHECK(inputs(&f, d->tokens, on_dev ? d->pos : NULL, &ids));
     ath_tensor *const t[] = {&e, &en, &hn, &r, &h, &c, &y, &u};
     for (size_t i = 0; i < ATH_ARRAY_LEN(t); i++)
         ATH_CHECK(tmp(&f, t[i], f.act, 2, T, H, 0));
@@ -553,8 +595,9 @@ ath_status ath_m5_draft(const ath_model *m, const ath_draft *d, ath_state *s, at
     ATH_CHECK(ath_add(f.dev, &r, &y, &r));
     if (!d->logits)
         return ATH_OK;
-    ATH_CHECK(ath_tensor_slice(&r, 0, T - 1, 1, &last));
-    ATH_CHECK(tmp(&f, &out, f.act, 2, 1, H, 0));
+    const int64_t nr = d->logits->shape[0];   /* the last row, or every row */
+    ATH_CHECK(ath_tensor_slice(&r, 0, T - nr, nr, &last));
+    ATH_CHECK(tmp(&f, &out, f.act, 2, nr, H, 0));
     ATH_CHECK(ath_rmsnorm(f.dev, &last, W(&f, q->d_norm), 0.0f, f.eps, &out));
-    return project(&f, &out, d->logits, false);
+    return project(&f, &out, d->logits, on_dev);
 }

@@ -1,7 +1,18 @@
 /* spec.c: speculative decoding with the draft head. See spec.h. */
 #include "infer/spec.h"
 
+#include <stddef.h>
 #include <string.h>
+
+/* The recorded step's inputs and outputs (spec.h). */
+struct ath_spec_io {
+    int32_t tok[2];   /* in: the pending token and the guess        */
+    int32_t pos[2];   /* in: their positions                        */
+    double  u[2];     /* in: the uniform numbers of x and y         */
+    int32_t xy[2];    /* out: x and y, the draft rows' tokens       */
+    int32_t g[2];     /* out: the guesses of the draft's two rows   */
+};
+#define IO_IN offsetof(struct ath_spec_io, xy)
 
 static size_t buf_bytes(const ath_model *m, const ath_state *s, uint32_t i)
 {
@@ -68,6 +79,32 @@ ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, const a
     for (uint32_t i = 0; st == ATH_OK && i < m->n_states; i++)
         if (fixed_size(m->states[i].kind) && !(sp->saved[i] = mem_alloc(sp, buf_bytes(m, s, i), a)))
             st = ATH_ERR_NOMEM;
+    /* the recorded step (spec.h): on a GPU, for a family that writes the
+     * states after a pass's first token, with a sampler the device applies */
+    sp->g_pos = -1;
+    if (st == ATH_OK && sp->exec.dev && m->family->snap && ath_sample_gpu_fits(p) && p->presence == 0) {
+        void *io = NULL, *hio = NULL, *l = NULL, *dl = NULL;
+        const size_t lb = (size_t)(2 * V) * sizeof(float);
+        st = ath_dev_alloc(sp->exec.dev, sizeof *sp->io, &io);
+        sp->io = io;
+        if (st == ATH_OK)
+            st = ath_pinned_alloc(sp->exec.dev, sizeof *sp->hio, &hio);
+        sp->hio = hio;
+        if (st == ATH_OK)
+            st = ath_dev_alloc(sp->exec.dev, lb, &l);
+        sp->rlogits.data = l;
+        if (st == ATH_OK)
+            st = ath_dev_alloc(sp->exec.dev, lb, &dl);
+        sp->rdlogits.data = dl;
+        if (st == ATH_OK)
+            st = ath_tensor_init(&sp->rlogits, ATH_DTYPE_F32, 2, (int64_t[]){2, V}, l, ATH_TIER_VRAM);
+        if (st == ATH_OK)
+            st = ath_tensor_init(&sp->rdlogits, ATH_DTYPE_F32, 2, (int64_t[]){2, V}, dl, ATH_TIER_VRAM);
+        if (st == ATH_OK) {
+            memset(sp->hio, 0, sizeof *sp->hio);
+            sp->rec = true;
+        }
+    }
     if (st != ATH_OK)
         ath_spec_close(sp);
     return st;
@@ -86,6 +123,15 @@ void ath_spec_close(ath_spec *sp)
         for (uint32_t i = 0; sp->saved && i < sp->m->n_states; i++)
             if (sp->saved[i])
                 ath_dev_free(sp->exec.dev, sp->saved[i]);
+        ath_graph_destroy(sp->exec.dev, &sp->g);
+        if (sp->io)
+            ath_dev_free(sp->exec.dev, sp->io);
+        if (sp->hio)
+            ath_pinned_free(sp->exec.dev, sp->hio);
+        if (sp->rlogits.data)
+            ath_dev_free(sp->exec.dev, sp->rlogits.data);
+        if (sp->rdlogits.data)
+            ath_dev_free(sp->exec.dev, sp->rdlogits.data);
     }
     ath_arena_free(&sp->scratch);
     sp->m = NULL;
@@ -223,11 +269,116 @@ static ath_status save_fixed(ath_spec *sp, bool back)
     return ATH_OK;
 }
 
+/* ---- the recorded step (2026-12-23, spec.h) ------------------------------------- */
+
+/* The step's work on the compute stream, from the pinned inputs to the
+ * pinned outputs; nothing in it waits, so it can be recorded. */
+static ath_status queue_rec(ath_spec *sp)
+{
+    const ath_device *d = sp->exec.dev;
+    struct ath_spec_io *io = sp->io;
+    ATH_CHECK(ath_copy(d, io, sp->hio, IO_IN, ATH_STREAM_COMPUTE));
+    ath_tensor h = first_rows(&sp->hid, 2), r0, r1;
+    const ath_batch b = {.tokens = io->tok, .n_tokens = 2, .logits = &sp->rlogits, .pos = io->pos,
+                         .flags = ATH_BATCH_DEVICE, .hidden = &h, .snap = sp->saved};
+    ATH_CHECK(forward(sp, &b));   /* n_past + 2 */
+    ATH_CHECK(ath_tensor_slice(&sp->rlogits, 0, 0, 1, &r0));
+    ATH_CHECK(ath_tensor_slice(&sp->rlogits, 0, 1, 1, &r1));
+    ATH_CHECK(ath_sample_gpu(d, &r0, &sp->p, &io->u[0], sp->exec.scratch, &io->xy[0]));
+    ATH_CHECK(ath_sample_gpu(d, &r1, &sp->p, &io->u[1], sp->exec.scratch, &io->xy[1]));
+    const ath_draft dr = {.tokens = io->xy, .hidden = &h, .n_tokens = 2, .pos0 = sp->s->n_past - 2, .pos = io->pos,
+                          .logits = &sp->rdlogits, .flags = ATH_BATCH_DEVICE};
+    ATH_CHECK(ath_model_draft(sp->m, &dr, sp->s, &sp->scratch, &sp->exec));
+    static const ath_sampler greedy = {0, 0, 1, 0, 0};
+    ATH_CHECK(ath_tensor_slice(&sp->rdlogits, 0, 0, 1, &r0));
+    ATH_CHECK(ath_tensor_slice(&sp->rdlogits, 0, 1, 1, &r1));
+    ATH_CHECK(ath_sample_gpu(d, &r0, &greedy, &io->u[0], sp->exec.scratch, &io->g[0]));
+    ATH_CHECK(ath_sample_gpu(d, &r1, &greedy, &io->u[0], sp->exec.scratch, &io->g[1]));
+    return ath_copy(d, sp->hio->xy, io->xy, sizeof io->xy + sizeof io->g, ATH_STREAM_COMPUTE);
+}
+
+/* Which rows of attention a pass of two at n has: 0 every token seen, 1 the
+ * picked ones (from graph_until on), 2 both, which is not recorded. */
+static int rows_kind(const ath_spec *sp, int32_t n)
+{
+    const int32_t until = sp->m->graph_until;
+    return until <= 0 || n + 2 <= until ? 0 : n >= until ? 1 : 2;
+}
+
+static ath_status rec_step(ath_spec *sp, const double u[2], int32_t out[2], int32_t *n_out)
+{
+    ath_state *s = sp->s;
+    const ath_device *d = sp->exec.dev;
+    const int32_t n = s->n_past;
+    if (n + 2 > s->capacity)
+        return ATH_ERR_RANGE;
+    /* the previous step has finished (its outputs were read) */
+    *sp->hio = (struct ath_spec_io){.tok = {sp->pend[0], sp->guess}, .pos = {n, n + 1}, .u = {u[0], u[1]}};
+    const int kind = rows_kind(sp, n);
+    if (sp->g.exec && (kind == 2 || rows_kind(sp, sp->g_pos) != kind))
+        ath_graph_destroy(d, &sp->g);
+    if (kind == 2) {
+        ATH_CHECK(queue_rec(sp));   /* rows of both kinds: directly */
+    } else if (sp->g.exec) {
+        ATH_CHECK(ath_graph_launch(d, &sp->g, ATH_STREAM_COMPUTE));
+        s->n_past += 2;               /* as the forward call would */
+    } else if (sp->rsteps >= 1) {
+        /* record (the first step ran directly, which sized the working
+         * memory), then run the recording */
+        sp->g_pos = n;
+        ATH_CHECK(ath_graph_begin(d, ATH_STREAM_COMPUTE));
+        ath_status st = queue_rec(sp);
+        ath_status end = ath_graph_end(d, ATH_STREAM_COMPUTE, &sp->g);
+        if (st != ATH_OK || end != ATH_OK) {
+            ath_graph_destroy(d, &sp->g);
+            s->n_past = n;
+            return st != ATH_OK ? st : end;
+        }
+        ATH_CHECK(ath_graph_launch(d, &sp->g, ATH_STREAM_COMPUTE));
+    } else {
+        ATH_CHECK(queue_rec(sp));
+    }
+    ATH_CHECK(ath_stream_sync(d, ATH_STREAM_COMPUTE));
+    sp->rsteps++;
+    sp->passes++;
+    sp->guesses++;
+    const struct ath_spec_io *r = sp->hio;
+    const size_t rb = row_bytes(sp);
+    out[0] = r->xy[0];
+    *n_out = 1;
+    if (r->xy[0] == sp->guess) {
+        /* both tokens hold, and both draft rows */
+        sp->accepted++;
+        out[1] = r->xy[1];
+        *n_out = 2;
+        ATH_CHECK(copy(sp, s->buf[sp->hid_state], row(sp, &sp->hid, 1), rb));
+        s->n_draft = n + 2;
+        sp->pend[0] = r->xy[1];
+        sp->guess = r->g[1];
+    } else {
+        /* one token: the states after the first, the draft's first row */
+        s->n_past = n + 1;
+        for (uint32_t i = 0; i < sp->m->n_states; i++)
+            if (sp->saved[i] && (sp->m->states[i].kind == ATH_STATE_CONV || sp->m->states[i].kind == ATH_STATE_RECURRENT))
+                ATH_CHECK(copy(sp, s->buf[i], sp->saved[i], buf_bytes(sp->m, s, i)));
+        ATH_CHECK(copy(sp, s->buf[sp->hid_state], row(sp, &sp->hid, 0), rb));
+        s->n_draft = n + 1;
+        sp->pend[0] = r->xy[0];
+        sp->guess = r->g[0];
+    }
+    sp->n_pend = 1;
+    if (sp->tier)
+        ATH_CHECK(ath_place_update(sp->tier));   /* experts move between steps */
+    return ATH_OK;
+}
+
 ath_status ath_spec_step(ath_spec *sp, const double u[2], int32_t out[2], int32_t *n_out)
 {
     ath_state *s = sp->s;
     if (sp->n_pend < 1)
         return ATH_ERR_INVALID_ARG;
+    if (sp->rec && sp->n_pend == 1)
+        return rec_step(sp, u, out, n_out);
     const int32_t n = s->n_past, k = sp->n_pend + 1;
     if (n + k > s->capacity)
         return ATH_ERR_RANGE;

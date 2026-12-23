@@ -643,9 +643,10 @@ ath_status ath_qwen35_draft(const ath_model *m, const ath_draft *d, ath_state *s
     if (!d->logits)
         return ATH_OK;
     ath_tensor rows, logits = *d->logits;
-    ATH_CHECK(ath_tensor_slice(&x, 0, T - 1, 1, &rows));
+    const int64_t nr = d->logits->shape[0];   /* the last row, or every row (2026-12-23) */
+    ATH_CHECK(ath_tensor_slice(&x, 0, T - nr, nr, &rows));
     if (f.dev && !on_dev)
-        ATH_CHECK(tmp(&f, &logits, ATH_DTYPE_F32, 2, 1, m->vocab_size, 0));
+        ATH_CHECK(tmp(&f, &logits, ATH_DTYPE_F32, 2, nr, m->vocab_size, 0));
     const ath_tensor *hw[] = {W(&f, q->head)};
     ath_tensor *ho[] = {&logits};
     ATH_CHECK(norm_matmuls(&f, &rows, q->d_norm, 1, hw, ho));

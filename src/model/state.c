@@ -402,7 +402,7 @@ ath_status ath_model_draft(const ath_model *m, const ath_draft *d, ath_state *s,
     }
     ATH_CHECK(check_hidden(m, d->hidden, d->n_tokens, s, "draft hidden"));
     if (d->logits) {
-        const ath_batch lb = {.n_tokens = 1, .logits = d->logits, .flags = d->flags};
+        const ath_batch lb = {.n_tokens = d->n_tokens, .logits = d->logits, .flags = d->flags};
         ATH_CHECK(check_logits(m, &lb));
     }
     const ath_exec cpu = {.pool = NULL};
@@ -447,6 +447,8 @@ ath_status ath_model_forward(const ath_model *m, const ath_batch *b, ath_state *
     ATH_CHECK(check_logits(m, b));
     if (b->hidden)
         ATH_CHECK(check_hidden(m, b->hidden, b->n_tokens, s, "hidden"));
+    if (b->snap && !m->family->snap)
+        return bad(ATH_ERR_UNSUPPORTED, "forward: the family does not write the states after the first token");
     const ath_exec cpu = {.pool = NULL};
     if (!x)
         x = &cpu;

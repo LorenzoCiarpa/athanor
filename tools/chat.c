@@ -713,6 +713,8 @@ int ath_cmd_chat(ath_arena *a, int argc, char **argv)
     if (st == ATH_OK && o.mtp) {
         ath_spec *sp = ath_arena_zalloc(a, sizeof *sp, _Alignof(ath_spec));
         st = sp ? ath_spec_open(sp, &s->m, &s->state, &s->exec, &o.sampler, o.chunk, a) : ATH_ERR_NOMEM;
+        if (st == ATH_OK && s->engine)
+            sp->tier = s->engine->tier;   /* the slots follow use between steps */
         if (st == ATH_OK)
             s->spec = sp;
         else if (st == ATH_ERR_UNSUPPORTED)

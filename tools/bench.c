@@ -710,6 +710,8 @@ int ath_cmd_bench(ath_arena *a, int argc, char **argv)
     if (st == ATH_OK && o.mtp) {
         st = ath_spec_open(&b.sp, &b.m, &b.st, &b.exec, &b.greedy, o.chunk, a);
         b.spec = st == ATH_OK;
+        if (b.spec && b.e)
+            b.sp.tier = b.e->tier;   /* the slots follow use between steps */
         if (st == ATH_ERR_UNSUPPORTED)
             fprintf(stderr, "athanor bench: --mtp: the model has no draft head\n");
     }

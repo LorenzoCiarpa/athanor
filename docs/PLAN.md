@@ -247,3 +247,5 @@ Decisions, 2026-12-22:
 
 *Note, 2026-12-23, afternoon.* At the maintainer's request, 19.6 goes on with the draft head in recorded steps and the bus for missing experts, then proposals for more speed. The bus is in (`ATH_MOE_BUS_PICK`): the GPU reads half of the experts away from it straight from pinned memory while the CPU computes the other half, the same bits; with a stall of the tier's table removed, decode after 4096 tokens goes from 58.2 to 68.5 tokens/s (`docs/STATUS.md`).
 
+The draft head runs in recorded steps on the device (`src/infer/spec.h`): 73.0 tokens/s with 68% of the guesses kept, from 29.1. Its gain over plain decoding is small because a pass of two tokens reads about twice the experts away from the device, and the host memory's bandwidth bounds that.
+

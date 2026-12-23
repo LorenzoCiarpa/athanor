@@ -92,6 +92,8 @@ ath_status ath_gen_open(ath_gen *g, const char *dir, const ath_gen_opts *o, ath_
         static const ath_sampler greedy = {0, 0, 1, 0, 0};
         st = ath_spec_open(&g->spec, &g->m, &g->state, &g->exec, &greedy, g->chunk, a);
         g->mtp = st == ATH_OK;
+        if (g->mtp && g->engine)
+            g->spec.tier = g->engine->tier;   /* the slots follow use between steps */
         if (st == ATH_ERR_UNSUPPORTED) {
             ath_log(ATH_LOG_WARN, "serve: the model has no draft head; decoding without one");
             st = ATH_OK;
