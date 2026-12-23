@@ -243,3 +243,5 @@ Decisions, 2026-12-22:
 - The dense MXFP8 weights are on the device as bf16 values on the e4m3 grid (`ATH_P_E4M3`), or in Q8_0 with `dense_q8`, not as e4m3 bytes: twice the memory, no new matmul. To be weighed in 19.5 against the experts' slots it costs.
 - The tier takes MXFP4 experts already (split, streamed), as the forward pass on a GPU cannot be tested without it. What remains of 19.5: the pages of the checkpoint released while copying, `engine_moe_placement` on the real model, measurements.
 
+*Note, 2026-12-23, later.* The real model is here: 19.0 to 19.4 closed (`docs/STATUS.md`), the pages released, the draft head (one guess per step) in place.
+

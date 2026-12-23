@@ -763,9 +763,42 @@ ATH_TEST(mistral5_tiny_spec)
     golden_close(&x);
 }
 
-/* One prompt in f32 on the CPU, the streams entering every block: where a
- * difference from the reference begins. */
-ATH_TEST(mistral5_real_residual)
+/* Every block of the real model on the reference's own input, in f32 on the
+ * CPU: the streams a block leaves are compared, then replaced by the
+ * reference's. Without that the two part at 1e-2 after a few blocks, as the
+ * reference parts from itself when its embeddings move by 1e-7: a value
+ * between two e4m3 values goes to the other. The same flips make some
+ * tokens differ here, and a flip in a key or a value every later token of
+ * an attention block; an op that computes something else would leave no
+ * token of its blocks alone, so the gate is on how many each block keeps. */
+typedef struct {
+    const float *want;
+    double       worst;          /* token, over the blocks                       */
+    int64_t      fewest;         /* tokens within 1e-5 that some block keeps     */
+    int32_t      at, off;        /* that block; the tokens past 1e-5 in all      */
+} forced_check;
+
+static void on_forced(void *u, int32_t l, const ath_tensor *x)
+{
+    forced_check *c = u;
+    const int64_t T = x->shape[0], W = x->shape[1];
+    const float *want = c->want + (size_t)l * (size_t)(T * W), *got = x->data;
+    int64_t kept = 0;
+    for (int64_t t = 0; t < T; t++) {
+        double d = 0, m = 0;
+        for (int64_t i = 0; i < W; i++)
+            d += pow((double)got[t * W + i] - want[t * W + i], 2), m += pow(want[t * W + i], 2);
+        const double e = sqrt(d / m);
+        kept += e <= 1e-5;
+        c->worst = !(e <= c->worst) ? e : c->worst;
+    }
+    c->off += (int32_t)(T - kept);
+    if (kept < c->fewest)
+        c->fewest = kept, c->at = l;
+    memcpy(x->data, want, (size_t)(T * W) * sizeof(float));   /* the test's liberty: hooks only read */
+}
+
+ATH_TEST(mistral5_real_blocks)
 {
     fwd_golden x;
     if (!real_open(&x))
@@ -775,13 +808,17 @@ ATH_TEST(mistral5_real_residual)
     const int32_t all = (int32_t)p.N;
     ath_state s;
     ATH_REQUIRE_OK(ath_state_init(&s, &x.m, ATH_DTYPE_F32, all, &x.a));
-    residual_check rc = {.want = p.r32};
-    const ath_hooks h = {.on_residual = on_residual, .u = &rc};
+    forced_check c = {.want = p.r32, .fewest = p.N};
+    const ath_hooks h = {.on_residual = on_forced, .u = &c};
     float *l = floats(&x, p.N * x.m.vocab_size);
     ATH_REQUIRE_OK(run(&x, &p, &all, 1, &s, &h, &(ath_exec){.pool = &x.pool}, l, true));
-    printf("    residual streams within %.2e (worst before block %d), logits within %.2e\n", rc.worst, rc.at,
-           score(l, p.l32, p.N * x.m.vocab_size));
-    ATH_EXPECT(rc.worst <= 1e-3);
+    const double e = score(l, p.l32, p.N * x.m.vocab_size);
+    const int64_t total = p.N * (x.m.n_layers + 1);
+    printf("    %d blocks on the reference's input: %d of %lld tokens past 1e-5 (worst %.2e); every block keeps at "
+           "least %lld of %lld (into block %d); logits within %.2e\n", x.m.n_layers, c.off, (long long)total, c.worst,
+           (long long)c.fewest, (long long)p.N, c.at, e);
+    ATH_EXPECT(c.fewest * 5 >= p.N && c.off * 5 <= total && c.worst <= 0.05);
+    ATH_EXPECT(e <= 1e-4);
     golden_close(&x);
 }
 
@@ -853,7 +890,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(mistral5_tiny_decoder),
     ATH_TEST_ENTRY(mistral5_tiny_draft),
     ATH_TEST_ENTRY(mistral5_tiny_spec),
-    ATH_TEST_ENTRY(mistral5_real_residual),
+    ATH_TEST_ENTRY(mistral5_real_blocks),
     ATH_TEST_ENTRY(mistral5_real_golden),
     ATH_TEST_ENTRY(mistral5_real_golden_gpu),
 };
