@@ -1013,3 +1013,4 @@ From step 14 (Qwen3.5-9B at 128k on the RTX 5080; `docs/results/2026-11-26-step1
   - `athanor chat`, three turns (Italian, C code, a question on the first turn): right answers, about 36 tokens/s with the weights as published, 44 with the new `--weights q8_0` (chat and serve, as in bench; snapshots on disk get an identity of their own).
   - Not done: a guess chain of 3, recorded speculative passes, missing experts over the bus, comparisons with llama.cpp, vLLM and Strata.
   - 148 test cases, all pass; Qwen4 golden_gpu 0.84, streamed 0.68, unchanged.
+- 2026-12-23: sparse attention on the real weights (the golden prompts have at most 58 tokens, all dense): `athanor chat --weights q8_0` on 15,814 tokens of this repository's docs with two sentences hidden at about a twentieth and a half of it gives both back exactly. A functional check, not a comparison with the reference: records past 2,048 tokens are still missing.
