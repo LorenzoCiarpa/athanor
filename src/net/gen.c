@@ -62,11 +62,16 @@ ath_status ath_gen_open(ath_gen *g, const char *dir, const ath_gen_opts *o, ath_
         const bool par = o->parallel > 1 && g->m.family->forward_seqs;
         if (o->parallel > 1 && !par)
             ath_log(ATH_LOG_WARN, "serve: %s decodes one sequence at a time; --parallel ignored", g->m.family->name);
-        const uint64_t states = par ? (uint64_t)o->parallel : 2;
+        /* a second state on the device holds the snapshot; with routed experts
+         * its room is worth more as slots (Qwen4 at 65,536 tokens: 52 experts
+         * per layer with it, 65 without), and a snapshot in host memory comes
+         * back in some milliseconds */
+        const uint64_t states = par ? (uint64_t)o->parallel : g->m.n_experts > 0 ? 1 : 2;
         const ath_place_opts po = {.slots = o->experts, .vram_reserve = ATH_PLACE_RESERVE + states * (uint64_t)sb,
                                    .draft = o->mtp && !par, .dense_q8 = o->dense_q8, .bus = o->bus};
         ath_log(ATH_LOG_INFO, "serve: a state of %d tokens takes %.2f GiB; %s", g->ctx, (double)sb / 1073741824.0,
-                par ? "one per slot" : "a second one, when it fits, holds the snapshot");
+                par ? "one per slot" : states == 1 ? "snapshots go to host memory" :
+                "a second one, when it fits, holds the snapshot");
         st = g->engine ? ath_engine_open_tier(g->engine, &g->m, 0, &po, a) : ATH_ERR_NOMEM;
         if (st != ATH_OK) {
             ath_log(ATH_LOG_WARN, "serve: no GPU (%s); running on the CPU", ath_status_str(st));
@@ -101,12 +106,15 @@ ath_status ath_gen_open(ath_gen *g, const char *dir, const ath_gen_opts *o, ath_
         st = ath_engine_state_kv(g->engine, &g->state, ATH_DTYPE_BF16, kv, g->ctx, a);
         /* the snapshot on the device, when a second state fits (step 14:
          * otherwise snapshots go to the store only) */
-        g->has_snap = st == ATH_OK && ath_engine_state_kv(g->engine, &g->snap, ATH_DTYPE_BF16, kv, g->ctx, a) == ATH_OK;
+        const ath_placement *tier = g->engine->tier;
+        const bool experts_away = tier && tier->slots < tier->n_experts;
+        g->has_snap = st == ATH_OK && !experts_away && ath_engine_state_kv(g->engine, &g->snap, ATH_DTYPE_BF16, kv, g->ctx, a) == ATH_OK;
         uint64_t fr = 0, tot = 0;
         ath_device_mem(&g->engine->dev, &fr, &tot);
-        ath_log(st == ATH_OK && !g->has_snap ? ATH_LOG_WARN : ATH_LOG_INFO, "serve: %s; %.2f GiB of device memory free",
+        ath_log(st == ATH_OK && !g->has_snap && !experts_away ? ATH_LOG_WARN : ATH_LOG_INFO, "serve: %s; %.2f GiB of device memory free",
                 st != ATH_OK      ? "the state does not fit"
                 : g->has_snap     ? "state and snapshot allocated"
+                : experts_away    ? "state allocated, snapshots in host memory"
                                   : "no room on the device for a second state, the snapshot: snapshots go to host memory",
                 (double)fr / 1073741824.0);
         /* a prompt piece's working memory grows with its tokens (about a
@@ -580,7 +588,7 @@ static ath_status run_one(ath_gen *g, const ath_gen_request *r, const ath_gen_si
     int32_t queue[2], nq = 0, qi = 0;
     double carry = -1;
     if (g->mtp)
-        g->spec.p = r->sampler;
+        ath_spec_sampler(&g->spec, &r->sampler);
     if (limit > 0) {
         ATH_CHECK(ath_sample_ref(&g->logits, &r->sampler, ath_rng_uniform(&g->rng), &g->scratch, &next));
         res->first_at = mono_s();

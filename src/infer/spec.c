@@ -7,7 +7,7 @@
 /* The recorded step's inputs and outputs (spec.h). */
 struct ath_spec_io {
     int32_t tok[2];   /* in: the pending token and the guess        */
-    int32_t pos[2];   /* in: their positions                        */
+    int32_t pos[3];   /* in: their positions, and the next one      */
     double  u[2];     /* in: the uniform numbers of x and y         */
     int32_t xy[2];    /* out: x and y, the draft rows' tokens       */
     int32_t g[2];     /* out: the guesses of the draft's two rows   */
@@ -21,7 +21,7 @@ static size_t buf_bytes(const ath_model *m, const ath_state *s, uint32_t i)
 
 static bool fixed_size(ath_state_kind k)
 {
-    return k == ATH_STATE_CONV || k == ATH_STATE_RECURRENT || k == ATH_STATE_HIDDEN;
+    return k == ATH_STATE_CONV || k == ATH_STATE_RECURRENT || k == ATH_STATE_HIDDEN || k == ATH_STATE_IDS;
 }
 
 /* Memory where the passes run. */
@@ -43,7 +43,7 @@ static ath_status copy(const ath_spec *sp, void *dst, const void *src, size_t by
 
 static size_t row_bytes(const ath_spec *sp)
 {
-    return (size_t)sp->m->hidden_size * ath_dtype_size(sp->s->act);
+    return (size_t)sp->m->draft_width * ath_dtype_size(sp->s->act);
 }
 
 ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, const ath_exec *x, const ath_sampler *p,
@@ -64,8 +64,8 @@ ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, const a
     if (sp->hid_state < 0 || (s->dev != NULL) != (sp->exec.dev != NULL))
         return ATH_ERR_INVALID_ARG;
     ath_arena_init(&sp->scratch, 0);
-    const int64_t H = m->hidden_size, V = m->vocab_size;
-    const int64_t shape[2] = {ATH_SPEC_ROWS, H};
+    const int64_t V = m->vocab_size;
+    const int64_t shape[2] = {ATH_SPEC_ROWS, m->draft_width};
     const ath_tier tier = sp->exec.dev ? ATH_TIER_VRAM : ATH_TIER_RAM;
     ath_status st = ath_tensor_init(&sp->hid, s->act, 2, shape, mem_alloc(sp, ATH_SPEC_ROWS * row_bytes(sp), a), tier);
     if (st == ATH_OK)
@@ -77,13 +77,15 @@ ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, const a
     if (st == ATH_OK && (!sp->hid.data || !sp->dhid.data || !sp->saved || !sp->logits || !sp->dlogits || !sp->seen))
         st = ATH_ERR_NOMEM;
     for (uint32_t i = 0; st == ATH_OK && i < m->n_states; i++)
-        if (fixed_size(m->states[i].kind) && !(sp->saved[i] = mem_alloc(sp, buf_bytes(m, s, i), a)))
+        if (fixed_size(m->states[i].kind) &&
+            !(sp->saved[i] = m->states[i].kind == ATH_STATE_IDS ? ath_arena_zalloc(a, buf_bytes(m, s, i), 64)
+                                                                : mem_alloc(sp, buf_bytes(m, s, i), a)))
             st = ATH_ERR_NOMEM;
     /* the recorded step (spec.h): on a GPU, for a family that writes the
      * states after a pass's first token, with a sampler the device applies */
     sp->g_pos = -1;
-    if (st == ATH_OK && sp->exec.dev && m->family->snap && ath_sample_gpu_fits(p) && p->presence == 0) {
-        void *io = NULL, *hio = NULL, *l = NULL, *dl = NULL;
+    if (st == ATH_OK && sp->exec.dev && m->family->snap && ath_sample_gpu_fits(p)) {
+        void *io = NULL, *hio = NULL, *l = NULL, *dl = NULL, *seen = NULL;
         const size_t lb = (size_t)(2 * V) * sizeof(float);
         st = ath_dev_alloc(sp->exec.dev, sizeof *sp->io, &io);
         sp->io = io;
@@ -97,12 +99,15 @@ ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, const a
             st = ath_dev_alloc(sp->exec.dev, lb, &dl);
         sp->rdlogits.data = dl;
         if (st == ATH_OK)
+            st = ath_dev_alloc(sp->exec.dev, (size_t)V, &seen);
+        sp->dseen = seen;
+        if (st == ATH_OK)
             st = ath_tensor_init(&sp->rlogits, ATH_DTYPE_F32, 2, (int64_t[]){2, V}, l, ATH_TIER_VRAM);
         if (st == ATH_OK)
             st = ath_tensor_init(&sp->rdlogits, ATH_DTYPE_F32, 2, (int64_t[]){2, V}, dl, ATH_TIER_VRAM);
         if (st == ATH_OK) {
             memset(sp->hio, 0, sizeof *sp->hio);
-            sp->rec = true;
+            sp->rec = sp->dev_choice = true;
         }
     }
     if (st != ATH_OK)
@@ -121,7 +126,7 @@ void ath_spec_close(ath_spec *sp)
         if (sp->dhid.data)
             ath_dev_free(sp->exec.dev, sp->dhid.data);
         for (uint32_t i = 0; sp->saved && i < sp->m->n_states; i++)
-            if (sp->saved[i])
+            if (sp->saved[i] && sp->m->states[i].kind != ATH_STATE_IDS)
                 ath_dev_free(sp->exec.dev, sp->saved[i]);
         ath_graph_destroy(sp->exec.dev, &sp->g);
         if (sp->io)
@@ -132,9 +137,23 @@ void ath_spec_close(ath_spec *sp)
             ath_dev_free(sp->exec.dev, sp->rlogits.data);
         if (sp->rdlogits.data)
             ath_dev_free(sp->exec.dev, sp->rdlogits.data);
+        if (sp->dseen)
+            ath_dev_free(sp->exec.dev, sp->dseen);
     }
     ath_arena_free(&sp->scratch);
     sp->m = NULL;
+}
+
+void ath_spec_sampler(ath_spec *sp, const ath_sampler *p)
+{
+    const ath_sampler *q = &sp->p;
+    if (q->temperature == p->temperature && q->top_k == p->top_k && q->top_p == p->top_p && q->min_p == p->min_p &&
+        q->presence == p->presence)
+        return;
+    sp->p = *p;
+    sp->dev_choice = sp->rec && ath_sample_gpu_fits(p);
+    if (sp->g.exec)   /* between steps: the device has finished with it */
+        ath_graph_destroy(sp->exec.dev, &sp->g);
 }
 
 /* The forward pass where the spec runs. */
@@ -190,7 +209,7 @@ ath_status ath_spec_feed(ath_spec *sp, const int32_t *ids, int32_t n, float *log
         /* the outputs of the T tokens, then the draft's rows: the one left
          * waiting at P − 1 (its input in the state) and T − 1 more */
         const int32_t r0 = P > 0 ? 1 : 0, nr = r0 + T - 1;
-        const int64_t hs[2] = {T, sp->m->hidden_size}, ds[2] = {nr > 0 ? nr : 1, sp->m->hidden_size};
+        const int64_t hs[2] = {T, sp->m->draft_width}, ds[2] = {nr > 0 ? nr : 1, sp->m->draft_width};
         const ath_tier tier = sp->exec.dev ? ATH_TIER_VRAM : ATH_TIER_RAM;
         ath_tensor h, dh;
         ATH_CHECK(ath_tensor_init(&h, s->act, 2, hs, NULL, tier));
@@ -235,6 +254,8 @@ ath_status ath_spec_begin(ath_spec *sp, int32_t first)
         return ATH_ERR_INVALID_ARG;
     memset(sp->seen, 0, (size_t)sp->m->vocab_size);
     sp->seen[first] = 1;
+    if (sp->rec && sp->p.presence != 0)
+        ATH_CHECK(ath_memset(sp->exec.dev, sp->dseen, 0, (size_t)sp->m->vocab_size, ATH_STREAM_COMPUTE));
     const int32_t n = s->n_past;
     ATH_CHECK(copy(sp, sp->dhid.data, s->buf[sp->hid_state], row_bytes(sp)));
     const ath_tensor rows = first_rows(&sp->dhid, 1);
@@ -259,13 +280,23 @@ static ath_status choose(ath_spec *sp, int32_t i, double u, int32_t *tok)
     return ATH_OK;
 }
 
+/* A fixed-size state to or from its copy. The token ids are the CPU's
+ * (ATH_STATE_IDS: host memory wherever the passes run): between passes. */
+static ath_status copy_state(ath_spec *sp, uint32_t i, bool back)
+{
+    void *s = sp->s->buf[i], *c = sp->saved[i];
+    const size_t b = buf_bytes(sp->m, sp->s, i);
+    if (sp->m->states[i].kind != ATH_STATE_IDS)
+        return back ? copy(sp, s, c, b) : copy(sp, c, s, b);
+    memcpy(back ? s : c, back ? c : s, b);
+    return ATH_OK;
+}
+
 static ath_status save_fixed(ath_spec *sp, bool back)
 {
     for (uint32_t i = 0; i < sp->m->n_states; i++)
-        if (sp->saved[i]) {
-            const size_t b = buf_bytes(sp->m, sp->s, i);
-            ATH_CHECK(back ? copy(sp, sp->s->buf[i], sp->saved[i], b) : copy(sp, sp->saved[i], sp->s->buf[i], b));
-        }
+        if (sp->saved[i])
+            ATH_CHECK(copy_state(sp, i, back));
     return ATH_OK;
 }
 
@@ -284,6 +315,11 @@ static ath_status queue_rec(ath_spec *sp)
     ATH_CHECK(forward(sp, &b));   /* n_past + 2 */
     ATH_CHECK(ath_tensor_slice(&sp->rlogits, 0, 0, 1, &r0));
     ATH_CHECK(ath_tensor_slice(&sp->rlogits, 0, 1, 1, &r1));
+    const float pen = sp->p.presence;
+    if (pen != 0) {   /* the pending token marked, then the guess */
+        ATH_CHECK(ath_presence_gpu(d, &r0, sp->dseen, &io->tok[0], pen));
+        ATH_CHECK(ath_presence_gpu(d, &r1, sp->dseen, &io->tok[1], pen));
+    }
     ATH_CHECK(ath_sample_gpu(d, &r0, &sp->p, &io->u[0], sp->exec.scratch, &io->xy[0]));
     ATH_CHECK(ath_sample_gpu(d, &r1, &sp->p, &io->u[1], sp->exec.scratch, &io->xy[1]));
     const ath_draft dr = {.tokens = io->xy, .hidden = &h, .n_tokens = 2, .pos0 = sp->s->n_past - 2, .pos = io->pos,
@@ -292,6 +328,10 @@ static ath_status queue_rec(ath_spec *sp)
     static const ath_sampler greedy = {0, 0, 1, 0, 0};
     ATH_CHECK(ath_tensor_slice(&sp->rdlogits, 0, 0, 1, &r0));
     ATH_CHECK(ath_tensor_slice(&sp->rdlogits, 0, 1, 1, &r1));
+    if (pen != 0) {
+        ATH_CHECK(ath_presence_gpu(d, &r0, sp->dseen, &io->tok[1], pen));
+        ATH_CHECK(ath_presence_gpu(d, &r1, sp->dseen, &io->tok[1], pen));
+    }
     ATH_CHECK(ath_sample_gpu(d, &r0, &greedy, &io->u[0], sp->exec.scratch, &io->g[0]));
     ATH_CHECK(ath_sample_gpu(d, &r1, &greedy, &io->u[0], sp->exec.scratch, &io->g[1]));
     return ath_copy(d, sp->hio->xy, io->xy, sizeof io->xy + sizeof io->g, ATH_STREAM_COMPUTE);
@@ -313,7 +353,7 @@ static ath_status rec_step(ath_spec *sp, const double u[2], int32_t out[2], int3
     if (n + 2 > s->capacity)
         return ATH_ERR_RANGE;
     /* the previous step has finished (its outputs were read) */
-    *sp->hio = (struct ath_spec_io){.tok = {sp->pend[0], sp->guess}, .pos = {n, n + 1}, .u = {u[0], u[1]}};
+    *sp->hio = (struct ath_spec_io){.tok = {sp->pend[0], sp->guess}, .pos = {n, n + 1, n + 2}, .u = {u[0], u[1]}};
     const int kind = rows_kind(sp, n);
     if (sp->g.exec && (kind == 2 || rows_kind(sp, sp->g_pos) != kind))
         ath_graph_destroy(d, &sp->g);
@@ -350,7 +390,9 @@ static ath_status rec_step(ath_spec *sp, const double u[2], int32_t out[2], int3
     const size_t rb = row_bytes(sp);
     out[0] = r->xy[0];
     *n_out = 1;
+    sp->seen[sp->pend[0]] = 1;
     if (r->xy[0] == sp->guess) {
+        sp->seen[sp->guess] = 1;
         /* both tokens hold, and both draft rows */
         sp->accepted++;
         out[1] = r->xy[1];
@@ -362,9 +404,11 @@ static ath_status rec_step(ath_spec *sp, const double u[2], int32_t out[2], int3
     } else {
         /* one token: the states after the first, the draft's first row */
         s->n_past = n + 1;
+        if (sp->p.presence != 0 && !sp->seen[sp->guess])
+            ATH_CHECK(ath_memset(d, sp->dseen + sp->guess, 0, 1, ATH_STREAM_COMPUTE));
         for (uint32_t i = 0; i < sp->m->n_states; i++)
-            if (sp->saved[i] && (sp->m->states[i].kind == ATH_STATE_CONV || sp->m->states[i].kind == ATH_STATE_RECURRENT))
-                ATH_CHECK(copy(sp, s->buf[i], sp->saved[i], buf_bytes(sp->m, s, i)));
+            if (sp->saved[i] && sp->m->states[i].kind != ATH_STATE_HIDDEN)
+                ATH_CHECK(copy_state(sp, i, true));
         ATH_CHECK(copy(sp, s->buf[sp->hid_state], row(sp, &sp->hid, 0), rb));
         s->n_draft = n + 1;
         sp->pend[0] = r->xy[0];
@@ -381,7 +425,7 @@ ath_status ath_spec_step(ath_spec *sp, const double u[2], int32_t out[2], int32_
     ath_state *s = sp->s;
     if (sp->n_pend < 1)
         return ATH_ERR_INVALID_ARG;
-    if (sp->rec && sp->n_pend == 1)
+    if (sp->rec && sp->dev_choice && sp->n_pend == 1)
         return rec_step(sp, u, out, n_out);
     const int32_t n = s->n_past, k = sp->n_pend + 1;
     if (n + k > s->capacity)

@@ -35,8 +35,8 @@
  *
  * The recorded step (2026-12-23). On a GPU, for a family whose pass writes
  * the states after its first token (ath_family.snap) and whose draft head
- * takes device rows, with a sampler the device applies (ath_sample_gpu_fits,
- * no presence penalty), a step is one graph, as ath_decoder's (engine.h):
+ * takes device rows, with a sampler the device applies
+ * (ath_sample_gpu_fits), a step is one graph, as ath_decoder's (engine.h):
  * the pending token p and the guess g in a pass of two, the states after p
  * copied aside (ath_batch.snap); x and y chosen on the device from the two
  * rows with u[0] and u[1]; the draft head on rows (n, x, h0) and (n + 1, y,
@@ -51,6 +51,13 @@
  * (model.h, graph_until) runs directly; the graph is recorded again when n
  * crosses graph_until. The tier's slots follow use between steps
  * (ath_spec.tier).
+ *
+ * A presence penalty (2026-12-24; ignored by the recorded step until then):
+ * the answer's tokens are marked on the device as the decoder does, the
+ * pending token before x is chosen, the guess before y, and a wrong guess's
+ * mark is taken back unless the answer had the token already (ath_spec.seen
+ * is the host's copy). The draft's rows are penalized alike, without x and
+ * y: it only changes how many guesses hold.
  */
 #ifndef ATH_INFER_SPEC_H
 #define ATH_INFER_SPEC_H
@@ -77,6 +84,7 @@ typedef struct {
     float           *logits;         /* [ATH_SPEC_ROWS, vocab] a pass's logits           */
     float           *dlogits;        /* [vocab] the guess's logits                       */
     uint8_t         *seen;           /* [vocab] tokens of this answer (presence penalty) */
+    uint8_t         *dseen;          /* device: the same, for the recorded step          */
     int32_t          pend[2];        /* chosen, not run yet: 1, or 2 after a rejection   */
     int32_t          n_pend;
     int32_t          guess;          /* the draft's guess at the token after pend        */
@@ -86,6 +94,8 @@ typedef struct {
     /* the recorded step (2026-12-23) */
     ath_placement   *tier;           /* NULL, or the engine's tier: updated between steps */
     bool             rec;            /* steps on the device, recorded                    */
+    bool             dev_choice;     /* the device applies p (else such an answer's steps
+                                      * are driven from the host)                        */
     struct ath_spec_io *io, *hio;    /* device, pinned host mirror                       */
     ath_tensor       rlogits;        /* device f32 [2, vocab]: the pass's rows            */
     ath_tensor       rdlogits;       /* device f32 [2, vocab]: the draft's rows           */
@@ -105,6 +115,10 @@ typedef struct {
 ath_status ath_spec_open(ath_spec *sp, const ath_model *m, ath_state *s, const ath_exec *x, const ath_sampler *p,
                          int32_t chunk, ath_arena *a);
 void       ath_spec_close(ath_spec *sp);
+
+/* Choose with p from the next answer on (ath_spec_begin). The recorded step
+ * has the choice in it, so another sampler means another recording. */
+void       ath_spec_sampler(ath_spec *sp, const ath_sampler *p);
 
 /* Run ids[0 .. n) through the main model and the draft head, from the
  * state's n_past, in passes of at most chunk tokens; the last token's

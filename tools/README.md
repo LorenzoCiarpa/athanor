@@ -140,7 +140,7 @@ serve: messages stream think: prompt 13267 (13138 cached) in 0.95 s, 129 out in 
 
 - `--ctx`: the context of the server's two states (the conversation and its snapshot), on the GPU before the experts take the rest.
 - `--no-think`: requests that do not say get no thinking. `--server-sampling`: the model card's sampling for every request.
-- `--mtp`: decode with the draft head: the same tokens; on a GPU slower than the default decoder until its passes are recorded too (`src/infer/README.md`).
+- `--mtp`: decode with the draft head: the same tokens in fewer passes (`src/infer/README.md`).
 - `--parallel <n>` (step 20, up to 16; Mistral 5 and Qwen4): n requests at once, each in a slot of `--ctx` tokens, decoded together; each user gets the tokens they would get alone (`src/net/README.md`, Several users at once). `--bus <pct>`: with MXFP4 experts (Mistral 5) the share of the experts away from the device that the GPU reads over PCIe while the CPU computes the others (as `athanor bench --bus`); with 4 to 8 users 25 to 50 helps, alone it does not.
 - `--dump <dir>`: every request body saved there, to see what a client sends.
 - `--kv q8`, `--weights q8_0`, `--chunk n`: as in `athanor chat`. `--snapshots <dir>` (step 14): prefix snapshots on disk, kept across restarts; the server writes them when it stops (SIGINT or SIGTERM) and when they leave host memory (`src/net/README.md`, The prompt's state).

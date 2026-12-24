@@ -201,6 +201,8 @@ ath_status ath_model_open(ath_model *m, ath_arena *a, const char *dir)
     }
     ATH_CHECK(ath_ckpt_open(&m->ckpt, a, dir));
     ath_status s = m->family->load(m, a);
+    if (s == ATH_OK && !m->draft_width)
+        m->draft_width = m->hidden_size;
     if (s == ATH_OK)
         s = check_coverage(m, a);
     if (s != ATH_OK) {

@@ -13,7 +13,9 @@
  * the golden data of the cpu-only line's tests/golden/dump_qwen4.py
  * (ATH_QWEN4_GOLDEN_DIR) the forward pass on the CPU (bf16, FP8 experts
  * dequantized as the reference) and on the GPU (every matmul weight in
- * Q8_0, the experts in the tier's cache).
+ * Q8_0, the experts in the tier's cache). The draft head (step 18): the
+ * same bits however its rows are split, speculative decoding's tokens those
+ * of plain decoding, and the head against the reference's.
  */
 #include "test.h"
 #include "tiny_qwen4.h"
@@ -23,6 +25,7 @@
 #include "core/json.h"
 #include "core/safetensors.h"
 #include "infer/engine.h"
+#include "infer/spec.h"
 #include "model/model.h"
 #include "models/qwen4/qwen4.h"
 
@@ -334,6 +337,177 @@ ATH_TEST(qwen4_tiny_decoder)
     ath_arena_free(&a);
 }
 
+/* ---- the draft head (step 18) ----------------------------------------------------- */
+
+/* The branches the main pass leaves at every token of TOKENS, then the
+ * draft head on rows 0 … NTOK − 2 in calls of sizes[i], every row's guess
+ * into out [NTOK − 1, V]. On the engine's device with e. */
+static ath_status run_draft(const ath_model *m, const int *sizes, int n_sizes, ath_dtype act, ath_arena *a,
+                            ath_arena *scratch, const ath_exec *x, ath_engine *e, float *out)
+{
+    ath_state s;
+    ATH_CHECK(e ? ath_engine_state(e, &s, act, NTOK, a) : ath_state_init(&s, m, act, NTOK, a));
+    const int64_t W = m->draft_width;
+    const size_t bytes = (size_t)(NTOK * W) * ath_dtype_size(act);
+    void *h = NULL;
+    if (e)
+        ATH_CHECK(ath_dev_alloc(&e->dev, bytes, &h));
+    else if (!(h = ath_arena_alloc(a, bytes, 64)))
+        return ATH_ERR_NOMEM;
+    ath_tensor hv;
+    ath_status st = ath_tensor_init(&hv, act, 2, (int64_t[]){NTOK, W}, h, e ? ATH_TIER_VRAM : ATH_TIER_RAM);
+    if (st == ATH_OK)
+        st = ath_model_forward(m, &(ath_batch){.tokens = TOKENS, .n_tokens = NTOK, .hidden = &hv}, &s, NULL, scratch, x);
+    for (int c = 0, p0 = 0; st == ATH_OK && c < n_sizes; p0 += sizes[c++]) {
+        ath_tensor r, l;
+        ATH_CHECK(ath_tensor_slice(&hv, 0, p0, sizes[c], &r));
+        ATH_CHECK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){sizes[c], Q4_V}, out + (size_t)p0 * Q4_V, ATH_TIER_RAM));
+        st = ath_model_draft(m, &(ath_draft){.tokens = TOKENS + p0 + 1, .hidden = &r, .n_tokens = sizes[c], .pos0 = p0,
+                                             .logits = &l}, &s, scratch, x);
+    }
+    if (e)
+        ath_dev_free(&e->dev, h);
+    return st;
+}
+
+/* The head's guesses in one call, in two and a row at a time: the same bits
+ * on the CPU, dense and sparse, with and without threads; on a GPU against
+ * the CPU. */
+ATH_TEST(qwen4_tiny_draft)
+{
+    enum { R = NTOK - 1 };
+    static const int all[] = {R}, two[] = {6, R - 6};
+    ath_arena a, scratch;
+    ath_arena_init(&a, 0);
+    ath_arena_init(&scratch, 0);
+    ath_pool pool;
+    ATH_REQUIRE_OK(ath_pool_init(&pool, 3, &a));
+    const ath_exec px = {.pool = &pool};
+    for (int sp = 0; sp < 2; sp++) {
+        ath_model m;
+        tmpdir d;
+        ATH_REQUIRE_OK(open_tiny_qwen4_opts(&a, &m, &d, 7, false, sp ? 4 : Q4_IXB, true));
+        ATH_EXPECT(m.n_draft_layers == 1 && m.draft_width == Q4_HC * Q4_H && m.n_bound == m.ckpt.n_tensors);
+        for (int k = 0; k < 2; k++) {
+            const ath_dtype act = k ? ATH_DTYPE_BF16 : ATH_DTYPE_F32;
+            float l0[R * Q4_V], l1[R * Q4_V], l2[R * Q4_V];
+            ATH_REQUIRE_OK(run_draft(&m, all, 1, act, &a, &scratch, NULL, NULL, l0));
+            ATH_REQUIRE_OK(run_draft(&m, two, 2, act, &a, &scratch, &px, NULL, l1));
+            ATH_REQUIRE_OK(run_draft(&m, single, R, act, &a, &scratch, NULL, NULL, l2));
+            ATH_EXPECT(memcmp(l0, l1, sizeof l0) == 0 && memcmp(l0, l2, sizeof l0) == 0);
+            if (ath_gpu_count() == 0)
+                continue;
+            ath_engine e;
+            ATH_REQUIRE_OK(ath_engine_open_tier(&e, &m, 0, &(ath_place_opts){.slots = -1, .draft = true}, &a));
+            ATH_REQUIRE_OK(run_draft(&m, all, 1, act, &a, &scratch, &e.exec, &e, l1));
+            ATH_REQUIRE_OK(run_draft(&m, single, R, act, &a, &scratch, &e.exec, &e, l2));
+            const double s1 = score(l1, l0, R * Q4_V), s2 = score(l2, l0, R * Q4_V);
+            printf("    %s%s, GPU at once %.2e, one at a time %.2e against the CPU\n", sp ? "sparse, " : "",
+                   ath_dtype_name(act), s1, s2);
+            ATH_EXPECT(s1 <= (k ? 0.1 : 1e-4) && s2 <= (k ? 0.1 : 1e-4));
+            ath_engine_close(&e);
+        }
+        ath_model_close(&m);
+        tmpdir_remove(&d);
+    }
+    ath_pool_free(&pool);
+    ath_arena_free(&scratch);
+    ath_arena_free(&a);
+}
+
+/* Speculative decoding gives the tokens of plain decoding, whatever the
+ * guesses, greedy and sampled: the states a wrong guess touched (the
+ * convolutions, the recurrences, the n-grams' ids and their convolution)
+ * are those of the token before it. On the sparse model it goes past
+ * graph_until. A random head hardly guesses right, so every pass but a few
+ * is undone; with a guess forced right (the token plain decoding chose) on
+ * every other step, the other branch runs as often. One decoder gives every
+ * answer, the sampler changing from one to the next, as a server's: the
+ * recorded step must not keep the first one's (it did until 2026-12-24),
+ * nor leave out a presence penalty. */
+static void spec_against_plain(ath_test *t_, const ath_model *m, ath_engine *e, ath_pool *pool, const char *where)
+{
+    enum { NP = 5, NG = 48, CAP = NP + NG + 8 };
+    ath_arena a, scratch;
+    ath_arena_init(&a, 0);
+    ath_arena_init(&scratch, 0);
+    const ath_exec cpu = {.pool = pool}, *ex = e ? &e->exec : &cpu;
+    static const ath_sampler ps[] = {{0.8f, 20, 0.9f, 0, 0}, {0, 0, 1, 0, 0}, {0.8f, 20, 0.9f, 0, 0.5f}};
+    static const char *const names[] = {"sampled", "greedy", "presence"};
+    ath_state s;
+    ATH_REQUIRE_OK(e ? ath_engine_state(e, &s, ATH_DTYPE_BF16, CAP, &a) : ath_state_init(&s, m, ATH_DTYPE_BF16, CAP, &a));
+    float lg[Q4_V];
+    ath_tensor l;
+    ATH_REQUIRE_OK(ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, Q4_V}, lg, ATH_TIER_RAM));
+    ath_spec sp;
+    ATH_REQUIRE_OK(ath_spec_open(&sp, m, &s, ex, &(ath_sampler){0, 0, 1, 0, 0}, 64, &a));
+    ATH_EXPECT(sp.rec == (e != NULL));
+    for (int k = 0; k < 6; k++) {
+        const ath_sampler *p = &ps[k % 3];
+        const bool force = k >= 3;
+        uint8_t seen[Q4_V] = {0};
+        int32_t want[NG + 2], got[NG + 2];
+        double u[NG + 2];
+        for (int i = 0; i < NG + 2; i++)
+            u[i] = fmod(0.37 + 0.61803398875 * i, 1.0);
+        ATH_REQUIRE_OK(ath_state_reset(&s, m));
+        for (int i = 0; i < NG + 2; i++) {
+            const ath_batch b = {.tokens = i ? &want[i - 1] : TOKENS, .n_tokens = i ? 1 : NP, .logits = &l};
+            ATH_REQUIRE_OK(ath_model_forward(m, &b, &s, NULL, &scratch, ex));
+            if (p->presence != 0)
+                ATH_REQUIRE_OK(ath_presence_ref(&l, seen, p->presence));
+            ATH_REQUIRE_OK(ath_sample_ref(&l, p, u[i], &scratch, &want[i]));
+            seen[want[i]] = 1;
+        }
+        const uint64_t passes = sp.passes, accepted = sp.accepted;
+        ATH_REQUIRE_OK(ath_state_reset(&s, m));
+        ath_spec_sampler(&sp, p);
+        ATH_REQUIRE_OK(ath_spec_feed(&sp, TOKENS, NP, lg));
+        ATH_REQUIRE_OK(ath_sample_ref(&l, p, u[0], &sp.scratch, &got[0]));
+        ATH_REQUIRE_OK(ath_spec_begin(&sp, got[0]));
+        for (int i = 1, step = 0; i < NG; step++) {
+            int32_t out[2], n = 0;
+            if (force && step % 2 == 0)
+                sp.guess = want[i];
+            ATH_REQUIRE_OK(ath_spec_step(&sp, &u[i], out, &n));
+            for (int j = 0; j < n; j++)
+                got[i++] = out[j];
+        }
+        const bool same = memcmp(got, want, NG * sizeof *want) == 0;
+        printf("    %s, %s%s: %s as plain decoding; %llu passes, %llu guesses kept\n", where, names[k % 3],
+               force ? ", half the guesses right" : "", same ? "the same tokens" : "NOT the same tokens",
+               (unsigned long long)(sp.passes - passes), (unsigned long long)(sp.accepted - accepted));
+        ATH_EXPECT(same && (!force || (sp.accepted - accepted) * 3 >= sp.passes - passes));
+    }
+    ath_spec_close(&sp);
+    ath_arena_free(&scratch);
+    ath_arena_free(&a);
+}
+
+ATH_TEST(qwen4_tiny_spec)
+{
+    ath_arena a;
+    ath_arena_init(&a, 0);
+    ath_pool pool;
+    ATH_REQUIRE_OK(ath_pool_init(&pool, 3, &a));
+    for (int sparse = 0; sparse < 2; sparse++) {
+        ath_model m;
+        tmpdir d;
+        ATH_REQUIRE_OK(open_tiny_qwen4_opts(&a, &m, &d, 7, false, sparse ? 12 : Q4_IXB, true));
+        spec_against_plain(t_, &m, NULL, &pool, sparse ? "CPU, sparse" : "CPU");
+        if (ath_gpu_count() > 0) {
+            ath_engine e;
+            ATH_REQUIRE_OK(ath_engine_open_tier(&e, &m, 0, &(ath_place_opts){.slots = -1, .draft = true}, &a));
+            spec_against_plain(t_, &m, &e, NULL, sparse ? "GPU, sparse" : "GPU");
+            ath_engine_close(&e);
+        }
+        ath_model_close(&m);
+        tmpdir_remove(&d);
+    }
+    ath_pool_free(&pool);
+    ath_arena_free(&a);
+}
+
 /* ---- the real checkpoint -------------------------------------------------------- */
 
 static const char *qwen4_dir(void)
@@ -471,6 +645,41 @@ static ath_status golden_run(golden *x, ath_state *s, const ath_exec *ex, float 
     return ATH_OK;
 }
 
+/* The draft head on the f32 reference's own rows (final32, the branches
+ * before the final mix, rounded to bf16), a row per call: its guesses
+ * against the reference's head on the same rows, gated as the model is. */
+static bool draft_gate(golden *x, ath_state *s, const ath_exec *ex, ath_engine *e, const char *what, double ratio)
+{
+    const ath_safetensors_entry *l16 = ath_safetensors_find(&x->g, "mtp_logits"),
+                                *l32 = ath_safetensors_find(&x->g, "mtp_logits32"),
+                                *rows = ath_safetensors_find(&x->g, "final32");
+    const int64_t V = x->m.vocab_size, W = x->m.draft_width, n = x->N - 1;
+    if (!l16 || !l32 || !rows || x->m.n_draft_layers != 1 || rows->t.shape[0] < n || l32->t.shape[0] < n)
+        return false;
+    uint16_t *h = ath_arena_alloc(&x->a, (size_t)(n * W) * sizeof *h, 64);
+    float *out = ath_arena_alloc(&x->a, (size_t)(n * V) * sizeof *out, 64);
+    void *dev = NULL;
+    if (!h || !out || (e && ath_dev_alloc(&e->dev, (size_t)(n * W) * sizeof *h, &dev) != ATH_OK))
+        return false;
+    for (int64_t i = 0; i < n * W; i++)
+        ath_store_f32(h, ATH_DTYPE_BF16, i, ath_load_f32(rows->t.data, rows->t.dtype, i));
+    ath_status st = e ? ath_copy(&e->dev, dev, h, (size_t)(n * W) * sizeof *h, ATH_STREAM_COMPUTE) : ATH_OK;
+    s->n_past = (int32_t)n;   /* the head's rows are of tokens already run */
+    for (int64_t p = 0; st == ATH_OK && p < n; p++) {
+        ath_tensor r, l;
+        st = ath_tensor_init(&r, ATH_DTYPE_BF16, 2, (int64_t[]){1, W}, (uint16_t *)(e ? dev : h) + p * W,
+                             e ? ATH_TIER_VRAM : ATH_TIER_RAM);
+        if (st == ATH_OK)
+            st = ath_tensor_init(&l, ATH_DTYPE_F32, 2, (int64_t[]){1, V}, out + p * V, ATH_TIER_RAM);
+        if (st == ATH_OK)
+            st = ath_model_draft(&x->m, &(ath_draft){.tokens = (const int32_t *)x->tok->t.data + p + 1, .hidden = &r,
+                                                     .n_tokens = 1, .pos0 = (int32_t)p, .logits = &l}, s, &x->scratch, ex);
+    }
+    if (dev)
+        ath_dev_free(&e->dev, dev);
+    return st == ATH_OK && kl_gate(what, out, l32->t.data, l16->t.data, n, V, ratio);
+}
+
 /* On the CPU in bf16, the FP8 experts dequantized as the reference does:
  * the mean KL against the f32 reference no larger than the bf16
  * reference's. */
@@ -488,6 +697,7 @@ ATH_TEST(qwen4_real_golden)
     ATH_REQUIRE(logits);
     ATH_REQUIRE_OK(golden_run(&x, &s, &(ath_exec){.pool = &pool}, logits));
     ATH_EXPECT(kl_gate("CPU bf16", logits, x.lg32->t.data, x.lg->t.data, x.N, V, 1.0));
+    ATH_EXPECT(draft_gate(&x, &s, &(ath_exec){.pool = &pool}, NULL, "CPU bf16, the draft head", 1.0));
     ath_pool_free(&pool);
     golden_close(&x);
 }
@@ -506,7 +716,7 @@ ATH_TEST(qwen4_real_golden_gpu)
         ATH_SKIP("no Qwen4 checkpoint or golden data (ATH_QWEN4_DIR, ATH_QWEN4_GOLDEN_DIR)");
     const int64_t V = x.m.vocab_size;
     ath_engine e;
-    const ath_place_opts po = {.slots = -1, .dense_q8 = true};
+    const ath_place_opts po = {.slots = -1, .dense_q8 = true, .draft = true};
     double t0 = now_s();
     ATH_REQUIRE_OK(ath_engine_open_tier(&e, &x.m, 0, &po, &x.a));
     printf("    engine: %u params (%u in Q8_0), %.2f GiB; %d of %d experts per layer in device memory; %.1f s\n",
@@ -527,6 +737,8 @@ ATH_TEST(qwen4_real_golden_gpu)
     ATH_EXPECT(kl_gate("GPU q8_0, golden calls", l1, x.lg32->t.data, x.lg->t.data, x.N, V, TOL_Q8_KL_RATIO));
     ATH_EXPECT(kl_gate("GPU q8_0, one call", l2, x.lg32->t.data, x.lg->t.data, x.N, V, TOL_Q8_KL_RATIO));
 
+    ATH_EXPECT(draft_gate(&x, &s1, &e.exec, &e, "GPU q8_0, the draft head", TOL_Q8_KL_RATIO));
+
     /* step 17: the experts of every pass streamed to the device and run on
      * the tensor cores (a prompt's path, here from one token on) */
     ATH_REQUIRE_OK(ath_moe_ws_stream_min(e.tier->ws, 1));
@@ -543,7 +755,9 @@ ATH_TEST(qwen4_real_golden_gpu)
 
 static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(qwen4_tiny_binding), ATH_TEST_ENTRY(qwen4_tiny_pieces),  ATH_TEST_ENTRY(qwen4_tiny_sparse),
-    ATH_TEST_ENTRY(qwen4_tiny_gpu),     ATH_TEST_ENTRY(qwen4_tiny_decoder), ATH_TEST_ENTRY(qwen4_real_binding), ATH_TEST_ENTRY(qwen4_real_golden),
+    ATH_TEST_ENTRY(qwen4_tiny_gpu),     ATH_TEST_ENTRY(qwen4_tiny_decoder),
+    ATH_TEST_ENTRY(qwen4_tiny_draft),   ATH_TEST_ENTRY(qwen4_tiny_spec),
+    ATH_TEST_ENTRY(qwen4_real_binding), ATH_TEST_ENTRY(qwen4_real_golden),
     ATH_TEST_ENTRY(qwen4_real_golden_gpu),
 };
 

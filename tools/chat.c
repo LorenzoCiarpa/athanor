@@ -76,8 +76,7 @@ void ath_cmd_chat_usage(FILE *out)
             "  --snap-ram <GiB>     host memory for snapshots (default 8)\n"
             "  --snap-disk <GiB>    disk space for snapshots in dir (default 64)\n"
             "  --mtp                decode speculatively with the model's draft head: the same\n"
-            "                       tokens, fewer passes (on a GPU slower than the default\n"
-            "                       decoder until its passes are recorded too)\n"
+            "                       tokens in fewer passes\n"
             "  --stats              print prompt and decode speed after each answer (stderr)\n");
 }
 

@@ -12,11 +12,13 @@
  * recurrent state; per attention layer the keys and values of every token
  * (KV), the indexer's key of every token and the compressed key of every
  * group (ROWS: one array each); per n-gram layer the last token ids (IDS,
- * in host memory: the CPU hashes them) and its convolution's last rows. */
+ * in host memory: the CPU hashes them) and its convolution's last rows; the
+ * draft head's layers as attention layers, and its input waiting for the
+ * next token (HIDDEN: the main model's branches at the last position). */
 static ath_status declare_states(ath_model *m, ath_arena *a, ath_qwen4_model *q)
 {
     const ath_qwen4_config *c = &q->c;
-    uint32_t n = 2u * (uint32_t)c->n_ple;
+    uint32_t n = 2u * (uint32_t)c->n_ple + (q->n_draft ? 3u * (uint32_t)q->n_draft + 1 : 0);
     for (int32_t l = 0; l < c->n_layers; l++)
         n += c->mixer[l] == ATH_QWEN4_ATTENTION ? 3 : 2;
     m->states = ath_arena_alloc(a, (n ? n : 1) * sizeof *m->states, _Alignof(ath_state_spec));
@@ -49,6 +51,16 @@ static ath_status declare_states(ath_model *m, ath_arena *a, ath_qwen4_model *q)
                                  .fixed = (int64_t)c->lin_v_heads * c->lin_k_dim * c->lin_v_dim);
         }
     }
+    for (int32_t i = 0; i < q->n_draft; i++) {
+        const int32_t l = c->n_layers + i;
+        ath_qwen4_layer *L = &q->draft[i];
+        L->kv = STATE(.kind = ATH_STATE_KV, .layer = l, .per_token = 2 * kv);
+        L->ix_keys = STATE(.kind = ATH_STATE_ROWS, .layer = l, .per_token = c->ix_dim);
+        L->ix_tail = STATE(.kind = ATH_STATE_ROWS, .layer = l, .per_token = c->ix_dim / c->ix_ratio);
+    }
+    q->hid_state = -1;
+    if (q->n_draft)
+        q->hid_state = STATE(.kind = ATH_STATE_HIDDEN, .layer = c->n_layers, .fixed = (int64_t)c->hc * c->hidden);
 #undef STATE
     return ATH_OK;
 }
@@ -67,17 +79,24 @@ static ath_status load(ath_model *m, ath_arena *a)
     m->n_experts = c->n_experts;
     m->n_experts_active = c->n_active;
     m->n_layers = c->n_layers;
-    m->layers = ath_arena_alloc(a, (size_t)c->n_layers * sizeof *m->layers, _Alignof(ath_layer));
+    m->draft_width = c->hc * c->hidden;   /* the draft head reads the main model's branches */
+    /* the draft head's layers after the main ones, when bound */
+    const int32_t nd = c->n_draft > 0 ? c->n_draft : 0, nl = c->n_layers + nd;
+    m->layers = ath_arena_alloc(a, (size_t)nl * sizeof *m->layers, _Alignof(ath_layer));
     q->layer = ath_arena_zalloc(a, (size_t)c->n_layers * sizeof *q->layer, _Alignof(ath_qwen4_layer));
-    if (!m->layers || !q->layer)
+    q->draft = ath_arena_zalloc(a, (size_t)(nd ? nd : 1) * sizeof *q->draft, _Alignof(ath_qwen4_layer));
+    if (!m->layers || !q->layer || !q->draft)
         return ATH_ERR_NOMEM;
-    for (int32_t i = 0; i < c->n_layers; i++) {
-        m->layers[i] = (ath_layer){.mixer = c->mixer[i] == ATH_QWEN4_ATTENTION ? "sparse_attention" : "gated_deltanet",
+    for (int32_t i = 0; i < nl; i++) {
+        const bool draft = i >= c->n_layers;
+        m->layers[i] = (ath_layer){.mixer = draft || c->mixer[i] == ATH_QWEN4_ATTENTION ? "sparse_attention"
+                                                                                       : "gated_deltanet",
                                    .ffn = "moe", .n_experts = c->n_experts};
-        ath_qwen4_layer *L = &q->layer[i];
+        ath_qwen4_layer *L = draft ? &q->draft[i - c->n_layers] : &q->layer[i];
         L->ple = L->kv = L->conv_state = L->recurrent = L->ix_keys = L->ix_tail = -1;
     }
     ATH_CHECK(ath_qwen4_bind(m, a, q));
+    m->n_draft_layers = q->n_draft;
     /* a token at position P attends densely while (P + 1) / ratio <= budget / ratio
      * (forward.c, attention): the first sparse position */
     m->graph_until = c->ix_ratio * (c->ix_budget / c->ix_ratio + 1) - 1;
@@ -89,6 +108,8 @@ const ath_family ath_family_qwen4 = {
     .match = ath_qwen4_match,
     .load = load,
     .forward = ath_qwen4_forward,
+    .draft = ath_qwen4_draft,
+    .snap = true,
     .forward_seqs = ath_qwen4_forward_seqs,
     .ws_open = ath_qwen4_ws_open,
     .ws_close = ath_qwen4_ws_close,

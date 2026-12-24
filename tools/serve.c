@@ -61,8 +61,8 @@ void ath_cmd_serve_usage(FILE *out)
             "  --snap-ram <GiB>     host memory for snapshots (default 8)\n"
             "  --snap-disk <GiB>    disk space for snapshots in dir (default 64)\n"
             "  --mtp                decode speculatively with the model's draft head (multi-token\n"
-            "                       prediction): the same tokens, fewer passes; without recorded\n"
-            "                       graphs yet, so slower than the default decoder on a GPU\n"
+            "                       prediction): the same tokens in fewer passes, one request at a\n"
+            "                       time (Qwen4 on new text: 102 to 114 tokens/s, 2026-12-24)\n"
             "  --seed <n>           random seed (default: from the clock)\n"
             "  --dump <dir>         save every request body in dir (for debugging a client)\n"
             "  --quiet              no line per request on stderr\n");

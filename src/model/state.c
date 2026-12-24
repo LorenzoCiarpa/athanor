@@ -358,7 +358,7 @@ static ath_status check_logits(const ath_model *m, const ath_batch *b)
     return ATH_OK;
 }
 
-/* An activation tensor [rows, hidden_size] in the state's dtype, where the
+/* An activation tensor [rows, draft_width] in the state's dtype, where the
  * pass runs. */
 static ath_status check_hidden(const ath_model *m, const ath_tensor *t, int32_t rows, const ath_state *s,
                                const char *what)
@@ -371,8 +371,8 @@ static ath_status check_hidden(const ath_model *m, const ath_tensor *t, int32_t 
     if (s->dev ? t->tier != ATH_TIER_VRAM : t->tier != ATH_TIER_RAM && t->tier != ATH_TIER_PINNED)
         return bad(ATH_ERR_UNSUPPORTED, "%s: tensor in %s; expected %s memory", what, ath_tier_name(t->tier),
                    s->dev ? "device" : "host");
-    if (t->ndim != 2 || t->shape[0] != rows || t->shape[1] != m->hidden_size || !ath_tensor_is_contiguous(t))
-        return bad(ATH_ERR_INVALID_ARG, "%s: expected a contiguous [%d, %d] tensor", what, rows, m->hidden_size);
+    if (t->ndim != 2 || t->shape[0] != rows || t->shape[1] != m->draft_width || !ath_tensor_is_contiguous(t))
+        return bad(ATH_ERR_INVALID_ARG, "%s: expected a contiguous [%d, %d] tensor", what, rows, m->draft_width);
     return ATH_OK;
 }
 

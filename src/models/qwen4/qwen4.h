@@ -6,8 +6,8 @@
  * followed by a MoE) with four more blocks (docs/contract/qwen4-35b-a3b.md):
  * a residual of hc_count branches mixed before every block and fed by its
  * output (hyper-connections), sparse attention (an indexer picks the keys),
- * hashed n-gram embeddings at the input of one layer, and an MTP head (an
- * ignored group until step 18). The weights come from the official FP8
+ * hashed n-gram embeddings at the input of one layer, and an MTP head (the
+ * draft head, step 18). The weights come from the official FP8
  * checkpoint: the routed experts and the n-gram tables in F8_E4M3 with
  * scales, the rest bf16.
  */
@@ -53,7 +53,7 @@ typedef struct {
     /* the FP8 checkpoint's block of scales (0 for a bf16 checkpoint) */
     int32_t     fp8_block;
 
-    int32_t     n_draft;         /* mtp_num_hidden_layers (the MTP head: step 18) */
+    int32_t     n_draft;         /* mtp_num_hidden_layers (the MTP head)          */
 
     ath_qwen4_mixer *mixer;      /* [n_layers]                                   */
 } ath_qwen4_config;
@@ -108,6 +108,13 @@ typedef struct {
     ath_qwen4_ple     ple[ATH_QWEN4_MAX_PLE];
     const ath_param  *embed, *head;
     ath_qwen4_hc      mixer;    /* the final mix    */
+    /* the draft head (contract, The MTP head), when bound: n_draft layers of
+     * attention and MoE after two projections, then a mix of its own */
+    int32_t           n_draft;
+    ath_qwen4_layer  *draft;    /* [c.n_draft]      */
+    const ath_param  *d_enorm, *d_fc_e, *d_hnorm, *d_fc_h;
+    ath_qwen4_hc      d_mixer;
+    int32_t           hid_state;   /* ATH_STATE_HIDDEN, or -1 */
 } ath_qwen4_model;
 
 /* config.c */
@@ -128,6 +135,8 @@ ath_status ath_qwen4_parse(ath_parse_state *st, const char *piece, size_t n, ath
 /* forward.c */
 ath_status ath_qwen4_forward(const ath_model *m, const ath_batch *b, ath_state *s, const ath_hooks *h,
                              ath_arena *scratch, const ath_exec *x);
+ath_status ath_qwen4_draft(const ath_model *m, const ath_draft *d, ath_state *s, ath_arena *scratch,
+                           const ath_exec *x);
 ath_status ath_qwen4_forward_seqs(const ath_model *m, const ath_batch *b, ath_state *const *states,
                                   ath_arena *scratch, const ath_exec *x);
 /* The working state of passes on a GPU (ath_family.ws_open, step 17): the

@@ -12,6 +12,8 @@ Decode, tokens per second, median [min-max]; one user on `athanor serve --ctx 81
 | Mistral 5 | 90.8 [88.2-92.7] | **93.4** [91.0-95.4] | 92.8 [90.0-95.1] | **94.7** [93.8-96.7] |
 | Mistral 5, `--mtp` | 92.5 [77.3-96.4] | 93.2 [88.8-97.6] | 94.7 [82.3-105.8] | 98.0 [88.4-104.4] |
 
+(Mistral 5 with `--mtp` was measured with a defect found later the same day: every answer took the first request's sampling, and the presence penalty was left out. `../2026-12-24-qwen4-mtp/` has the figures after the fix.)
+
 `athanor bench`, Qwen4, 128 tokens, 5 runs, one change after the other:
 
 | | prose, 0.79 experts per layer on the CPU | question, 1.40 |

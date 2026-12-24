@@ -12,6 +12,8 @@ Decode, tokens per second, median [min-max]; one user on `athanor serve --ctx 81
 | Mistral 5 | 76.9 [63.0-81.1] | **90.8** [88.2-92.7] | 78.4 [63.7-81.4] | **92.8** [90.0-95.1] |
 | Mistral 5, `--mtp` | 73.3 [54.8-82.4] | **92.5** [77.3-96.4] | 77.5 [58.1-86.1] | **94.7** [82.3-105.8] |
 
+(Mistral 5 with `--mtp` was measured with a defect found later the same day: every answer took the first request's sampling, and the presence penalty was left out. `../2026-12-24-qwen4-mtp/` has the figures after the fix.)
+
 Four users at once (`tools/dev/loadgen.py`, the seeds of `../2026-12-24-comparison/`), all users' tokens per second, 3 rounds: Qwen4 108.5, 111.2, 114.1 before and 121.5, 125.9, 124.1 after; Mistral 5 88.0, 87.9, 92.1 before and 96.2, 99.4, 100.2 after. The rows before are of the night of 2026-12-24, before a restart of the machine.
 
 **What gets slower.** `athanor bench` repeats one text of 128 tokens until the slots settle on it, and there a longer memory is better: Qwen4 after 4096 tokens 117.0 before, 112.6 [112.1-112.7] after (-4%).

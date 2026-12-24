@@ -2,7 +2,7 @@
 
 The Qwen4 family (Qwen4-35B-A3B, `model_type` `qwen4_moe`), step 16 of the `gpu-only` line, ported from the `cpu-only` line (step C9). The only directory that knows this family exists. Contract: [docs/contract/qwen4-35b-a3b.md](../../../docs/contract/qwen4-35b-a3b.md).
 
-Qwen4 keeps Qwen3.6-35B-A3B's MoE and Gated DeltaNet and adds four blocks: a residual of `hc_count` branches mixed before every block and fed by its output (gated residuals, hyper-connections), sparse attention (an indexer picks the keys a query attends to), hashed n-gram embeddings at the input of one layer, and an MTP head (an ignored group until step 18). athanor reads the official FP8 checkpoint: routed experts and n-gram tables in F8_E4M3 with scales, the rest bf16.
+Qwen4 keeps Qwen3.6-35B-A3B's MoE and Gated DeltaNet and adds four blocks: a residual of `hc_count` branches mixed before every block and fed by its output (gated residuals, hyper-connections), sparse attention (an indexer picks the keys a query attends to), hashed n-gram embeddings at the input of one layer, and an MTP head (the draft head since 2026-12-24: `ath_qwen4_draft`, one sparse-attention MoE layer on the main model's four branches and the next token's embedding). athanor reads the official FP8 checkpoint: routed experts and n-gram tables in F8_E4M3 with scales, the rest bf16.
 
 | File | Content | Step |
 | --- | --- | --- |

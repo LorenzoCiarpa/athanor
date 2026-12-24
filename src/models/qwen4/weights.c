@@ -43,7 +43,9 @@ typedef struct {
     ath_model               *m;
     const ath_qwen4_config  *c;
     uint32_t                 cap;
-    const char              *prefix;  /* of the tensors' names: c->prefix               */
+    const char              *prefix;  /* of the tensors' names: c->prefix, or "mtp."     */
+    int32_t                  l0;      /* first layer of the names: 0, or n_layers (mtp)  */
+    bool                     draft;   /* binding the draft head: ATH_P_DRAFT             */
 } binder;
 
 static void fmt_shape(char *out, size_t cap, int32_t ndim, const int64_t *d)
@@ -95,14 +97,15 @@ static const ath_param *add(binder *b, const ath_tensor *t, const char *name, at
 {
     ATH_ASSERT(b->m->n_params < b->cap);
     ath_param *p = &b->m->params[b->m->n_params++];
-    *p = (ath_param){.t = *t, .role = role, .layer = layer, .expert = expert, .flags = flags, .name = name};
+    *p = (ath_param){.t = *t, .role = role, .layer = layer, .expert = expert,
+                     .flags = flags | (b->draft ? ATH_P_DRAFT : 0), .name = name};
     return p;
 }
 
 /* <prefix>layers.<layer>.<suffix>, or <prefix><suffix> for layer -1 */
 static ath_status name_of(char *out, size_t cap, const binder *b, int32_t layer, const char *suffix)
 {
-    const int n = layer >= 0 ? snprintf(out, cap, "%slayers.%d.%s", b->prefix, layer, suffix)
+    const int n = layer >= 0 ? snprintf(out, cap, "%slayers.%d.%s", b->prefix, layer - b->l0, suffix)
                              : snprintf(out, cap, "%s%s", b->prefix, suffix);
     return n >= 0 && (size_t)n < cap ? ATH_OK : ATH_ERR_RANGE;
 }
@@ -355,10 +358,40 @@ static ath_status bind_ple(binder *b, int32_t index, ath_qwen4_ple *p, ath_arena
 
 /* ---- entry point -------------------------------------------------------------- */
 
+/* "mtp." last: it is ignored only when the draft head is not bound */
 static const ath_ignored ignored_groups[] = {
     {.prefix = "model.visual.", .reason = "vision encoder: text path only (docs/MODELS.md)"},
-    {.prefix = "mtp.", .reason = "multi-token prediction head: the draft head of step 18"},
+    {.prefix = "mtp.", .reason = "multi-token prediction head: the draft head when config.json has it"},
 };
+
+/* The draft head (contract, The MTP head; from the cpu-only line's step
+ * C10): mtp.pre_fc_norm_embedding and mtp.fc_embedding (the next token's
+ * embedding), mtp.pre_fc_norm_hidden and mtp.fc_hidden (each branch of the
+ * main model's output), mtp.layers.<i>.* (a sparse-attention layer and its
+ * MoE, with their gated residuals) and mtp.hyper_connection_mixer; their
+ * params' layers are n_layers + i, the others' -1. */
+static ath_status bind_draft(binder *b, ath_qwen4_model *q, ath_arena *a)
+{
+    const ath_qwen4_config *c = b->c;
+    const int64_t h = c->hidden, HC = (int64_t)c->hc * h;
+    b->prefix = "mtp.", b->l0 = c->n_layers, b->draft = true;
+    ATH_CHECK(bind(b, -1, "pre_fc_norm_embedding.weight", S1(h), ATH_ROLE_NORM, 0, &q->d_enorm));
+    ATH_CHECK(bind(b, -1, "fc_embedding.weight", S2(h, h), ATH_ROLE_MIX_IN, 0, &q->d_fc_e));
+    ATH_CHECK(bind(b, -1, "pre_fc_norm_hidden.weight", S1(HC), ATH_ROLE_NORM, 0, &q->d_hnorm));
+    ATH_CHECK(bind(b, -1, "fc_hidden.weight", S2(h, h), ATH_ROLE_MIX_IN, 0, &q->d_fc_h));
+    for (int32_t i = 0; i < c->n_draft; i++) {
+        const int32_t l = c->n_layers + i;
+        ath_qwen4_layer *L = &q->draft[i];
+        ATH_CHECK(bind_hc(b, l, "attn_hyper_connection", true, &L->hc_attn));
+        ATH_CHECK(bind_attention(b, l, L));
+        ATH_CHECK(bind_hc(b, l, "mlp_hyper_connection", true, &L->hc_mlp));
+        ATH_CHECK(bind_moe(b, l, L, a));
+    }
+    ATH_CHECK(bind_hc(b, -1, "hyper_connection_mixer", false, &q->d_mixer));
+    b->prefix = c->prefix, b->l0 = 0, b->draft = false;
+    q->n_draft = c->n_draft;
+    return ATH_OK;
+}
 
 static uint32_t count_prefix(const ath_ckpt *st, const char *prefix)
 {
@@ -383,9 +416,13 @@ ath_status ath_qwen4_bind(ath_model *m, ath_arena *a, ath_qwen4_model *q)
     const ath_qwen4_config *c = &q->c;
     /* at most: 3 global, the final mixer's 3, per layer 2 × 4 residual
      * params, 9 mixer params, 5 MoE params and 6 per expert, the n-gram
-     * layers' shards and 13 more; then the ignored groups */
+     * layers' shards and 13 more; the draft head's 4 and its mixer's 3 and
+     * its layers; then the ignored groups */
     const uint64_t per_layer = 8 + 9 + 5 + 6 * (uint64_t)c->n_experts;
-    uint64_t cap = 6 + (uint64_t)c->n_layers * per_layer;
+    /* the draft head when the config has it and the checkpoint holds it;
+     * otherwise its tensors stay ignored */
+    const bool draft = c->n_draft > 0 && ath_ckpt_find(&m->ckpt, "mtp.fc_embedding.weight");
+    uint64_t cap = 6 + (uint64_t)c->n_layers * per_layer + (draft ? 7 + (uint64_t)c->n_draft * per_layer : 0);
     cap += (uint64_t)c->n_ple * ((uint64_t)c->ngram_parts + 13);
     for (size_t g = 0; g < ATH_ARRAY_LEN(ignored_groups); g++)
         cap += count_prefix(&m->ckpt, ignored_groups[g].prefix);
@@ -396,7 +433,7 @@ ath_status ath_qwen4_bind(ath_model *m, ath_arena *a, ath_qwen4_model *q)
     if (!m->params || !m->ignored)
         return ATH_ERR_NOMEM;
     memcpy(m->ignored, ignored_groups, sizeof ignored_groups);
-    m->n_ignored = ATH_ARRAY_LEN(ignored_groups);
+    m->n_ignored = ATH_ARRAY_LEN(ignored_groups) - (draft ? 1 : 0);
     m->n_params = 0;
 
     binder b = {.m = m, .c = c, .cap = (uint32_t)cap, .prefix = c->prefix};
@@ -426,6 +463,8 @@ ath_status ath_qwen4_bind(ath_model *m, ath_arena *a, ath_qwen4_model *q)
     } else {
         ATH_CHECK(bind_as(&b, "lm_head.weight", S2(v, h), FLOATS, ATH_ROLE_LM_HEAD, -1, -1, SENS, &q->head));
     }
+    if (draft)
+        ATH_CHECK(bind_draft(&b, q, a));
     for (uint32_t g = 0; g < m->n_ignored; g++)
         bind_unused(&b, ignored_groups[g].prefix);
     return ATH_OK;

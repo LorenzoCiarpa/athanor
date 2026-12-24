@@ -16,6 +16,8 @@ Both engines through their servers, one user, greedy, 256 tokens out, the same p
 | Mistral 5 | Strata | off | 51.8 [48.7-60.8] | 53.1 [52.1-59.1] |
 | Mistral 5 | Strata | on (`--mtp-depth 2`) | 45.7 [41.0-70.3] | 49.0 [44.9-68.5] |
 
+(Mistral 5 with `--mtp` was measured with a defect found later the same day: every answer took the first request's sampling, and the presence penalty was left out. `../2026-12-24-qwen4-mtp/` has the figures after the fix.)
+
 - Qwen4: Strata is 1.8 times athanor without MTP and 2.4 times with it. `src/models/qwen4/` has no draft head (step 18): `serve --mtp` warns and decodes without one.
 - Mistral 5: athanor is 1.5 times Strata without MTP. MTP gives athanor nothing beyond the noise here, and makes Strata slower except on code (59.2 against 56.4).
 

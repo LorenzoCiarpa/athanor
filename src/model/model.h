@@ -247,6 +247,9 @@ typedef struct {
                                           * all of them once the model is open       */
 
     int32_t           hidden_size;
+    int32_t           draft_width;       /* values of a hidden row the draft head reads (ath_batch.hidden,
+                                          * ath_draft.hidden, ATH_STATE_HIDDEN): hidden_size unless the
+                                          * family says otherwise (Qwen4: its branches, step 18) */
     int32_t           vocab_size;
     bool              tie_embeddings;    /* the EMBED param is also the output
                                           * projection; there is no LM_HEAD param    */
@@ -308,12 +311,13 @@ typedef struct {
                              * token) or [1, vocab_size] (the last token only)            */
     const int32_t *pos;     /* ATH_BATCH_DEVICE: [n_tokens] positions; NULL otherwise    */
     uint32_t       flags;   /* ATH_BATCH_*                                               */
-    ath_tensor    *hidden;  /* NULL, or [n_tokens, hidden_size] in the state's activation
+    ath_tensor    *hidden;  /* NULL, or [n_tokens, draft_width] in the state's activation
                              * dtype, where the pass runs (device memory on a GPU): every
                              * token's output after the final norm, the input of the
                              * output projection, which the draft head reads (step 13)   */
     void *const   *snap;    /* 2026-12-23: NULL, or [n_states] buffers where the pass runs,
-                             * one per fixed-size state (convolution, recurrent; NULL for
+                             * one per fixed-size state (convolution, recurrent; the token
+                             * ids of ATH_STATE_IDS, in host memory as the state; NULL for
                              * the others), of the state buffer's size: a pass of two
                              * tokens or more writes there those states as they are after
                              * its first token, which undoes the rest of a speculative
@@ -338,10 +342,11 @@ typedef struct {
  * replace it with another next token). */
 typedef struct {
     const int32_t    *tokens;  /* [n_tokens]: the token after each row's position          */
-    const ath_tensor *hidden;  /* [n_tokens, hidden_size], activation dtype, where it runs */
+    const ath_tensor *hidden;  /* [n_tokens, draft_width], activation dtype, where it runs */
     int32_t           n_tokens;
     int32_t           pos0;    /* host batch: pos[i] = pos0 + i                            */
-    const int32_t    *pos;     /* ATH_BATCH_DEVICE: [n_tokens] positions; NULL otherwise    */
+    const int32_t    *pos;     /* ATH_BATCH_DEVICE: [n_tokens + 1] positions, the rows' and the
+                                * one after them; NULL otherwise                            */
     ath_tensor       *logits;  /* NULL, or f32 [1, vocab_size]: the guess of the last row, or
                                 * [n_tokens, vocab_size]: every row's (2026-12-23)          */
     uint32_t          flags;   /* ATH_BATCH_DEVICE: tokens, positions, logits on the device */
