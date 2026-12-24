@@ -1,0 +1,320 @@
+[
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 0,
+  "prompt_tokens": 1500,
+  "tokens": 256,
+  "ttft": 2.385597571999824,
+  "tps": 44.02521642162019,
+  "text": "# Detailed Analysis of the Technical Text: Step 14 and Step 13 Documentation\n\n## Introduction\n\nThe provided text appears to be a fragment from a technical development log or project documentation, specifically focusing on **Step 14** (which seems to involve long-context capabilities, snapshots, and numerical validation) and the beginning of **Step 13** (server and MTP - Multi-Token Prediction). The text is highly technical, referencing specific models (Qwen3.5-0.8B, Qwen3.6-35B-A3B, Qwen3.5-9B), hardware constraints (16 GB GPU memory), and detailed performance metrics. It reads like a status report or a checklist from a software engineering project working on inference optimization for large language models.\n\nThis essay will analyze the text section by section, examining the structure, the technical claims, the testing methodologies, and the implications of the work described.\n\n---\n\n## Section 1: The Fragmented Beginning and Step 14 Checklist\n\nThe text begins mid-sentence: *\"rted, the same tokens as without the snapshot.\"* This indicates the excerpt is taken from a larger document, likely a changelog or a detailed development report. The fragment suggests a comparison between token generation with and"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 1,
+  "prompt_tokens": 1532,
+  "tokens": 256,
+  "ttft": 1.9455323989996032,
+  "tps": 58.47952830131278,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_R16_BYTES = 144\nATH_Q8_0_BLOCK = 32\n\ndef ath_q8_0_scale(grp, j):\n    return np.frombuffer(grp, dtype=np.float16, count=1, offset=2*j)[0].astype(np.float32)\n\ndef ath_q8_0_tree(P):\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        for j in range(16 - h):\n            if (j & h) == 0:\n                P[j] += P[j + h]\n    return P[0]\n\ndef dot_r16_scalar(row, xt, K):\n    P = np.zeros(16, dtype=np.float32)\n    grp_all = np.frombuffer(row, dtype=np.uint8)\n    for g in range(K // ATH_Q8_0_R16_BLOCK):\n        grp = grp_all[g * ATH_Q8_0_R16_BYTES:(g + 1) * ATH_Q8_0_R16_BYTES]\n        xg = xt[g * ATH_Q8_0_R"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 2,
+  "prompt_tokens": 28,
+  "tokens": 256,
+  "ttft": 0.43332477799958724,
+  "tps": 43.38675476389705,
+  "text": "# How a Modern CPU Executes a Program: From Fetch to Retire\n\n## Overview\n\nModern CPUs use a **pipelined, out-of-order, superscalar** architecture. Instead of executing instructions strictly one at a time, they overlap multiple stages of execution across many instructions simultaneously. The journey of a single instruction looks like this:\n\n```\nFetch \u2192 Decode \u2192 Rename \u2192 Dispatch \u2192 Execute \u2192 Writeback \u2192 Retire\n```\n\nLet's walk through each stage with a concrete example.\n\n---\n\n## Example Program\n\nConsider this simple C-like code:\n\n```c\nint a = 5;\nint b = 10;\nint c = a + b;   // c = 15\n```\n\nCompiled to assembly (simplified x86-64):\n\n```\nMOV EAX, 5      ; EAX = 5\nMOV EBX, 10     ; EBX = 10\nADD EAX, EBX    ; EAX = EAX + EBX  \u2192 15\n```\n\n---\n\n## Stage 1: Fetch\n\nThe CPU's **Instruction Fetch unit** reads the next instruction from memory.\n\n- A **Program Counter (PC)** register holds the address of the next instruction (e.g., `0x401000`).\n- The CPU"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 3,
+  "prompt_tokens": 1166,
+  "tokens": 256,
+  "ttft": 1.7981248480000431,
+  "tps": 44.272342935683106,
+  "text": "# A Comprehensive Analysis of the Athanor CPU Chat Implementation\n\n## Introduction and Project Context\n\nThe text provided represents a detailed project status report for a software development milestone within what appears to be a machine learning inference project called \"Athanor.\" This milestone, designated as \"step 5,\" focuses on implementing a complete text processing and chat interface pipeline that operates on CPU hardware. The document is structured as a technical progress report with specific dates, branch information, and completion status.\n\nThe project began on November 24, 2026, on a branch named `step5-tokenizer-chat` and was completed on the same day. The work has been pushed and merged into the main branch, with a tag `v0.1-cpu-chat` marking this as the first working chat implementation for CPU-only operation. The immediate next step in the project roadmap is identified as \"step 6.\"\n\nThe overarching goal of this milestone is clearly stated: to enable text input and output functionality for the model on CPU hardware. This encompasses several critical components that must work together seamlessly to create a functional chat system.\n\n## Core Technical Objectives\n\nThe implementation addresses multiple interconnected technical challenges that are essential for a complete text-based AI system. The project requires a byte-level Byte Pair Encoding (B"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 4,
+  "prompt_tokens": 1511,
+  "tokens": 256,
+  "ttft": 1.8701501460000145,
+  "tps": 57.71440379543752,
+  "text": "```python\nimport numpy as np\n\ndef process_tier(m, t, a, d):\n    t.o.bus = ATH_PLACE_BUS\n    t.n_layers = m.n_layers + (m.n_draft_layers if t.o.draft else 0)\n    t.n_experts = m.n_experts\n    E = t.n_experts\n    L = t.n_layers\n\n    p = np.zeros((L, 3, E), dtype=object)\n    seen = np.zeros((L, E), dtype=np.int8)\n    nth = np.zeros(L, dtype=np.int32)\n    t.nth = nth\n    dt = ATH_DTYPE_COUNT\n\n    for i in range(m.n_params):\n        q = m.params[i]\n        if q.role not in (ATH_ROLE_EXPERT_IN, ATH_ROLE_EXPERT_OUT):\n            continue\n        if (q.flags & ATH_P_DRAFT) and not t.o.draft:\n            continue\n        if q.layer < 0 or q.layer >= L or q.expert < 0 or q.expert >= E or q.t.ndim != 2:\n            ath_log(ATH_LOG_ERROR, f\"tier: expert param {q.name} has no layer"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 5,
+  "prompt_tokens": 25,
+  "tokens": 256,
+  "ttft": 0.38899745300022914,
+  "tps": 51.79892669235931,
+  "text": "# The Lighthouse Keeper's Message\n\nThe lighthouse at Cape Wren had stood for one hundred and twenty-three years, and in all that time, no one had ever found a message in a bottle.\n\nNot until Thomas Alder.\n\nThomas had been keeper for eleven years, ever since his wife, Eleanor, had died and the sea had taken her boat, the *Marigold*, with it. He had learned to live with the silence. He had learned to talk to the gulls, to the fog, to the great iron wheel of the lamp that turned and turned and turned.\n\nBut that morning, as he walked the beach below the lighthouse, he found a bottle.\n\nIt was green glass, thick and old, with a cork still sealed in its neck. It had washed up among the rocks, half-buried in sand, as if it had been waiting for him.\n\nThomas picked it up. His hands were shaking.\n\n\"Well,\" he said aloud, because he always talked to something, \"you've got to be kidding.\"\n\nHe carried it up to the lighthouse and set it on the kitchen table. The bottle was heavy. Inside, rolled tightly, was a piece of paper.\n\nHe broke the seal with his"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 6,
+  "prompt_tokens": 1189,
+  "tokens": 256,
+  "ttft": 1.599331422999967,
+  "tps": 41.02584759295121,
+  "text": "I'll read the text carefully and then write a long, detailed essay about it, section by section.\n\nThe text is a fragment of what appears to be a project changelog or decision log for a machine learning inference engine written in C. It covers several dated entries from 2026-11-24, dealing with numerical precision gates, CPU matmul optimization, threading pools, and scope changes for a text processing module. Let me organize my essay by the logical sections present in the text.\n\n---\n\n## Section 1: Numerical Precision Gates and Reference Comparisons\n\nThe opening fragment of the text addresses a critical issue in machine learning inference: the comparison of numerical outputs between different implementations. The passage discusses how tensors are stored and rounded to bf16 (brain floating point 16-bit) format, which is the default behavior in transformers libraries. The text notes that a reference implementation with its default scaled dot-product attention (SDPA) would fail a per-prompt comparison against an eager reference implementation, with error metrics of 7.5e-4 against 5.1e-4 on the chat prefill.\n\nThis section reveals the delicate balance required in numerical computing when working with reduced precision formats. The bf16 format, while offering computational efficiency, introduces rounding errors"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 7,
+  "prompt_tokens": 1394,
+  "tokens": 256,
+  "ttft": 1.8330442710002899,
+  "tps": 59.960805060789696,
+  "text": "```python\nimport numpy as np\n\nATH_OK = 0\nATH_ERR_UNSUPPORTED = 1\nATH_LOG_WARN = 1\nATH_LOG_INFO = 0\nATH_DTYPE_BF16 = 1\nATH_CHAT_GENERATE = 1\nATH_CHAT_THINKING = 2\n\ndef ath_gen_close(g):\n    par_close(g)\n    if g.store and g.snap_persist and g.has_snap and g.snap_n and \\\n       ath_prefix_save(g.store, g.snap_ids.ids, g.snap, False) != ATH_OK:\n        ath_log(ATH_LOG_WARN, f\"serve: the snapshot of {g.snap_n} tokens could not be stored\")\n    ath_prefix_close(g.store)\n    g.store = None\n    if g.mtp:\n        ath_spec_close(g.spec)\n    g.mtp = False\n    if g.dec_open:\n        ath_decoder_close(g.dec)\n    g.dec_open = False\n    if g.engine:\n        ath_engine_close(g.engine)\n    g.engine = None\n    ath_pool_free(g.pool)\n    if g.m.family:\n        ath_model_close(g.m)\n    g.m.family = None\n    ath"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 8,
+  "prompt_tokens": 26,
+  "tokens": 256,
+  "ttft": 0.378249395000239,
+  "tps": 46.32884565802864,
+  "text": "# LRU Cache with Expiry \u2014 Complete Python Module\n\nBelow is a single-file module containing the cache implementation plus a full unit test suite. It uses only the standard library.\n\n---\n\n## `lru_cache_expiry.py`\n\n```python\n\"\"\"\nlru_cache_expiry.py\n===================\n\nA thread-safe LRU (Least Recently Used) cache with per-entry time-to-live (TTL)\nexpiry, implemented using only the Python standard library.\n\nFeatures\n--------\n* Fixed maximum capacity; evicts the least recently used entry when full.\n* Per-entry TTL: entries expire after a configurable number of seconds.\n* Lazy expiry: expired entries are purged on access and on demand via\n  ``purge_expired()``.\n* Thread safety via a re-entrant lock.\n* O(1) average time complexity for get/set operations.\n\nUsage\n-----\n>>> cache = LRUCacheWithExpiry(maxsize=2, default_ttl=60.0)\n>>> cache.set(\"a\", 1)\n>>> cache.get(\"a\")\n1\n>>> cache.set(\"b\", 2)\n>>> cache.set(\"c\", 3)          # evicts \"a\" (least recently used)\n>>> cache.get(\"a\") is None     #"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 9,
+  "prompt_tokens": 1320,
+  "tokens": 256,
+  "ttft": 1.4940458190003483,
+  "tps": 43.10225857775751,
+  "text": "I'll write a long, detailed essay about this text, section by section. The text appears to be a technical changelog or development log from a software project involving machine learning inference, specifically dealing with MXFP4/MXFP8 quantization, Mixture of Experts (MoE) models, and various optimization techniques.\n\nHere is the essay:\n\n---\n\n# Technical Development Log: Quantized Mixture-of-Experts Inference Systems\n\n## Introduction: The Architecture of Modern ML Inference\n\nThe provided text represents a fragment of a detailed technical changelog or development log from a sophisticated machine learning inference system. This document chronicles the evolution of a software project focused on implementing efficient, quantized inference for large language models, particularly those utilizing Mixture-of-Experts (MoE) architectures. The entries span multiple versions (19.2 through 19.6) and address critical aspects of model deployment, including memory management, numerical precision, hardware-specific optimizations, and testing methodologies.\n\nThe text reveals a system that bridges the gap between theoretical model architectures and practical deployment constraints. It demonstrates a deep understanding of the trade-offs between computational efficiency, memory usage, and numerical accuracy that characterize modern ML infrastructure. The log entries are dated 2026-12-23"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 10,
+  "prompt_tokens": 1206,
+  "tokens": 256,
+  "ttft": 1.3833445370000845,
+  "tps": 70.26288644592123,
+  "text": "```python\nimport numpy as np\n\nclass ath_gen_job:\n    def __init__(self):\n        self.ids = None\n        self.n = 0\n        self.stable = 0\n        self.shared = 0\n        self.sampler = None\n        self.max_tokens = 0\n        self.out = None\n        self.cap = 0\n        self.seed = 0\n        self.n_out = 0\n        self.pieces = 0\n        self.cached = 0\n        self.first_at = 0.0\n        self.begun = False\n        self.ended = False\n        self.cancel = False\n        self.done = False\n        self.err = None\n        self.cv = None\n        self.next = None\n\nclass ath_gen_slot:\n    def __init__(self):\n        self.s = None\n        self.seen = None\n        self.a = None\n        self.pres = None\n        self.job = None\n        self.used = 0\n        self.admit = 0\n        self.begun = False\n        self.decoding = False\n        self.next = 0\n        self.n_gen = 0\n        self.limit ="
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 11,
+  "prompt_tokens": 26,
+  "tokens": 256,
+  "ttft": 0.41577566899923113,
+  "tps": 44.99842841400168,
+  "text": "# Public-Key Cryptography: Step-by-Step Explanation\n\n## The Core Problem\n\nSymmetric cryptography (AES, etc.) uses the **same key** for encryption and decryption. This creates a chicken-and-egg problem: how do two parties who have never met securely exchange a shared key?\n\nPublic-key cryptography solves this with **asymmetric keys**: a mathematically linked pair where one key (public) can be shared openly, while the other (private) must remain secret.\n\n## How It Works, Step by Step\n\n**Step 1: Key Generation**\n- Each party generates a key pair: a public key (K_pub) and a private key (K_priv)\n- The keys are mathematically related but computationally infeasible to derive one from the other\n- The public key is published; the private key is kept secret\n\n**Step 2: Encryption (Alice \u2192 Bob)**\n- Alice obtains Bob's public key (from a directory, certificate, etc.)\n- Alice encrypts her message using Bob's public key: C = E(K_pub_Bob, M)\n- Only Bob's private key can decrypt this\n\n**Step 3: Decryption**\n- Bob decrypts using his private key: M = D(K_priv_Bob, C)\n-"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "prose",
+  "i": 0,
+  "rep": 0,
+  "prompt_tokens": 1500,
+  "tokens": 256,
+  "ttft": 1.906232261999321,
+  "tps": 45.15863954071716,
+  "text": "# Long-Context Inference, Snapshot Persistence, and Server Integration: A Detailed Analysis of Step 14 and Step 13\n\n## Introduction: Context and Scope\n\nThe provided text is a fragment of a technical development log, appearing to be part of a larger project documentation file (likely `status_extended.md` or a similar status report). It contains two distinct sections: a detailed results table for **Step 14** (which appears to focus on long-context inference, snapshot persistence, and related optimizations for large language models), and the beginning of a section for **Step 13** (server and MTP - Multi-Token Prediction). The text is highly technical, referencing specific models (Qwen3.5-0.8B, Qwen3.6-35B-A3B, Qwen3.5-9B), hardware constraints (16 GB GPU memory), and precise performance metrics.\n\nThis essay will analyze the text section by section, beginning with the tail end of Step 14's criteria, moving through the detailed results table, and concluding with the introduction to Step 13. The analysis will explore the technical implications, the engineering challenges addressed, and the broader context of what these steps represent in the development of efficient, large-scale language model"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 1,
+  "prompt_tokens": 1500,
+  "tokens": 256,
+  "ttft": 0.05505253200044535,
+  "tps": 48.766730110933175,
+  "text": "# Long-Context Inference, Snapshot Persistence, and Server Integration: A Detailed Analysis of Step 14 and Step 13\n\n## Introduction\n\nThe provided text is a fragment of a technical development log, likely from a software project focused on large language model (LLM) inference optimization. It appears to be part of a larger document, possibly a `status_extended.md` file or a development report, detailing the progress of specific implementation steps. The text covers two main sections: the tail end of **Step 14** (which focuses on long-context inference, snapshot persistence, and testing) and the beginning of **Step 13** (which focuses on server and MTP\u2014likely Multi-Token Prediction\u2014implementation).\n\nThe content is highly technical, referencing specific models (Qwen3.5-0.8B, Qwen3.5-9B, Qwen3.6-35B-A3B), hardware constraints (16 GB GPU memory), performance metrics (tokens per second, memory usage in GiB), and software engineering practices (unit tests, sanitizers, documentation updates). The text is written in a dense, telegraphic style, typical of engineering logs where brevity is prioritized over complete sentences.\n\nThis essay will analyze the provided text"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 2,
+  "prompt_tokens": 1500,
+  "tokens": 256,
+  "ttft": 0.05165175199999794,
+  "tps": 47.683719574203735,
+  "text": "# A Technical Analysis of Long-Context Inference, Snapshot Persistence, and Server Integration in a Custom LLM Engine\n\n## Introduction: Context and Scope\n\nThe provided text represents a fragment of a highly technical development log or status report, likely from a software engineering project focused on building a custom large language model (LLM) inference engine. The content is dense with implementation details, performance metrics, and testing results. It appears to be part of a larger document, possibly a `status_extended.md` file or a development plan, detailing the progress of specific development steps.\n\nThe text covers two main areas of development:\n1.  **Step 14 (implied):** Long-context inference, snapshot persistence, and int8 KV cache optimization for models like Qwen3.5-9B and Qwen3.6-35B-A3B.\n2.  **Step 13:** Server and Multi-Token Prediction (MTP) integration.\n\nThis essay will analyze the text section by section, exploring the technical challenges, solutions, and validation methodologies described. The goal is to provide a detailed understanding of the engineering efforts required to achieve high-performance, long-context, and persistent inference capabilities.\n\n## Section 1: The Fragmented Beginning and Step 14 Criteria\n\nThe text"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 3,
+  "prompt_tokens": 1500,
+  "tokens": 256,
+  "ttft": 0.048431107999931555,
+  "tps": 49.674890271635874,
+  "text": "# Long-Context Inference, Snapshot Persistence, and Server Integration: A Detailed Analysis of Step 14 and Step 13\n\n## Introduction: Context and Scope\n\nThe provided text is a fragment of a technical development log, appearing to be part of a larger project documentation file (likely `status_extended.md` or a similar status report). It contains two distinct sections: a detailed results table for **Step 14** (which appears to focus on long-context inference, snapshot persistence, and related optimizations for large language models), and the beginning of a section for **Step 13** (server and MTP - Multi-Token Prediction). The text is highly technical, referencing specific models (Qwen3.5-0.8B, Qwen3.5-9B, Qwen3.6-35B-A3B), hardware constraints (16 GB GPU memory), and precise performance metrics.\n\nThis essay will analyze the text section by section, beginning with the fragmentary opening, moving through the detailed criteria and results table for Step 14, and concluding with the introduction to Step 13. The analysis will explore the technical implications, the engineering challenges addressed, and the overall significance of these development milestones.\n\n## Section 1: The Fragmentary Opening"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 4,
+  "prompt_tokens": 1500,
+  "tokens": 256,
+  "ttft": 0.04820077200020023,
+  "tps": 49.03308259987656,
+  "text": "# Long-Context Inference, Snapshot Persistence, and Server Integration: A Detailed Analysis of Step 14 and Step 13\n\n## Introduction: Context and Scope\n\nThe provided text is a fragment of a technical development log, appearing to be part of a larger project documentation file (likely `status_extended.md` or a similar status report). It contains two distinct sections: a detailed results table for **Step 14** (long-context inference with snapshot persistence) and the beginning of a section for **Step 13** (server and MTP \u2014 Multi-Token Prediction). The text describes the implementation, testing, and validation of a machine learning inference system, specifically focusing on large language models (LLMs) with extended context windows, memory-efficient KV cache management, and server-side snapshot capabilities.\n\nThis essay will analyze the text section by section, examining the technical achievements, testing methodologies, performance metrics, and documentation updates described. The analysis will cover the seven criteria outlined in the Step 14 results table, followed by an examination of the Step 13 introduction, providing a comprehensive understanding of the project's development trajectory and technical rigor.\n\n---\n\n## Section 1: Step 14 Results \u2014 Criterion 1 (128k Context on Qwen3.5-9B in "
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 5,
+  "prompt_tokens": 1500,
+  "tokens": 256,
+  "ttft": 0.046725015999982134,
+  "tps": 49.62047596046513,
+  "text": "# Long-Context Inference, Snapshot Persistence, and Server Integration: A Detailed Analysis of Step 14 and Step 13\n\n## Introduction\n\nThe provided text is a fragment of a technical development log, likely from a software project focused on large language model (LLM) inference optimization. It appears to be part of a larger document, possibly a `status_extended.md` file or a development plan, detailing the progress of specific implementation steps. The text covers two main sections: the tail end of **Step 14** (which focuses on long-context inference, snapshot persistence, and testing) and the beginning of **Step 13** (which focuses on server and MTP\u2014likely Multi-Token Prediction\u2014integration).\n\nThis essay will analyze the text section by section, examining the technical achievements, testing methodologies, performance metrics, and documentation updates described. The content reveals a highly rigorous approach to software engineering, with an emphasis on numerical accuracy, performance benchmarking, and system reliability.\n\n## Section 1: The Tail End of Step 14 - Long-Context Inference and Snapshot Persistence\n\nThe text begins mid-sentence with \"rted, the same tokens as without the snapshot,\" suggesting a discussion about snapshot functionality where tokens are preserved identically whether or not a snapshot"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "code",
+  "i": 1,
+  "rep": 0,
+  "prompt_tokens": 1532,
+  "tokens": 256,
+  "ttft": 1.4948687579999387,
+  "tps": 58.744510754251486,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_R16_BYTES = 144\nATH_Q8_0_BLOCK = 32\n\ndef ath_q8_0_scale(grp, j):\n    return np.frombuffer(grp, dtype=np.float16, count=1, offset=2*j)[0].astype(np.float32)\n\ndef ath_q8_0_tree(P):\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        P += np.roll(P, -h)\n    return P[0]\n\ndef dot_r16_scalar(row, xt, K):\n    P = np.zeros(16, dtype=np.float32)\n    for g in range(K // ATH_Q8_0_R16_BLOCK):\n        grp = row[g * ATH_Q8_0_R16_BYTES:(g + 1) * ATH_Q8_0_R16_BYTES]\n        xg = xt[g * ATH_Q8_0_R16_BLOCK:(g + 1) * ATH_Q8_0_R16_BLOCK]\n        for j in range(16):\n            s = np.float32(np.int"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 1,
+  "prompt_tokens": 1532,
+  "tokens": 256,
+  "ttft": 0.05514933199992811,
+  "tps": 65.10039934339025,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_R16_BYTES = 144\nATH_Q8_0_BLOCK = 32\n\ndef ath_q8_0_scale(grp, j):\n    return np.frombuffer(grp, dtype=np.float16, count=1, offset=2*j)[0].astype(np.float32)\n\ndef ath_q8_0_tree(P):\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        P += np.roll(P, -h)\n    return P[0]\n\ndef dot_r16_scalar(row, xt, K):\n    P = np.zeros(16, dtype=np.float32)\n    for g in range(K // ATH_Q8_0_R16_BLOCK):\n        grp = row[g * ATH_Q8_0_R16_BYTES:(g + 1) * ATH_Q8_0_R16_BYTES]\n        xg = xt[g * ATH_Q8_0_R16_BLOCK:(g + 1) * ATH_Q8_0_R16_BLOCK]\n        for j in range(16):\n            s = np.float32(np.int"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 2,
+  "prompt_tokens": 1532,
+  "tokens": 256,
+  "ttft": 0.05500353899969923,
+  "tps": 68.45547450544723,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_R16_BYTES = 66\nATH_Q8_0_BLOCK = 32\n\ndef ath_q8_0_scale(grp, j):\n    return np.frombuffer(grp[2*j:2*j+2], dtype=np.float16)[0].astype(np.float32)\n\ndef ath_q8_0_tree(P):\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        P += np.roll(P, -h)\n    return P[0]\n\ndef dot_r16_scalar(row, xt, K):\n    P = np.zeros(16, dtype=np.float32)\n    for g in range(K // ATH_Q8_0_R16_BLOCK):\n        grp = row[g * ATH_Q8_0_R16_BYTES:(g + 1) * ATH_Q8_0_R16_BYTES]\n        xg = xt[g * ATH_Q8_0_R16_BLOCK:(g + 1) * ATH_Q8_0_R16_BLOCK]\n        for j in range(16):\n            s = np.float32(np.int8"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 3,
+  "prompt_tokens": 1532,
+  "tokens": 256,
+  "ttft": 0.054045773000325426,
+  "tps": 68.51100546633046,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_R16_BYTES = 34\nATH_Q8_0_BLOCK = 32\n\ndef ath_q8_0_scale(grp, j):\n    return np.frombuffer(grp[2*j:2*j+2], dtype=np.float16)[0].astype(np.float32)\n\ndef ath_q8_0_tree(P):\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        P += np.roll(P, -h)\n    return P[0]\n\ndef dot_r16_scalar(row, xt, K):\n    P = np.zeros(16, dtype=np.float32)\n    for g in range(K // ATH_Q8_0_R16_BLOCK):\n        grp = row[g * ATH_Q8_0_R16_BYTES:(g + 1) * ATH_Q8_0_R16_BYTES]\n        xg = xt[g * ATH_Q8_0_R16_BLOCK:(g + 1) * ATH_Q8_0_R16_BLOCK]\n        for j in range(16):\n            s = np.float32(np.int8"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 4,
+  "prompt_tokens": 1532,
+  "tokens": 256,
+  "ttft": 0.05503524499999912,
+  "tps": 65.87409089143362,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_R16_BYTES = 144\nATH_Q8_0_BLOCK = 32\n\ndef ath_q8_0_scale(grp, j):\n    return np.frombuffer(grp, dtype=np.float16, count=1, offset=2*j)[0].astype(np.float32)\n\ndef ath_q8_0_tree(P):\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        for j in range(16 - h):\n            if (j & h) == 0:\n                P[j] += P[j + h]\n    return P[0]\n\ndef dot_r16_scalar(row, xt, K):\n    P = np.zeros(16, dtype=np.float32)\n    grp_all = np.frombuffer(row, dtype=np.uint8)\n    for g in range(K // ATH_Q8_0_R16_BLOCK):\n        grp = grp_all[g * ATH_Q8_0_R16_BYTES:(g + 1) * ATH_Q8_0_R16_BYTES]\n        xg = xt[g * ATH_Q8_0_R"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 5,
+  "prompt_tokens": 1532,
+  "tokens": 256,
+  "ttft": 0.05626918600046338,
+  "tps": 67.3971188432213,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_R16_BYTES = 144\nATH_Q8_0_BLOCK = 32\n\ndef ath_q8_0_scale(grp, j):\n    return np.frombuffer(grp, dtype=np.float16, count=1, offset=2*j)[0].astype(np.float32)\n\ndef ath_q8_0_tree(P):\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        P += np.roll(P, -h)\n    return P[0]\n\ndef dot_r16_scalar(row, xt, K):\n    P = np.zeros(16, dtype=np.float32)\n    for g in range(K // ATH_Q8_0_R16_BLOCK):\n        grp = row[g * ATH_Q8_0_R16_BYTES:(g + 1) * ATH_Q8_0_R16_BYTES]\n        xg = xt[g * ATH_Q8_0_R16_BLOCK:(g + 1) * ATH_Q8_0_R16_BLOCK]\n        for j in range(16):\n            s = np.float32(np.int"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "question",
+  "i": 2,
+  "rep": 0,
+  "prompt_tokens": 28,
+  "tokens": 256,
+  "ttft": 0.4248774980005692,
+  "tps": 43.83596242761502,
+  "text": "# How a Modern CPU Executes a Program: From Fetch to Retire\n\n## Overview\n\nModern CPUs use a **pipelined, out-of-order, superscalar** architecture. A single instruction's journey involves multiple stages, and many instructions are in flight simultaneously. Let's trace one instruction through this process.\n\n---\n\n## The Pipeline Stages\n\n### 1. Fetch (IF - Instruction Fetch)\n\nThe CPU reads the next instruction from memory.\n\n**Example:**\n```asm\nADD R1, R2, R3    ; R1 = R2 + R3\n```\n\n- The **Program Counter (PC)** holds the address of this instruction (e.g., `0x1000`)\n- The instruction is fetched from the **L1 instruction cache** (or main memory if a cache miss occurs)\n- The PC is incremented to point to the next instruction\n\n**Key detail:** Modern CPUs use **speculative execution** \u2014 they fetch multiple instructions ahead, even before knowing if branches will be taken.\n\n---\n\n### 2. Decode (ID - Instruction Decode)\n\nThe CPU interprets the instruction.\n\n- The **instruction decoder** breaks down the instruction into:\n  - **Opcode:** `ADD` (what operation to perform)\n  -"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 1,
+  "prompt_tokens": 28,
+  "tokens": 256,
+  "ttft": 0.051744560000770434,
+  "tps": 44.9360390887065,
+  "text": "# How a Modern CPU Executes a Program: From Fetch to Retire\n\n## Overview\n\nModern CPUs use a **pipelined, out-of-order, superscalar** architecture. Instead of executing instructions strictly one at a time, they overlap multiple stages of execution across many instructions simultaneously. The journey of a single instruction looks like this:\n\n```\nFetch \u2192 Decode \u2192 Rename \u2192 Dispatch \u2192 Execute \u2192 Writeback \u2192 Retire\n```\n\nLet's walk through each stage with a concrete example.\n\n---\n\n## Example Program\n\nConsider this simple C-like code:\n\n```c\nint a = 5;\nint b = 10;\nint c = a + b;   // c = 15\n```\n\nCompiled to assembly (simplified x86-64):\n\n```\nmov eax, 5      ; eax = 5\nmov ebx, 10     ; ebx = 10\nadd eax, ebx    ; eax = eax + ebx  \u2192 15\n```\n\n---\n\n## Stage 1: Fetch\n\nThe CPU's **Program Counter (PC)** holds the address of the next instruction. The **Instruction Fetch unit** sends this address to the **L1 instruction cache**.\n\n- If the instruction is in cache (typical case), it arrives in"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 2,
+  "prompt_tokens": 28,
+  "tokens": 256,
+  "ttft": 0.05210626099960791,
+  "tps": 45.99387703535541,
+  "text": "# How a Modern CPU Executes a Program: From Fetch to Retire\n\n## Overview\n\nModern CPUs use a **pipelined, out-of-order, superscalar** architecture. Instead of executing instructions strictly one at a time, they overlap multiple stages of execution across many instructions simultaneously. The journey of a single instruction looks like this:\n\n```\nFetch \u2192 Decode \u2192 Rename \u2192 Dispatch \u2192 Execute \u2192 Writeback \u2192 Retire\n```\n\nLet's walk through each stage with a concrete example.\n\n---\n\n## Example Program\n\nConsider this simple C-like code:\n\n```c\nint a = 5;\nint b = 10;\nint c = a + b;   // c = 15\n```\n\nCompiled to assembly (simplified x86-64):\n\n```\nmov eax, 5      ; eax = 5\nmov ebx, 10     ; ebx = 10\nadd eax, ebx    ; eax = eax + ebx  \u2192 15\n```\n\nWe'll trace the `add eax, ebx` instruction through the pipeline.\n\n---\n\n## Stage 1: Fetch\n\nThe CPU needs to get the instruction bytes from memory.\n\n- The **Program Counter (PC)** holds the address of the next instruction.\n- The **Instruction Cache ("
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 3,
+  "prompt_tokens": 28,
+  "tokens": 256,
+  "ttft": 0.0501238420001755,
+  "tps": 46.04059916294253,
+  "text": "# How a Modern CPU Executes a Program: From Fetch to Retire\n\n## Overview\n\nModern CPUs use a **pipelined, out-of-order, superscalar** architecture. Instead of executing instructions strictly one at a time, they overlap multiple stages of execution across many instructions simultaneously. The journey of a single instruction looks like this:\n\n```\nFetch \u2192 Decode \u2192 Rename \u2192 Dispatch \u2192 Execute \u2192 Writeback \u2192 Retire\n```\n\nLet's walk through each stage with a concrete example.\n\n---\n\n## Example Program\n\nConsider this simple C-like code:\n\n```c\nint a = 5;\nint b = 10;\nint c = a + b;   // c = 15\n```\n\nCompiled to assembly (simplified x86-64):\n\n```\nmov eax, 5      ; eax = 5\nmov ebx, 10     ; ebx = 10\nadd eax, ebx    ; eax = eax + ebx  \u2192 15\n```\n\n---\n\n## Stage 1: Fetch\n\nThe CPU's **Instruction Fetch unit** reads the next instruction from memory.\n\n- A **Program Counter (PC)** register holds the address of the next instruction (e.g., `0x401000`).\n- The PC is sent to the **"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 4,
+  "prompt_tokens": 28,
+  "tokens": 256,
+  "ttft": 0.05105666100007511,
+  "tps": 46.73547119918535,
+  "text": "# How a Modern CPU Executes a Program: From Fetch to Retire\n\n## Overview\n\nModern CPUs use a **pipelined, out-of-order, superscalar** architecture. Instead of executing instructions strictly one at a time, they overlap multiple stages of execution across many instructions simultaneously. The journey of a single instruction looks like this:\n\n```\nFetch \u2192 Decode \u2192 Rename \u2192 Dispatch \u2192 Execute \u2192 Writeback \u2192 Retire\n```\n\nLet's walk through each stage with a concrete example.\n\n---\n\n## Example Program\n\nConsider this simple C-like code:\n\n```c\nint a = 5;\nint b = 10;\nint c = a + b;   // c = 15\n```\n\nCompiled to assembly (simplified x86-64):\n\n```\nmov eax, 5      ; eax = 5\nmov ebx, 10     ; ebx = 10\nadd eax, ebx    ; eax = eax + ebx  \u2192 15\n```\n\n---\n\n## Stage 1: Fetch\n\nThe CPU's **Instruction Fetch unit** reads the next instruction from memory.\n\n- A **Program Counter (PC)** register holds the address of the next instruction (e.g., `0x401000`).\n- The PC is sent to the **"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 5,
+  "prompt_tokens": 28,
+  "tokens": 256,
+  "ttft": 0.051010461000259966,
+  "tps": 46.77048894375366,
+  "text": "# How a Modern CPU Executes a Program: From Fetch to Retire\n\n## Overview\n\nModern CPUs use a **pipelined, out-of-order, superscalar** architecture. Instead of executing instructions strictly one at a time, they overlap multiple stages of execution across many instructions simultaneously. The journey of a single instruction looks like this:\n\n```\nFetch \u2192 Decode \u2192 Rename \u2192 Dispatch \u2192 Execute \u2192 Writeback \u2192 Retire\n```\n\nLet's walk through each stage with a concrete example.\n\n---\n\n## Example Program\n\nConsider this simple C-like code:\n\n```c\nint a = 5;\nint b = 10;\nint c = a + b;   // c = 15\n```\n\nCompiled to assembly (simplified x86-64):\n\n```\nMOV EAX, 5      ; EAX = 5\nMOV EBX, 10     ; EBX = 10\nADD EAX, EBX    ; EAX = EAX + EBX  \u2192 15\n```\n\n---\n\n## Stage 1: Fetch\n\nThe CPU's **Instruction Fetch unit** reads the next instruction from memory.\n\n- A **Program Counter (PC)** register holds the address of the next instruction (e.g., `0x401000`).\n- The PC"
+ }
+]

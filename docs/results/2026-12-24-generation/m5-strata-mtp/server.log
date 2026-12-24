@@ -1,0 +1,190 @@
+[strata] Last time, Strata did not end normally (the window was closed hard, the power went off, or the computer ran out of memory). Your files are fine and this start goes on as usual. If it stops again while loading, close other programs and start again.
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] engine priority: nice +5 (this PC has built-in Radeon graphics that usually draw the desktop; STRATA_ENGINE_NICE=0 turns it off)
+[strata] still starting (20 s) - please wait ...
+[strata] NemoChonk-Nano-95B-A7B: reasoning effort is high for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 8192 tokens)
+       open http://127.0.0.1:8099/ in a browser to chat; close this window to stop the model
+[strata] done: 4 tokens in 0 s (61.4 tok/s) (length, cancel=False), expert cache 33.3% hit [request 8344a4dea3fb, 2026-12-24 13:26:50]
+[strata] answering: 25 of max 128 tokens, 35.2 tok/s, 1 s
+[strata] answering: 73 of max 128 tokens, 42.4 tok/s, 2 s
+[strata] done: 128 tokens in 3 s (47.4 tok/s) (length, cancel=False), expert cache 66.3% hit [request 75c7ec3439a1, 2026-12-24 13:26:53]
+[strata] reading the prompt: 1,498 of 1,500 tokens, 2 s so far
+[strata] answering: 38 of max 256 tokens, 38.5 tok/s, 3 s
+[strata] answering: 85 of max 256 tokens, 42.6 tok/s, 4 s
+[strata] answering: 134 of max 256 tokens, 44.3 tok/s, 5 s
+[strata] answering: 176 of max 256 tokens, 43.7 tok/s, 6 s
+[strata] answering: 225 of max 256 tokens, 44.4 tok/s, 7 s
+[strata] done: 256 tokens in 8 s (44.2 tok/s) (length, cancel=False), expert cache 52.3% hit [request 76cba0559dac, 2026-12-24 13:27:01]
+[strata] reading the prompt: 1,530 of 1,532 tokens, 2 s so far
+[strata] answering: 43 of max 256 tokens, 42.8 tok/s, 3 s
+[strata] answering: 98 of max 256 tokens, 47.9 tok/s, 4 s
+[strata] answering: 163 of max 256 tokens, 52.9 tok/s, 5 s
+[strata] answering: 235 of max 256 tokens, 57.5 tok/s, 6 s
+[strata] done: 256 tokens in 6 s (58.7 tok/s) (length, cancel=False), expert cache 57.6% hit [request 7bbf771e1bd1, 2026-12-24 13:27:08]
+[strata] answering: 18 of max 256 tokens, 29.7 tok/s, 1 s
+[strata] answering: 54 of max 256 tokens, 32.7 tok/s, 2 s
+[strata] answering: 99 of max 256 tokens, 37.2 tok/s, 3 s
+[strata] answering: 142 of max 256 tokens, 38.7 tok/s, 4 s
+[strata] answering: 195 of max 256 tokens, 41.4 tok/s, 5 s
+[strata] answering: 245 of max 256 tokens, 42.7 tok/s, 6 s
+[strata] done: 256 tokens in 6 s (43.6 tok/s) (length, cancel=False), expert cache 49.4% hit [request e05557ddbe43, 2026-12-24 13:27:14]
+[strata] reading the prompt: 1,164 of 1,166 tokens, 2 s so far
+[strata] answering: 34 of max 256 tokens, 35.0 tok/s, 3 s
+[strata] answering: 73 of max 256 tokens, 36.5 tok/s, 4 s
+[strata] answering: 120 of max 256 tokens, 39.6 tok/s, 5 s
+[strata] answering: 175 of max 256 tokens, 43.1 tok/s, 6 s
+[strata] answering: 224 of max 256 tokens, 44.0 tok/s, 7 s
+[strata] done: 256 tokens in 8 s (44.4 tok/s) (length, cancel=False), expert cache 55.5% hit [request c72f634cb1d9, 2026-12-24 13:27:21]
+[strata] reading the prompt: 1,509 of 1,511 tokens, 2 s so far
+[strata] answering: 38 of max 256 tokens, 39.8 tok/s, 3 s
+[strata] answering: 93 of max 256 tokens, 47.1 tok/s, 4 s
+[strata] answering: 163 of max 256 tokens, 54.6 tok/s, 5 s
+[strata] answering: 233 of max 256 tokens, 58.3 tok/s, 6 s
+[strata] done: 256 tokens in 6 s (57.9 tok/s) (length, cancel=False), expert cache 55.7% hit [request 97a95555f18c, 2026-12-24 13:27:28]
+[strata] answering: 19 of max 256 tokens, 30.8 tok/s, 1 s
+[strata] answering: 66 of max 256 tokens, 40.7 tok/s, 2 s
+[strata] answering: 124 of max 256 tokens, 47.1 tok/s, 3 s
+[strata] answering: 184 of max 256 tokens, 50.3 tok/s, 4 s
+[strata] answering: 241 of max 256 tokens, 51.7 tok/s, 5 s
+[strata] done: 256 tokens in 5 s (52.0 tok/s) (length, cancel=False), expert cache 64.7% hit [request 2f7ca4a63977, 2026-12-24 13:27:33]
+[strata] reading the prompt: 1,187 of 1,189 tokens, 2 s so far
+[strata] answering: 43 of max 256 tokens, 43.0 tok/s, 3 s
+[strata] answering: 82 of max 256 tokens, 40.9 tok/s, 4 s
+[strata] answering: 120 of max 256 tokens, 39.9 tok/s, 5 s
+[strata] answering: 160 of max 256 tokens, 39.7 tok/s, 6 s
+[strata] answering: 204 of max 256 tokens, 40.5 tok/s, 7 s
+[strata] answering: 248 of max 256 tokens, 41.0 tok/s, 8 s
+[strata] done: 256 tokens in 8 s (41.2 tok/s) (length, cancel=False), expert cache 49.8% hit [request 3f7bddf47538, 2026-12-24 13:27:41]
+[strata] reading the prompt: 1,392 of 1,394 tokens, 2 s so far
+[strata] answering: 44 of max 256 tokens, 45.0 tok/s, 3 s
+[strata] answering: 94 of max 256 tokens, 47.4 tok/s, 4 s
+[strata] answering: 155 of max 256 tokens, 51.6 tok/s, 5 s
+[strata] answering: 235 of max 256 tokens, 58.4 tok/s, 6 s
+[strata] done: 256 tokens in 6 s (60.2 tok/s) (length, cancel=False), expert cache 58.4% hit [request fd39ea1a97e6, 2026-12-24 13:27:47]
+[strata] answering: 21 of max 256 tokens, 33.1 tok/s, 1 s
+[strata] answering: 73 of max 256 tokens, 43.5 tok/s, 2 s
+[strata] answering: 118 of max 256 tokens, 43.6 tok/s, 3 s
+[strata] answering: 172 of max 256 tokens, 46.1 tok/s, 4 s
+[strata] answering: 215 of max 256 tokens, 45.4 tok/s, 5 s
+[strata] done: 256 tokens in 6 s (46.5 tok/s) (length, cancel=False), expert cache 53.7% hit [request ac7bc42b2909, 2026-12-24 13:27:53]
+[strata] reading the prompt: 1,318 of 1,320 tokens, 1 s so far
+[strata] answering: 31 of max 256 tokens, 31.2 tok/s, 2 s
+[strata] answering: 73 of max 256 tokens, 35.6 tok/s, 4 s
+[strata] answering: 126 of max 256 tokens, 40.9 tok/s, 5 s
+[strata] answering: 172 of max 256 tokens, 41.8 tok/s, 6 s
+[strata] answering: 215 of max 256 tokens, 42.0 tok/s, 7 s
+[strata] done: 256 tokens in 7 s (43.3 tok/s) (length, cancel=False), expert cache 52.9% hit [request d6bb9269c843, 2026-12-24 13:28:00]
+[strata] reading the prompt: 1,204 of 1,206 tokens, 1 s so far
+[strata] answering: 45 of max 256 tokens, 46.0 tok/s, 2 s
+[strata] answering: 113 of max 256 tokens, 56.8 tok/s, 3 s
+[strata] answering: 198 of max 256 tokens, 65.6 tok/s, 4 s
+[strata] done: 256 tokens in 5 s (70.5 tok/s) (length, cancel=False), expert cache 62.1% hit [request 248aa817ad72, 2026-12-24 13:28:05]
+[strata] answering: 18 of max 256 tokens, 28.3 tok/s, 1 s
+[strata] answering: 57 of max 256 tokens, 34.0 tok/s, 2 s
+[strata] answering: 103 of max 256 tokens, 37.9 tok/s, 3 s
+[strata] answering: 151 of max 256 tokens, 40.1 tok/s, 4 s
+[strata] answering: 207 of max 256 tokens, 43.4 tok/s, 5 s
+[strata] done: 256 tokens in 6 s (45.2 tok/s) (length, cancel=False), expert cache 51.8% hit [request d969720ac8dd, 2026-12-24 13:28:11]
+[strata] reading the prompt: 1,498 of 1,500 tokens, 2 s so far
+[strata] answering: 40 of max 256 tokens, 40.5 tok/s, 3 s
+[strata] answering: 81 of max 256 tokens, 40.7 tok/s, 4 s
+[strata] answering: 131 of max 256 tokens, 43.4 tok/s, 5 s
+[strata] answering: 180 of max 256 tokens, 44.5 tok/s, 6 s
+[strata] answering: 224 of max 256 tokens, 44.3 tok/s, 7 s
+[strata] done: 256 tokens in 8 s (45.3 tok/s) (length, cancel=False), expert cache 51.8% hit [request a5e5d6d156ec, 2026-12-24 13:28:19]
+[strata] answering: 51 of max 256 tokens, 53.3 tok/s, 1 s
+[strata] answering: 106 of max 256 tokens, 53.9 tok/s, 2 s
+[strata] answering: 154 of max 256 tokens, 51.5 tok/s, 3 s
+[strata] answering: 202 of max 256 tokens, 50.6 tok/s, 4 s
+[strata] answering: 246 of max 256 tokens, 49.2 tok/s, 5 s
+[strata] done: 256 tokens in 5 s (49.0 tok/s) (length, cancel=False), expert cache 57.6% hit [request ec21065bb570, 2026-12-24 13:28:24]
+[strata] answering: 44 of max 256 tokens, 46.0 tok/s, 1 s
+[strata] answering: 97 of max 256 tokens, 49.5 tok/s, 2 s
+[strata] answering: 144 of max 256 tokens, 48.1 tok/s, 3 s
+[strata] answering: 193 of max 256 tokens, 48.2 tok/s, 4 s
+[strata] answering: 242 of max 256 tokens, 48.0 tok/s, 5 s
+[strata] done: 256 tokens in 5 s (47.9 tok/s) (length, cancel=False), expert cache 59.7% hit [request 8182b999559c, 2026-12-24 13:28:30]
+[strata] answering: 53 of max 256 tokens, 55.1 tok/s, 1 s
+[strata] answering: 102 of max 256 tokens, 51.8 tok/s, 2 s
+[strata] answering: 153 of max 256 tokens, 51.3 tok/s, 3 s
+[strata] answering: 197 of max 256 tokens, 49.3 tok/s, 4 s
+[strata] answering: 249 of max 256 tokens, 49.6 tok/s, 5 s
+[strata] done: 256 tokens in 5 s (49.9 tok/s) (length, cancel=False), expert cache 60.2% hit [request b5b2087d2e0c, 2026-12-24 13:28:35]
+[strata] answering: 53 of max 256 tokens, 53.6 tok/s, 1 s
+[strata] answering: 105 of max 256 tokens, 52.5 tok/s, 2 s
+[strata] answering: 148 of max 256 tokens, 49.2 tok/s, 3 s
+[strata] answering: 198 of max 256 tokens, 49.3 tok/s, 4 s
+[strata] answering: 249 of max 256 tokens, 49.3 tok/s, 5 s
+[strata] done: 256 tokens in 5 s (49.2 tok/s) (length, cancel=False), expert cache 61.2% hit [request b39d335d3c07, 2026-12-24 13:28:40]
+[strata] answering: 54 of max 256 tokens, 54.4 tok/s, 1 s
+[strata] answering: 106 of max 256 tokens, 52.4 tok/s, 2 s
+[strata] answering: 157 of max 256 tokens, 51.8 tok/s, 3 s
+[strata] answering: 206 of max 256 tokens, 50.5 tok/s, 4 s
+[strata] answering: 252 of max 256 tokens, 49.5 tok/s, 5 s
+[strata] done: 256 tokens in 5 s (49.8 tok/s) (length, cancel=False), expert cache 59.7% hit [request 18c0358370cf, 2026-12-24 13:28:45]
+[strata] reading the prompt: 1,530 of 1,532 tokens, 1 s so far
+[strata] answering: 43 of max 256 tokens, 43.3 tok/s, 2 s
+[strata] answering: 93 of max 256 tokens, 46.5 tok/s, 3 s
+[strata] answering: 158 of max 256 tokens, 52.3 tok/s, 5 s
+[strata] answering: 234 of max 256 tokens, 57.9 tok/s, 6 s
+[strata] done: 256 tokens in 6 s (59.0 tok/s) (length, cancel=False), expert cache 58.1% hit [request 1c34f7adbe16, 2026-12-24 13:28:51]
+[strata] answering: 59 of max 256 tokens, 60.0 tok/s, 1 s
+[strata] answering: 117 of max 256 tokens, 58.1 tok/s, 2 s
+[strata] answering: 189 of max 256 tokens, 62.1 tok/s, 3 s
+[strata] done: 256 tokens in 4 s (65.4 tok/s) (length, cancel=False), expert cache 64.4% hit [request 90944a79c107, 2026-12-24 13:28:55]
+[strata] answering: 60 of max 256 tokens, 61.2 tok/s, 1 s
+[strata] answering: 125 of max 256 tokens, 62.0 tok/s, 2 s
+[strata] answering: 200 of max 256 tokens, 66.3 tok/s, 3 s
+[strata] done: 256 tokens in 4 s (68.7 tok/s) (length, cancel=False), expert cache 66.0% hit [request d04d51c83b23, 2026-12-24 13:28:59]
+[strata] answering: 60 of max 256 tokens, 61.3 tok/s, 1 s
+[strata] answering: 125 of max 256 tokens, 61.9 tok/s, 2 s
+[strata] answering: 203 of max 256 tokens, 66.6 tok/s, 3 s
+[strata] done: 256 tokens in 4 s (68.8 tok/s) (length, cancel=False), expert cache 66.0% hit [request 1e0bd66b6711, 2026-12-24 13:29:03]
+[strata] answering: 60 of max 256 tokens, 61.9 tok/s, 1 s
+[strata] answering: 119 of max 256 tokens, 59.6 tok/s, 2 s
+[strata] answering: 188 of max 256 tokens, 62.7 tok/s, 3 s
+[strata] done: 256 tokens in 4 s (66.1 tok/s) (length, cancel=False), expert cache 66.0% hit [request 595fd109b1d2, 2026-12-24 13:29:07]
+[strata] answering: 60 of max 256 tokens, 61.0 tok/s, 1 s
+[strata] answering: 120 of max 256 tokens, 59.9 tok/s, 2 s
+[strata] answering: 195 of max 256 tokens, 64.9 tok/s, 3 s
+[strata] done: 256 tokens in 4 s (67.7 tok/s) (length, cancel=False), expert cache 66.0% hit [request 45c1826145ef, 2026-12-24 13:29:10]
+[strata] answering: 19 of max 256 tokens, 30.8 tok/s, 1 s
+[strata] answering: 56 of max 256 tokens, 34.2 tok/s, 2 s
+[strata] answering: 102 of max 256 tokens, 37.9 tok/s, 3 s
+[strata] answering: 158 of max 256 tokens, 42.4 tok/s, 4 s
+[strata] answering: 204 of max 256 tokens, 43.0 tok/s, 5 s
+[strata] answering: 253 of max 256 tokens, 43.8 tok/s, 6 s
+[strata] done: 256 tokens in 6 s (44.0 tok/s) (length, cancel=False), expert cache 52.8% hit [request 98b0997d499d, 2026-12-24 13:29:17]
+[strata] answering: 42 of max 256 tokens, 42.9 tok/s, 1 s
+[strata] answering: 87 of max 256 tokens, 43.3 tok/s, 2 s
+[strata] answering: 136 of max 256 tokens, 44.8 tok/s, 3 s
+[strata] answering: 182 of max 256 tokens, 45.0 tok/s, 4 s
+[strata] answering: 229 of max 256 tokens, 45.3 tok/s, 5 s
+[strata] done: 256 tokens in 6 s (45.1 tok/s) (length, cancel=False), expert cache 55.0% hit [request 898ce68044e6, 2026-12-24 13:29:22]
+[strata] answering: 42 of max 256 tokens, 42.6 tok/s, 1 s
+[strata] answering: 86 of max 256 tokens, 43.1 tok/s, 2 s
+[strata] answering: 133 of max 256 tokens, 44.0 tok/s, 3 s
+[strata] answering: 182 of max 256 tokens, 44.9 tok/s, 4 s
+[strata] answering: 229 of max 256 tokens, 45.2 tok/s, 5 s
+[strata] done: 256 tokens in 6 s (46.2 tok/s) (length, cancel=False), expert cache 54.5% hit [request 313e7b15e737, 2026-12-24 13:29:28]
+[strata] answering: 42 of max 256 tokens, 42.7 tok/s, 1 s
+[strata] answering: 85 of max 256 tokens, 42.7 tok/s, 2 s
+[strata] answering: 133 of max 256 tokens, 44.0 tok/s, 3 s
+[strata] answering: 180 of max 256 tokens, 44.4 tok/s, 4 s
+[strata] answering: 231 of max 256 tokens, 45.5 tok/s, 5 s
+[strata] done: 256 tokens in 6 s (46.2 tok/s) (length, cancel=False), expert cache 54.8% hit [request a162edf35c06, 2026-12-24 13:29:34]
+[strata] answering: 39 of max 256 tokens, 40.2 tok/s, 1 s
+[strata] answering: 87 of max 256 tokens, 43.5 tok/s, 2 s
+[strata] answering: 136 of max 256 tokens, 44.6 tok/s, 3 s
+[strata] answering: 182 of max 256 tokens, 44.8 tok/s, 4 s
+[strata] answering: 235 of max 256 tokens, 46.1 tok/s, 5 s
+[strata] done: 256 tokens in 6 s (46.9 tok/s) (length, cancel=False), expert cache 54.1% hit [request b953dc442c43, 2026-12-24 13:29:39]
+[strata] answering: 42 of max 256 tokens, 42.1 tok/s, 1 s
+[strata] answering: 85 of max 256 tokens, 42.4 tok/s, 2 s
+[strata] answering: 133 of max 256 tokens, 43.8 tok/s, 3 s
+[strata] answering: 182 of max 256 tokens, 44.9 tok/s, 4 s
+[strata] answering: 232 of max 256 tokens, 45.6 tok/s, 5 s
+[strata] done: 256 tokens in 6 s (47.0 tok/s) (length, cancel=False), expert cache 54.7% hit [request e253326233e1, 2026-12-24 13:29:45]

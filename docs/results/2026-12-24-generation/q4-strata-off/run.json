@@ -1,0 +1,320 @@
+[
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 0,
+  "prompt_tokens": 1721,
+  "tokens": 256,
+  "ttft": 0.8411139220002042,
+  "tps": 121.86468923026369,
+  "text": "# Detailed Essay: Step 14 of a Large Language Model Inference Engine \u2014 Long Context, Numerics, Snapshots, and Validation\n\n## Introduction and Context\n\nThe text under examination is a detailed engineering log \u2014 specifically, the acceptance criteria and results table for \"Step 14\" of a large language model (LLM) inference engine project, with a brief fragment of Step 13 appended at the end. This is not a research paper or a user-facing document; it is an internal quality-gate record, the kind that a disciplined engineering team produces to demonstrate that a major feature branch meets every contractual requirement before merging into the main codebase. The project appears to be a custom, from-scratch inference engine (likely written in C/C++ given references to `make`, ASan, UBSan, and `compute-sanitizer`) targeting multiple Qwen-family models \u2014 specifically Qwen3.5-0.8B, Qwen3.5-9B, and Qwen3.6-35B-A3B (a mixture-of-experts variant). The engine supports GPU inference via CUDA, CPU inference, and a variety of operational modes including batched serving, interactive chat, and benchmarking.\n\nStep 14"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 1,
+  "prompt_tokens": 1736,
+  "tokens": 256,
+  "ttft": 0.7436958250000316,
+  "tps": 125.75531849815991,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_BLOCK = 32\nATH_Q8_0_R16_BYTES = 512 * 32 // 8  # 2048\nATH_DTYPE_Q8_0_R16 = \"q8_0_r16\"\n\n\ndef ath_q8_0_scale(grp_bytes):\n    \"\"\"Read a float16 scale from 2 bytes.\"\"\"\n    return np.frombuffer(grp_bytes, dtype=np.float16, count=1)[0].item()\n\n\ndef ath_q8_0_tree(P):\n    \"\"\"Sum 16 floats (tree reduction).\"\"\"\n    return float(np.sum(P))\n\n\ndef ath_dtype_bytes(dtype, n):\n    \"\"\"Bytes per element for dtype times n elements.\"\"\"\n    if dtype == ATH_DTYPE_Q8_0_R16:\n        return n * 4  # 4 bytes per element for q8_0_r16\n    raise ValueError(f\"Unknown dtype: {dtype}\")\n\n\ndef dot_r16_scalar(row, xt, K):\n    \"\"\"\n    row: uint"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 2,
+  "prompt_tokens": 46,
+  "tokens": 256,
+  "ttft": 0.20871420200001012,
+  "tps": 109.56635272065178,
+  "text": "# How a Modern CPU Executes a Program\n\n## High-Level Overview\n\nA modern CPU executes programs through a pipeline of stages, processing multiple instructions simultaneously at different stages. Here's the classic pipeline model:\n\n```\nFetch \u2192 Decode \u2192 Execute \u2192 Memory \u2192 Write-Back\n```\n\nBut modern CPUs (like those in Intel Core or AMD Ryzen processors) use a much more complex **superscalar, out-of-order** pipeline with 15\u201320+ stages. Let me walk through both the conceptual model and the real-world implementation.\n\n---\n\n## 1. FETCH\n\nThe CPU retrieves instructions from memory pointed to by the **Program Counter (PC)** (called the Instruction Pointer on x86).\n\n### What happens:\n- The PC holds the address of the next instruction (e.g., `0x00401050`)\n- The address is sent to the **L1 Instruction Cache**\n- If found (cache hit, ~4 cycles), the instruction bytes are returned\n- If not found (cache miss), the request goes to L2 \u2192 L3 \u2192 RAM (~200+ cycles)\n- The **Instruction Fetch Unit (IFU)** reads up to 16\u201332 bytes"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 3,
+  "prompt_tokens": 1227,
+  "tokens": 256,
+  "ttft": 0.6343125019998297,
+  "tps": 124.05785526719276,
+  "text": "# Essay: A Detailed, Section-by-Section Analysis of the Athanor Step 5 Implementation Log\n\n## Introduction and Context\n\nThe text under examination is a development log entry for Step 5 of a project called Athanor, a system that appears to be building a language model inference engine from scratch in C, targeting CPU-only execution. The log documents the completion of a single, dense development step\u2014tokenization, chat templating, output parsing, sampling, and a first interactive chat interface\u2014all accomplished on a single day (2026-11-24) on a dedicated branch before being fast-forward merged into `main` and tagged `v0.1-cpu-chat`. This tag is significant: it marks the first working chat on the CPU, a milestone that represents the transition from raw model forward passes to a user-facing conversational interface.\n\nThe project's architecture is clearly modular and disciplined. The codebase is organized into layers: core utilities (`src/core/`), text processing (`src/text/`), model-specific logic (`src/models/`), operations (`src/ops/`), and tools (`tools/`). A contract-based design separates model-agnostic interfaces from model-specific implementations, and golden data testing against a pinned"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 4,
+  "prompt_tokens": 1578,
+  "tokens": 256,
+  "ttft": 0.6947413379998579,
+  "tps": 125.2685250576321,
+  "text": "```python\nimport numpy as np\n\n# Constants (assumed defined elsewhere)\nATH_PLACE_BUS = 0\nATH_ROLE_EXPERT_IN = 0\nATH_ROLE_EXPERT_OUT = 1\nATH_P_DRAFT = 1\nATH_P_SCALE = 2\nATH_DTYPE_COUNT = -1\nATH_DTYPE_U8 = 0\nATH_DTYPE_Q8_0 = 1\nATH_DTYPE_F8_E4M3 = 2\nATH_DTYPE_BF16 = 3\nATH_DTYPE_MXFP4 = 4\nATH_DTYPE_Q8_0_R16 = 5\nATH_Q8_0_R16_BLOCK = 512\nATH_DEV_ALIGN = 128\nATH_LOG_ERROR = 0\nATH_ERR_NOMEM = -1\nATH_ERR_INVALID_ARG = -2\nATH_ERR_FORMAT = -3\nATH_ERR_UNSUPPORTED = -4\n\n\ndef ath_arena_zalloc(a, size, align=1):\n    return np.zeros(size, dtype=np.uint8)\n\n\ndef ath_tensor_nbytes(t):\n    return int(np.prod(t.shape)) * ath_dtype_bytes(t.dtype, 1)\n\n\ndef ath_dtype_bytes(dtype, count"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 5,
+  "prompt_tokens": 43,
+  "tokens": 256,
+  "ttft": 0.2088180679998004,
+  "tps": 125.06959270642051,
+  "text": "# The Keeper of Solitary Point\n\nThe bottle arrived on a Tuesday, though he wouldn't have known it was Tuesday if someone hadn't told him. Time moved differently on Solitary Point. It pooled in the long afternoons like rainwater in the stone cistern behind the lighthouse, or stretched thin across the grey water until he couldn't tell where the sea ended and the sky began.\n\nMaren had been walking the beach at low tide, as he did every morning before lighting the lamp, when he saw it caught in a tangle of kelp and driftwood near the rocks below the northern outcrop. The glass was green, the kind that had been common a century ago, and it lay half-buried in sand as if it had been waiting.\n\nHe picked it up and held it to the light. Inside, a cork stopper, and beyond the cork, the corner of something white. Paper.\n\nHe stood there for a long time, turning the bottle over in his hands. The glass was smooth with erosion. Whoever had thrown this had thrown it a long way, or a long time.\n\n---\n\nThat evening, after his rounds\u2014checking the lens, trimming the wick, logging the barometric pressure\u2014he"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 6,
+  "prompt_tokens": 1265,
+  "tokens": 256,
+  "ttft": 0.6582236109998121,
+  "tps": 122.07160651886639,
+  "text": "# A Detailed Section-by-Section Essay on a Software Development Log\n\n## Introduction and Context\n\nThe text under examination is a dense, chronologically organized development log from what appears to be a large-scale, low-level software project\u2014likely a machine learning inference framework or model runtime written in C. The entries span a single day (2026-11-24) and cover multiple tasks, decisions, and documentation changes. The writing assumes deep familiarity with the project's architecture, its governance documents (AGENTS.md, PLAN.md, ARCHITECTURE.md, PROGRAM.md), and the specific hardware and numerical considerations that govern its operation. What follows is a section-by-section analysis that unpacks the technical content, the reasoning behind each decision, and the broader engineering philosophy these entries reveal.\n\n---\n\n## Section 1: Numerical Tolerances and the Per-Prompt Comparison Gate\n\nThe opening fragment addresses a subtle but critical issue in numerical validation: how to compare the outputs of different attention implementations (eager attention versus scaled dot-product attention, or SDPA) within a transformer model. The author notes that tensors stored in a certain format produce a numerical deviation of 5.5e-3, and when those tensors are rounded to bfloat1"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 7,
+  "prompt_tokens": 1479,
+  "tokens": 256,
+  "ttft": 0.6324145879998468,
+  "tps": 127.3967782891544,
+  "text": "```python\nimport numpy as np\n\n# Status codes\nATH_OK = 0\nATH_ERR_UNSUPPORTED = 1\n\n# Log levels\nATH_LOG_WARN = 1\nATH_LOG_INFO = 2\n\n# Data types\nATH_DTYPE_BF16 = \"bf16\"\n\n# Chat option flags\nATH_CHAT_GENERATE = 1\nATH_CHAT_THINKING = 2\n\n\ndef ath_log(level, msg, *args):\n    if args:\n        msg = msg % args\n    print(msg)\n\n\ndef ath_device_mem(dev):\n    \"\"\"Return (free_bytes, total_bytes) for the device.\"\"\"\n    return 0, 0\n\n\ndef ath_engine_state_kv(engine, state, dtype, kv, ctx, a):\n    return ATH_OK\n\n\ndef ath_state_init_kv(state, m, dtype, kv, ctx, a):\n    return ATH_OK\n\n\ndef ath_prefix_open(store, m, dtype, kv, po):\n    return ATH_OK\n\n\ndef ath_prefix_save(store, ids, snap, flag):\n    return ATH_OK\n\n\ndef ath_prefix_close(store):\n    pass\n\n\ndef ath_spec_open(spec, m, state, exec_, sampler, chunk, a):\n    return"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 8,
+  "prompt_tokens": 44,
+  "tokens": 256,
+  "ttft": 0.18704921099970306,
+  "tps": 119.62925755898846,
+  "text": "```python\n\"\"\"\nlru_expiry_cache.py\n\nAn LRU (Least Recently Used) cache with per-entry TTL (time-to-live) expiry support.\n\nFeatures:\n    - O(1) get, put, and eviction operations\n    - Per-entry TTL expiry\n    - Thread-safe operations\n    - Configurable maximum capacity\n    - Cache statistics tracking\n    - Iteration support (most-recently-used first)\n    - Context manager support\n\nUsage:\n    cache = LRUCacheWithExpiry(max_size=128, default_ttl=60.0)\n    cache.put(\"key\", \"value\")\n    value = cache.get(\"key\")\n\"\"\"\n\nimport threading\nimport time\nfrom collections import OrderedDict\nfrom dataclasses import dataclass, field\nfrom typing import Any, Dict, Iterator, List, Optional, Tuple\n\n\nclass CacheEntry:\n    \"\"\"Represents a single cache entry with a value and expiration time.\n\n    Attributes:\n        value: The cached value.\n        expires_at: Absolute time (via ``time.monotonic``) at which this\n            entry expires, or ``None`` if the entry never expires.\n\n    \"\"\"\n\n    __slots__ = (\""
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 9,
+  "prompt_tokens": 1425,
+  "tokens": 256,
+  "ttft": 0.689127794000342,
+  "tps": 121.5795035822291,
+  "text": "# Detailed Essay: Development Log Analysis \u2014 A High-Performance Inference Engine for Large Language Models\n\n## Introduction and Context\n\nThis text is a development log from what appears to be a custom, high-performance inference engine designed to run large language models (LLMs) \u2014 specifically Qwen4 and Mistral 5 \u2014 on specialized hardware. The log entries are dated December 23, 2026, and are organized by version increments (19.2 through 19.6), each describing a discrete set of changes to the codebase. The writing style is terse, technical, and assumes deep familiarity with GPU programming, numerical computing, and the specific architectures of modern transformer models. Despite its brevity, the log reveals a remarkably sophisticated system that handles mixed-precision arithmetic, expert-parallel inference for Mixture-of-Experts (MoE) architectures, memory management under tight constraints, and rigorous numerical validation against reference implementations.\n\nThe log spans several major themes: the implementation of MXFP4 (a 4-bit floating-point format using microscaling), the integration of Mistral 5's novel architectural components (Gated DeltaProduct, MXFP8 weights, FP8 KV cache), memory-efficient expert placement and streaming, and an obsessive attention to"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 10,
+  "prompt_tokens": 1288,
+  "tokens": 256,
+  "ttft": 0.61656784600018,
+  "tps": 123.19370050760473,
+  "text": "```python\nimport numpy as np\nfrom enum import IntEnum\n\n# ---- Constants ----------------------------------------------------------------\n\nATH_SEQS_MAX = 64\n\n# ---- Status / Error handling ---------------------------------------------------\n\nclass ATH_OK:\n    pass\n\nATH_OK = ATH_OK()\n\nclass AthError(Exception):\n    def __init__(self, status):\n        self.status = status\n        super().__init__(str(status))\n\ndef ATH_CHECK(result):\n    if isinstance(result, AthError):\n        raise result\n    return result\n\n# ---- Enums --------------------------------------------------------------------\n\nclass AthGenFinish(IntEnum):\n    ATH_GEN_CANCELLED = 0\n    ATH_GEN_STOP = 1\n    ATH_GEN_TOOL_CALLS = 2\n    ATH_GEN_END = 3\n    ATH_GEN_LENGTH = 4\n\n# ---- Data structures (mirroring C structs) ------------------------------------\n\nclass AthTokens:\n    def __init__(self):\n        self.ids = []\n        self.n = 0\n\n    def push(self, token):\n        self.ids.append(token)\n        self.n += 1\n\nclass AthState:\n    def __init__(self):\n        self.n_past = 0\n\nclass AthSampler:\n    pass\n\nclass AthR"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 11,
+  "prompt_tokens": 45,
+  "tokens": 256,
+  "ttft": 0.20140627699993274,
+  "tps": 117.00686527459152,
+  "text": "# Public-Key Cryptography: A Complete Walkthrough\n\n## The Core Problem It Solves\n\nBefore public-key crypto existed, two parties who had never met needed to share a secret key *over an insecure channel* before they could communicate securely. This was a massive chicken-and-egg problem. Public-key cryptography eliminates it by splitting the concept of a \"key\" into two mathematically linked but computationally separated pieces.\n\n---\n\n## Step-by-Step: How Public-Key Cryptography Works\n\n### Step 1 \u2014 Key Pair Generation\n\nEach participant generates a **mathematically linked pair of keys**:\n\n- **Private key (sk):** Kept secret, never shared.\n- **Public key (pk):** Shared openly with anyone.\n\nThe critical property: you can easily derive the public key from the private key, but deriving the private key from the public key is computationally infeasible (this is called a **one-way trapdoor function**).\n\n### Step 2 \u2014 Encryption (Confidentiality)\n\nSuppose Alice wants to send a confidential message to Bob:\n\n1. Alice fetches Bob's **public key** (pk_Bob).\n2. She encrypts her plaintext message *M* using pk_Bob, producing"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "prose",
+  "i": 0,
+  "rep": 0,
+  "prompt_tokens": 1721,
+  "tokens": 256,
+  "ttft": 0.49099592999982633,
+  "tps": 123.74896541497375,
+  "text": "# A Detailed Essay on the Step 14 and Step 13 Release Notes of a Large Language Model Inference Engine\n\n## Introduction and Context\n\nThe text under examination is a technical changelog or release verification document for what appears to be a custom, from-scratch inference engine designed to run large language models\u2014specifically the Qwen3.5 family (0.8B, 9B, and 35B-A3B variants)\u2014on consumer and professional hardware. The document describes \"Step 14,\" a development milestone focused on long-context support (up to 128,000 tokens), KV-cache quantization (int8), prefix snapshot persistence, and server-mode functionality. It is preceded by a brief reference to \"Step 13,\" which introduced server and multi-token prediction (MTP) capabilities. The writing style is terse, highly compressed, and assumes deep familiarity with the project's internal architecture, testing methodology, and numerical validation framework. Despite its density, the document reveals a great deal about the engineering philosophy, quality standards, and incremental development approach of the team behind this engine.\n\nThe document is structured as a numbered list of criteria, each accompanied by a results table entry, followed by a short paragraph about"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 1,
+  "prompt_tokens": 1721,
+  "tokens": 256,
+  "ttft": 0.046540920000097685,
+  "tps": 133.04420799099225,
+  "text": "# Detailed Essay: Analysis of Step 14 and Step 13 in a Large Language Model Inference Engine\n\n## Introduction and Context\n\nThis text documents a highly detailed engineering milestone\u2014referred to as \"Step 14\"\u2014within the development of a large language model (LLM) inference engine. The document is structured as a verification report, systematically addressing seven criteria that collectively validate the correctness, performance, and completeness of a new feature set. The engine in question supports multiple model families (Qwen3.5-0.8B, Qwen3.5-9B, and Qwen3.6-35B-A3B), operates across CPU and GPU backends, and implements advanced capabilities including long-context processing up to 128,000 tokens, prefix snapshot persistence, and int8 key-value (KV) cache quantization. The report is written with the rigor of a software quality assurance document, where every claim is backed by specific numerical measurements, benchmark results, and cross-references to test suites and documentation files.\n\nThe text also includes a brief reference to \"Step 13,\" which preceded Step 14 and focused on server functionality and multi-token prediction (MTP). Step 13 was"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 2,
+  "prompt_tokens": 1721,
+  "tokens": 256,
+  "ttft": 0.04766396499962866,
+  "tps": 134.22430119064077,
+  "text": "# A Detailed Essay on the Step 14 and Step 13 Documentation of a Large Language Model Inference Engine\n\n## Introduction and Context\n\nThe text under examination is a technical changelog or verification report from a software project that implements inference for large language models\u2014specifically, a custom inference engine capable of running models from the Qwen family (Qwen3.5-0.8B, Qwen3.5-9B, and Qwen3.6-35B-A3B). The document describes \"Step 14\" of an iterative development process, with a brief reference to \"Step 13\" at the end. The writing style is terse, highly compressed, and assumes deep familiarity with the project's architecture, terminology, and prior steps. It reads like a maintainer's acceptance checklist or a release verification document, where each numbered criterion must be satisfied before the step can be considered complete.\n\nThe project appears to be a from-scratch inference engine\u2014likely written in C or C++ given references to `make`, ASan, UBSan, and compute-sanitizer\u2014that supports multiple model sizes, quantized key-value caches, prefix caching via snapshots, and a server mode for serving models to clients. The development"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 3,
+  "prompt_tokens": 1721,
+  "tokens": 256,
+  "ttft": 0.05038060100014263,
+  "tps": 130.9966671154885,
+  "text": "# A Detailed Essay on the Step 14 and Step 13 Release Notes for a Large Language Model Inference Engine\n\n## Introduction and Context\n\nThe text under examination is a technical changelog or release verification document for what appears to be a custom large language model (LLM) inference engine \u2014 likely a C/CUDA-based system designed to run transformer models such as the Qwen3.5 family (0.8B, 9B, and 35B-A3B variants) on consumer and professional hardware. The document describes \"Step 14\" of an iterative development process, with a brief reference to \"Step 13\" at the end. The writing style is terse, highly compressed, and assumes deep familiarity with the project's architecture, testing methodology, and numerical validation framework. It reads like an internal engineering log meant for maintainers and reviewers rather than a public-facing release note.\n\nThe document is structured around seven verification criteria, each accompanied by a detailed result entry in a table format. These criteria collectively demonstrate that the engine can handle 128,000-token contexts on a 9-billion-parameter model within 16 GB of GPU memory, maintain numerical fidelity against reference implementations, support session resumption via KV"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 4,
+  "prompt_tokens": 1721,
+  "tokens": 256,
+  "ttft": 0.045635814999968716,
+  "tps": 130.65182717134743,
+  "text": "# A Detailed Essay on the Step 14 and Step 13 Release Notes for a Large Language Model Inference Engine\n\n## Introduction and Context\n\nThe text under examination is a fragment of a software development log\u2014specifically, the acceptance criteria and results table for \"Step 14\" of an ongoing project to build or extend a large language model (LLM) inference engine, followed by the opening of the log entry for \"Step 13.\" The document is dense with technical specifics: model names (Qwen3.5-0.8B, Qwen3.5-9B, Qwen3.6-35B-A3B), memory footprints measured in gibibytes, throughput figures in tokens per second, KL-divergence ratios for numerical validation, and file paths for documentation and test reports. It reads as a rigorous engineering artifact, the kind of document a systems programmer would produce to demonstrate that a new feature\u2014here, long-context support with prefix snapshots\u2014has been implemented correctly, efficiently, and without regressions.\n\nWhat makes this text worth a detailed essay is not merely its content but its structure and methodology. The document embodies a philosophy of software development in which every claim is backed by a measurement, every"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 5,
+  "prompt_tokens": 1721,
+  "tokens": 256,
+  "ttft": 0.04491457399990395,
+  "tps": 131.3520760355942,
+  "text": "# A Detailed Essay on the Step 14 and Step 13 Release Notes of a Large Language Model Inference Engine\n\n## Introduction and Context\n\nThe text under examination is a technical release document\u2014specifically, the acceptance criteria table and summary for \"Step 14\" of an ongoing development effort on what appears to be a custom large language model (LLM) inference engine. The document also includes the opening of \"Step 13,\" which preceded it. This is not a research paper, nor is it a user-facing changelog in the conventional sense. Rather, it is an internal engineering artifact: a rigorous, numbered checklist of criteria that a development step must satisfy before it can be considered complete, merged, and documented. The level of detail is extraordinary\u2014every number, every tolerance, every timing measurement is recorded with precision that suggests a culture of reproducibility and accountability.\n\nThe project appears to be building an inference engine from scratch (or near-scratch) capable of running multiple model families\u2014specifically Qwen3.5 (in 0.8B and 9B parameter variants) and Qwen3.6 (a 35B parameter mixture-of-experts model with 3B active parameters). The engine supports CUDA-ac"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "code",
+  "i": 1,
+  "rep": 0,
+  "prompt_tokens": 1736,
+  "tokens": 256,
+  "ttft": 0.5182853510000314,
+  "tps": 128.13899984840648,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_BLOCK = 32\nATH_Q8_0_R16_BYTES = 512  # 2 * 16 scales (2 bytes each) + 32 * 16 quantized values (1 byte each)\nATH_DTYPE_Q8_0_R16 = \"q8_0_r16\"\n\n\ndef ath_q8_0_scale(grp_bytes):\n    \"\"\"Read a float16 scale from 2 bytes.\"\"\"\n    return np.frombuffer(grp_bytes, dtype=np.float16, count=1)[0].item()\n\n\ndef ath_q8_0_tree(P):\n    \"\"\"Sum 16 floats (tree reduction).\"\"\"\n    return float(np.sum(P))\n\n\ndef ath_dtype_bytes(dtype, n):\n    \"\"\"Return the number of bytes for n elements of the given dtype.\"\"\"\n    if dtype == ATH_DTYPE_Q8_0_R16:\n        return n * ATH_Q8_0_R16_BYTES // ATH_Q8_0_R16_BLOCK\n    raise ValueError(f\"Unknown dtype: {dtype"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 1,
+  "prompt_tokens": 1736,
+  "tokens": 256,
+  "ttft": 0.044675819000076444,
+  "tps": 133.26709829637062,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_BLOCK = 32\nATH_Q8_0_R16_BYTES = 512 + 32 * 16  # scales + quantized data\nATH_DTYPE_Q8_0_R16 = \"q8_0_r16\"\nATH_DTYPE_MXFP4 = \"mxfp4\"\n\n\ndef ath_q8_0_scale(grp, j):\n    \"\"\"Read a float16 scale from the 2-byte little-endian value at grp[2*j].\"\"\"\n    return np.float16(np.frombuffer(grp[2 * j:2 * j + 2], dtype=np.float16, count=1)[0])\n\n\ndef ath_q8_0_tree(P):\n    \"\"\"Sum 16 partial products via a pairwise tree reduction.\"\"\"\n    P = P.copy()\n    for h in [8, 4, 2, 1]:\n        P[:h] += P[h:2 * h]\n    return float(P[0])\n\n\ndef ath_dtype_bytes(dtype, n):\n    \"\"\""
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 2,
+  "prompt_tokens": 1736,
+  "tokens": 256,
+  "ttft": 0.046121288999984245,
+  "tps": 129.10133879457044,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_BLOCK = 32\nATH_Q8_0_R16_BYTES = 512  # 2*16 + 32*16 = 544? Actually 2*16 scales + 32*16 quants = 32+512=544\n# Let me recalculate: 16 scales * 2 bytes = 32, 32 rows * 16 cols = 512 quantized values\n# Total = 32 + 512 = 544\nATH_Q8_0_R16_BYTES = 544\n\nATH_DTYPE_Q8_0_R16 = \"q8_0_r16\"\n\n\ndef ath_q8_0_scale(grp_bytes):\n    \"\"\"Read a float16 scale from 2 bytes at the start of grp_bytes.\"\"\"\n    return np.frombuffer(grp_bytes, dtype=np.float16, count=1)[0].item()\n\n\ndef ath_q8_0_tree(P):\n    \"\"\"Sum"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 3,
+  "prompt_tokens": 1736,
+  "tokens": 256,
+  "ttft": 0.03908952200026761,
+  "tps": 132.03728639766751,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_BLOCK = 32\nATH_Q8_0_R16_BYTES = 512  # 2*16 + 32*16 = 32 + 512 = 544? Actually 2*16 scales + 32*16 quants = 32+512=544\n# Let me recalculate: 16 scales * 2 bytes = 32, 32 blocks * 16 values = 512, total = 544\nATH_Q8_0_R16_BYTES = 544\n\nATH_DTYPE_Q8_0_R16 = \"q8_0_r16\"\n\n\ndef ath_q8_0_scale(grp_bytes):\n    \"\"\"Read a float16 scale from 2 bytes at the start of grp_bytes.\"\"\"\n    return np.frombuffer(grp_bytes, dtype=np.float16, count=1)[0].item()\n\n\ndef ath_q8_0_tree(P):\n    \"\"\"Sum all 16"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 4,
+  "prompt_tokens": 1736,
+  "tokens": 256,
+  "ttft": 0.041205250000075466,
+  "tps": 138.332142250199,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_BLOCK = 32\nATH_Q8_0_R16_BYTES = 512  # 2*16 + 32*16 = 32 + 512\nATH_DTYPE_Q8_0_R16 = \"Q8_0_R16\"\nATH_DTYPE_MXFP4 = \"MXFP4\"\n\n\ndef ath_q8_0_scale(grp, j):\n    \"\"\"Read float16 scale at byte offset 2*j from grp.\"\"\"\n    return np.frombuffer(grp, dtype=np.float16, count=1, offset=2 * j)[0].item()\n\n\ndef ath_q8_0_tree(P):\n    \"\"\"Sum 16 partial products via pairwise reduction.\"\"\"\n    P = np.array(P, dtype=np.float32)\n    for h in [8, 4, 2, 1]:\n        P[:h] += P[h:]\n    return P[0]\n\n\ndef ath_dtype_bytes(dtype, n):\n    \"\"\"Return number of bytes for n elements of"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 5,
+  "prompt_tokens": 1736,
+  "tokens": 256,
+  "ttft": 0.038807176999853255,
+  "tps": 134.96564982100193,
+  "text": "```python\nimport numpy as np\n\nATH_Q8_0_R16_BLOCK = 512\nATH_Q8_0_BLOCK = 32\nATH_Q8_0_R16_BYTES = 512  # 2*16 + 32*16 = 544? Actually 2*16 scales + 32*16 quants = 32+512=544\n# Let me recalculate: 16 scales * 2 bytes = 32, 32 rows * 16 cols = 512 quantized values\n# Total = 32 + 512 = 544 bytes per group\nATH_Q8_0_R16_BYTES = 544\n\nATH_DTYPE_Q8_0_R16 = \"q8_0_r16\"\n\n\ndef ath_q8_0_scale(grp_bytes):\n    \"\"\"Read a float16 scale from 2 bytes at the start of grp_bytes.\"\"\"\n    return np.frombuffer(grp_bytes, dtype=np.float16, count=1)[0].item()\n\n\ndef ath_q8_0_tree(P):\n"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "question",
+  "i": 2,
+  "rep": 0,
+  "prompt_tokens": 46,
+  "tokens": 256,
+  "ttft": 0.18991658499999176,
+  "tps": 118.76580647422547,
+  "text": "# How a Modern CPU Executes a Program\n\n## High-Level Overview\n\nA modern CPU executes programs through a pipeline of stages, processing multiple instructions simultaneously in different stages \u2014 much like an assembly line. Here's the full journey:\n\n```\nFetch \u2192 Decode \u2192 Rename \u2192 Schedule \u2192 Execute \u2192 Writeback \u2192 Retire\n```\n\n---\n\n## 1. Program Loading (Before Execution)\n\nBefore the CPU touches anything, the OS loads the program:\n\n```\n\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2510\n\u2502  Disk (binary ELF/PE file)              \u2502\n\u2502    \u2193                                    \u2502\n\u2502  OS loads segments into RAM             \u2502\n\u2502    \u2193                                    \u2502\n\u2502  Sets up: .text (code), .data, .bss,    \u2502\n\u2502           .heap, .stack                  \u2502\n\u2502    \u2193                                    \u2502\n\u2502  Jumps to entry point (e.g., _start)    \u2502\n\u2514\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2518\n```\n\nThe **Program Counter (PC)** is set to the first instruction's address.\n\n---\n\n## 2. Instruction Fetch\n\nThe CPU fetches the next instruction from memory:\n\n```\nExample: PC = 0x4010"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 1,
+  "prompt_tokens": 46,
+  "tokens": 256,
+  "ttft": 0.03776991199993063,
+  "tps": 123.23707509478078,
+  "text": "# How a Modern CPU Executes a Program\n\n## High-Level Overview\n\nA modern CPU executes programs through a pipeline of stages, processing multiple instructions simultaneously (instruction-level parallelism). Here's the classic pipeline:\n\n```\nFetch \u2192 Decode \u2192 Execute \u2192 Memory \u2192 Write Back\n```\n\nBut modern CPUs (like those in Intel/AMD processors) use a more complex **superscalar, out-of-order** pipeline. Let me walk through both the conceptual model and the real implementation.\n\n---\n\n## 1. FETCH\n\nThe CPU retrieves instructions from memory, pointed to by the **Program Counter (PC)** (called RIP on x86-64).\n\n### What happens:\n- The PC holds the address of the next instruction\n- The instruction cache (L1i) is queried first\n- If found (cache hit, ~4 cycles), the instruction bytes are returned\n- If not found, the memory subsystem fetches from L2/L3/RAM (~12\u2013300+ cycles)\n- The PC is incremented (or updated by a branch)\n\n### Example:\n```asm\n; Address 0x401000\n55                ; push rbp\n48 89 E5"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 2,
+  "prompt_tokens": 46,
+  "tokens": 256,
+  "ttft": 0.044934346999980335,
+  "tps": 126.49430682387266,
+  "text": "# How a Modern CPU Executes a Program\n\n## The Big Picture\n\nA modern CPU executes instructions through a pipeline of stages, processing multiple instructions simultaneously at different stages \u2014 much like an assembly line. Here's the full journey of a single instruction, followed by how this scales to many instructions in parallel.\n\n---\n\n## 1. Fetch\n\nThe CPU reads an instruction from memory.\n\n**Key components:**\n- **Program Counter (PC):** Holds the address of the next instruction to fetch\n- **Instruction Cache (L1i):** A small, fast cache (~32\u201364 KB) that stores recently fetched instructions\n- **Instruction Fetch Unit:** Generates the memory address and retrieves bytes\n\n**Example:**\n```\nPC = 0x401000\n\u2192 Fetch 4 bytes from memory at 0x401000\n\u2192 Bytes retrieved: 48 89 D8 (x86-64 encoding)\n\u2192 PC increments to 0x401003\n```\n\nThe CPU doesn't fetch one byte at a time \u2014 it typically fetches 16\u201332 bytes per cycle (a fetch window), and a **predecoder** identifies instruction boundaries within that"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 3,
+  "prompt_tokens": 46,
+  "tokens": 256,
+  "ttft": 0.03862989200024458,
+  "tps": 126.64281135597248,
+  "text": "# How a Modern CPU Executes a Program\n\n## High-Level Overview\n\nA modern CPU executes programs through a pipeline of stages, each handling a portion of the instruction lifecycle. Here's the classic pipeline:\n\n```\nFetch \u2192 Decode \u2192 Execute \u2192 Memory \u2192 Write Back\n```\n\nBut modern CPUs go far beyond this simple model with techniques like superscalar execution, out-of-order processing, and speculative execution. Let me walk through each stage in detail.\n\n---\n\n## 1. Fetch\n\nThe CPU retrieves instructions from memory, one at a time, using the **Program Counter (PC)** \u2014 a register holding the address of the next instruction to execute.\n\n### What Happens:\n1. The PC holds an address (e.g., `0x401000`)\n2. The address is sent to the **Instruction Cache (I-Cache)**\n3. If found (cache hit), the instruction bytes are returned immediately\n4. If not found (cache miss), the CPU fetches from L2/L3 cache or main RAM\n5. The PC is incremented by the instruction length (or updated by a branch)\n\n### Example:\n```asm\n0x401000: mov eax, 5      "
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 4,
+  "prompt_tokens": 46,
+  "tokens": 256,
+  "ttft": 0.03697371899988866,
+  "tps": 123.06741548610975,
+  "text": "# How a Modern CPU Executes a Program\n\n## High-Level Overview\n\nA modern CPU executes programs through a pipeline of stages, with significant parallelism achieved through techniques like pipelining, out-of-order execution, and speculative execution. Let me walk through the entire journey.\n\n---\n\n## 1. Program Loading (Before Execution Begins)\n\nBefore the CPU touches a single instruction, the OS loads the program:\n\n```\nUser types: ./my_program\n         \u2502\n         \u25bc\n\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2510\n\u2502  OS reads ELF binary from disk  \u2502\n\u2502  Maps segments into virtual     \u2502\n\u2502  memory (text, data, heap,      \u2502\n\u2502  stack)                         \u2502\n\u2502  Sets up page tables            \u2502\n\u2502  Jumps to entry point (_start)  \u2502\n\u2514\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2518\n```\n\nThe **text segment** (machine code) is mapped as read-only + executable. The CPU's instruction pointer (RIP on x86-64) is set to the entry point.\n\n---\n\n## 2. The Classic Pipeline (5-Stage RISC Model)\n\nThe foundational model taught in architecture courses:\n\n| Stage | Symbol |"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 5,
+  "prompt_tokens": 46,
+  "tokens": 256,
+  "ttft": 0.03164610600015294,
+  "tps": 125.47472482585057,
+  "text": "# How a Modern CPU Executes a Program\n\n## High-Level Overview\n\nA modern CPU executes programs through a pipeline of stages, each handling a different aspect of instruction processing. Here's the classic pipeline:\n\n```\nFetch \u2192 Decode \u2192 Execute \u2192 Memory \u2192 Write Back\n```\n\nBut modern CPUs go far beyond this simple model. Let me walk through the entire journey.\n\n---\n\n## 1. Fetch\n\nThe CPU fetches instructions from memory pointed to by the **Program Counter (PC)** (called RIP on x86-64).\n\n### What happens:\n- The PC holds the address of the next instruction to execute\n- The instruction cache (L1i) is queried first; if the instruction isn't there, it propagates through L2/L3 caches to main memory\n- The fetched bytes are placed in an **instruction register**\n- The PC is incremented (or updated by a branch) to point to the next instruction\n\n### Example:\n```asm\n; Address 0x401000\nmov rax, 5        ; bytes: 48 C7 C0 05 00 00 00\n```\n\nThe CPU reads 7 bytes from address `0"
+ }
+]

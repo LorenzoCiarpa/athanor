@@ -14,7 +14,7 @@ The comparison the maintainer asked for at the end of the multi-user and agents 
 
 | engine | version | configuration |
 | --- | --- | --- |
-| athanor | `75f3d5f` | `serve --weights q8_0 --ctx C --parallel S`; no `--mtp` (it gives nothing in the server: 82.6 tok/s against 85.9 on Qwen4, 88.6 against 90.2 on Mistral 5, one round each) |
+| athanor | `75f3d5f` | `serve --weights q8_0 --ctx C --parallel S`; no `--mtp` (Qwen4 has no draft head in athanor yet, step 18; on Mistral 5 it gave 88.6 tok/s against 90.2, one round each) |
 | llama-server | `de66854b` | `-ngl 99 -fa on --jinja --n-cpu-moe 28 -b 4096 -ub 2048 -t 7`, the best of 8 settings; does not know Mistral 5 |
 | Strata | `dcdffb052` | Qwen4: `strata-q4-lite`, expert cache `auto`, its expert profile, MTP drafts (`--spec 3 --spec-min-p 0.5`), KV fp16; Mistral 5: `strata-nemochonk`, `--promote 3 --chunk 2048 --mtp-depth 2`, `STRATA_PCIE_COLD_PREFILL=1` |
 | vLLM | nightly `0.36.0rc1.dev741+gd813496fe` | Qwen4 only: the experts in pinned host memory, read over PCIe (`--cpu-offload-params experts --cpu-offload-gb 27`, 30 for the agents' longer context), the n-gram tables read from disk (`--engram-config`), MTP with 3 draft tokens as its recipe says, `--gpu-memory-utilization 0.95 --language-model-only`, `VLLM_USE_DEEP_GEMM=0`; the best of 8 settings |
@@ -44,7 +44,7 @@ Medians of 5 rounds, [min-max]. "All users" is output tokens over the wall time,
 | | athanor `--bus 25` | 4 | **96.5** [93.3-99.6] | **2.50** [2.48-2.54] | 30.9 [29.6-32.9] |
 | | Strata | 4 | 33.7 [32.8-34.7] | 9.53 [9.05-14.99] | 44.3 [43.4-45.3] |
 
-Strata runs Mistral 5 one request at a time, so a request decodes at full speed and the others wait. Some of its Mistral 5 answers end before 256 tokens (376 to 512 tokens per round with 1 user, 1,818 to 2,006 with 4), which lowers its tokens per second a little: its decode speed and first token are the fairer columns.
+Strata runs Mistral 5 one request at a time, so a request decodes at full speed and the others wait. Some of its Mistral 5 answers end before 256 tokens (376 to 512 tokens per round with 1 user, 1,818 to 2,006 with 4), which lowers its tokens per second a little: its decode speed and first token are the fairer columns. Measured later the same day, Strata decodes Mistral 5 faster without MTP (51.8 against 45.7 tok/s with one user, `../2026-12-24-generation/`), so its rows here are not its best setting; athanor stays ahead.
 
 ## Coding agents
 
@@ -71,7 +71,7 @@ Where the time of the 30 sessions on Qwen4 went, from the servers' logs (`agents
 
 The model does about the same work with these three (10,300 to 11,500 tokens generated), so the gap to Strata is speed, in two parts:
 
-- **Decode, 108 s of the 200.** Strata drafts tokens with the model's MTP head and with repeated text, and 78% of the drafts were kept (6,572 of 8,401). Agents' text (code, tool calls, paths) is easy to draft. athanor's `--mtp` gives nothing in the server today, and why is not known yet.
+- **Decode, 108 s of the 200.** Strata drafts tokens with the model's MTP head and with repeated text, and 78% of the drafts were kept (6,572 of 8,401). Agents' text (code, tool calls, paths) is easy to draft. athanor has no draft head for Qwen4 yet (step 18). (Corrected the same day: this said that `--mtp` gives nothing in the server and why was not known. The server had warned "the model has no draft head".) athanor's own decode is also slower than it should be: its expert cache freezes as the texts change (`../2026-12-24-generation/`).
 - **Prompts, 91 s**: 68 in the first request of each session (112.8 s against 44.7), 23 in the turns after it (38.0 against 14.6). Strata starts a new session from the part it shares with an earlier one: of Claude Code's 13,070 tokens it reads about 4,100, because the tools (the same in every session) come before the text that names the project's folder. athanor keeps one shared part, the tools and the whole system text, and here every task has a folder of its own, so it reads every session's prompt whole. In one project athanor should reuse it too: this set shows the worst case.
 
 With Codex the others share even more. Prompt tokens read for the 5 tasks, by Codex's own count, in the three rounds (`agents/usage.txt`):
@@ -106,5 +106,5 @@ Slower everywhere: it stays off for Q8_0.
 ## Next, by what it would give
 
 1. **A snapshot where a new prompt leaves an old one** (or at the end of the tools): a new Claude Code session would read 4,100 tokens instead of 13,070, and Codex's would gain as well.
-2. **MTP drafts that pay in the server**: find why they give nothing now. Strata's decode is twice athanor's, and that is most of the gap.
+2. **Decode on Qwen4**: the expert cache's counts, then the MTP draft head (step 18). Strata's decode is twice athanor's, and that is most of the gap (`../2026-12-24-generation/`).
 3. **The 2 GiB of device memory held back**: the server uses 14.1 GB where the others use 14.9 to 15.5, and more experts would fit.

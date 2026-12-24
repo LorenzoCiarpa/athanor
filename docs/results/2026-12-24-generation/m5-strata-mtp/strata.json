@@ -1,0 +1,26 @@
+{
+ "exe": "/home/ciarpa/opt/strata-main/build-nemochonk/strata-nemochonk",
+ "arch": "nemochonk",
+ "cwd": "/home/ciarpa/opt/strata-main",
+ "model_name": "nemochonk-nano-95b-a7b-preview",
+ "args": [
+  "--model",
+  "/home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B",
+  "--ctx",
+  "8192",
+  "--gpus",
+  "1",
+  "--promote",
+  "3",
+  "--chunk",
+  "2048",
+  "--mtp-dir",
+  "/home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B",
+  "--mtp-depth",
+  "2"
+ ],
+ "env": {
+  "STRATA_PCIE_COLD_PREFILL": "1"
+ },
+ "log": "/home/ciarpa/bench-final/gen/m5-strata-mtp/engine.log"
+}

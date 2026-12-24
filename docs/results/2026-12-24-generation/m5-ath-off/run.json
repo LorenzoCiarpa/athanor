@@ -1,0 +1,320 @@
+[
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 0,
+  "prompt_tokens": 1510,
+  "tokens": 256,
+  "ttft": 0.8935408319998714,
+  "tps": 83.25310935843015,
+  "text": "I should respond to the user. Should read text below then write long detailed essay about it, section by section. Text is fragment starting mid-step 14 likely. I'll produce an essay organized sections based on content: opening fragment, step 14 acceptance criteria table, step 13 server and MTP. Should be careful not invent beyond text. Could note excerpt begins mid-sentence and ends truncated. User wants long detailed essay section by section. I should write coherent detailed essay, perhaps title, intro, sections: context and scope; long-context validation; numerics; snapshot resume; size/performance; regression; build/tests; docs; step 13 server/MTP; overall significance. Must preserve exact numbers and caveats. No need to ask clarification. I can mention text appears excerpt from engineering progress report, steps 14 and 13. Long detailed but not absurd. Perhaps 1800-2500 words? User explicitly long detailed. I can do ~1800 words. Make sure to accurately interpret.\n\nI'll parse all details.\n\nOpening: \"rted, the same tokens as without the snapshot.\" likely \"... restarted, same tokens...\" Then list:\n4 Snapshot size per context length reported (bf16 and int8 KV), with time save/load"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 1,
+  "prompt_tokens": 1542,
+  "tokens": 256,
+  "ttft": 0.8802782990001106,
+  "tps": 77.19352643389733,
+  "text": "I'll rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer constants and functions. I'll produce a faithful translation of the partial source. Should decide scope: include dot_r16_scalar, dot_r16_avx512? Python no AVX512 intrinsic; can implement equivalent vectorized NumPy perhaps same function name. transpose_x, dataclasses item/group/job, dot, up_task partial ends at for loop blank. I'll translate what's present, not invent beyond. Should keep names. Should understand Q8_0_R16 layout constants: ATH_Q8_0_BLOCK=32, R16 block=512, bytes likely 18*16? Q8_0 block 34 bytes (2 scale +32 quant), R16 packs 16 blocks = 544 bytes? grp scales first 32 bytes (16 half scales), quant data next 512 bytes. Yes ATH_Q8_0_R16_BYTES=544. ath_q8_0_scale(grp+2*j) reads fp16 scale. Tree sum P. xt shape groups etc.\n\nC scalar:\nP[16]=0\nfor g in range(K//512):\n grp row+g*544\n xg xt+g"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 2,
+  "prompt_tokens": 38,
+  "tokens": 256,
+  "ttft": 0.4103015600003346,
+  "tps": 78.13589198535357,
+  "text": "I should craft a detailed explanation of modern CPU execution from fetch to retire with examples. Should decide scope, accuracy, structure. User asks in detail. I'll explain high-level pipeline, instruction lifecycle, example simple assembly and x86/ARM perhaps RISC-V. Include fetch decode rename dispatch issue execute memory writeback commit retirement, out-of-order superscalar speculative, branch prediction, caches, exceptions interrupts, precise state, register renaming ROB RAT free list, dependencies, memory ordering, store buffer, page tables TLB, virtual memory, privilege, microcode complex instructions, SIMD etc. Examples concrete e.g. RISC-V:\nloop:\n addi t0,t0,-1\n bnez t0, loop\nor simpler:\naddi x5,x0,5\nadd x6,x5,x5\nsw x6,0(x7)\nlw x8,0(x7)\nsub x9,x8,x6\nPerhaps demonstrate dependencies and OOO. Better one coherent example with load-use and branch. Explain fetch PC, instruction cache, decode variable length, predecode, branch predictor, BTB, next PC. Decode micro-ops, operands, source/dest. Rename architectural to physical, eliminate WAW/WAR, allocate ROB. Dispatch"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 3,
+  "prompt_tokens": 1176,
+  "tokens": 256,
+  "ttft": 0.8455001669999547,
+  "tps": 79.2870068091756,
+  "text": "I should respond to the user. Should read text and write long detailed essay section by section. Text appears truncated at \"7. D\". I'll produce an essay based on provided content, perhaps note incomplete final criterion. Should structure sections: overview/status, goal, tasks 5.1-5.9 individually, acceptance criteria 1-6 and incomplete 7. Long detailed. Avoid inventing beyond text. Could mention dates branch etc. Should interpret r, sampling, CPU chat** likely heading fragment. I should faithfully summarize. User wants essay, not just summary. I can write polished detailed essay with headings. Perhaps title \"Step 5: Tokenizer, Chat Contract, Sampling, and CPU Chat\". Include status started/done/merged/tagged. Explain significance. Section by section tasks. Acceptance criteria. Note last item incomplete in supplied excerpt, don't speculate. Length perhaps 2000-3000 words? User explicitly long detailed. I can do ~1800-2200 words. Make sure there are no unsupported claims like exact performance. Can infer carefully.\n\nI'll parse all details:\n\n\"r, sampling, CPU chat** (see `docs/PLAN.md` \u00a74, gate amended by CHANGE-001). Started 2026"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 4,
+  "prompt_tokens": 1521,
+  "tokens": 256,
+  "ttft": 0.8728133519998664,
+  "tps": 80.11511130210825,
+  "text": "I should rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer expected translation. I'll produce plausible Python code preserving variables/functions? Should handle incomplete snippet ending \"const ui\". I should translate all shown part, perhaps stop at slots. Should decide conventions for C structs etc. User wants direct conversion likely benchmark code translation. I'll output only code. I should create Python using numpy, names kept. Should preserve logic and errors. Could use classes/dicts? I should make it executable-ish. I can define helper functions? User asks rewrite part C source file as Python 3 with NumPy, keeping names. Usually these tasks expect translated code semantically, not necessarily runnable standalone. I'll output code only. I should translate pointers arrays to lists/np arrays, loops, conditions. Keep names t,m,a,d etc. Use np.zeros. Constants assumed defined. Functions ath_arena_zalloc replaced np.zeros / list. ath_param objects q etc. Error returns. Logging. Tensor nbytes helper. Device mem. ATH_CHECK macro. End incomplete line should omit or translate available portion.\n\nShould carefully analyze C semantics and potential bugs:\n- t->o.bus = ATH_PLACE_BUS;\n"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 5,
+  "prompt_tokens": 35,
+  "tokens": 256,
+  "ttft": 0.37766148399987287,
+  "tps": 79.0020951535283,
+  "text": "I'll write a long story about lighthouse keeper finds message in bottle with dialogue. I'll produce creative engaging long story. No constraints length beyond long. I should craft perhaps 2000-3000 words? User asks long story. I can do ~1800-2500 words. Make sure the dialogue is rich. Story arc: lighthouse keeper Elias on remote island, storm, bottle, message from future or missing sister? Could be poignant magical realism. Should decide compelling plot.\n\nIdea: Keeper Mara Venn at Greyhaven Lighthouse, isolated after husband disappeared? Finds bottle during storm with note \"If you are reading this, do not let the light go out. I am still coming home.\" Signed her own name dated tomorrow? Or message from her daughter who vanished 20 years ago. Better emotional arc and twist.\n\nStory: Old keeper Thomas Wren, lighthouse on Saint Orra, routine, estranged daughter June left after mother died. One night bottle washes ashore, inside note in his late wife's handwriting? \"The light must turn toward the sea, not the shore.\" Hmm.\n\nCould be message from future self warning of shipwreck, leading rescue. Long story with dialogue and satisfying ending. Perhaps"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 6,
+  "prompt_tokens": 1199,
+  "tokens": 256,
+  "ttft": 0.8446516309995786,
+  "tps": 76.0198158916258,
+  "text": "I should respond to the user: \"Read the text below and then write a long, detailed essay about it, section by section.\" User provided fragment of changelog/decisions. I'll produce a long detailed essay section by section. Should infer sections based on bullets/dates. Must not hallucinate beyond text. Perhaps note excerpt begins mid-sentence and ends truncated. I should structure essay with intro, numerical precision/gating, task 4.7 performance design, pool decisions, bit identity/testing, dropped tiny model check, CHANGE-001 scope tools cache edits, vision/MTP coverage, ds4 decision truncated. Long detailed. Could title. Section by section perhaps headings matching content. I should carefully preserve facts and avoid inventing. I can analyze implications but label interpretation. Dates future 2026 etc just report. Should mention exact numbers: tensors stored, 5.5e-3 rounded bf16 default, reference default sdpa fail per-prompt comparison eager too 7.5e-4 vs 5.1e-4 chat prefill. Gate pools every position both prompts criterion 2 explicit. Per-prompt means report. Robust gate more positions/prompts than CPU seconds.\n\nTask 4.7 added after step "
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 7,
+  "prompt_tokens": 1404,
+  "tokens": 256,
+  "ttft": 0.8668092960001559,
+  "tps": 76.56839654254381,
+  "text": "I should respond only code. Should interpret request: rewrite C fragment as Python3 with NumPy keeping names. This is weird impossible direct translation of opaque C APIs. I'll produce plausible Python code preserving names, using numpy. Output only code. Should decide approach. User expects translation perhaps stubs? I must translate snippet faithfully into Python syntax, likely define functions/classes and use np. No external context. I should avoid inventing too much? Could write Python pseudocode with same function names and attributes, NumPy arrays for memory etc. Must output only code. Should think best response.\n\nI have partial C source starting mid-function, ending incomplete ath_arena_free. Rewriting as Python 3 with NumPy keeping names. Could produce a module with classes AthGen etc? \"keeping the names\" means preserve ath_gen_close, chat_opts, ath_gen_tokens, variables g, st, etc. Could translate calls to same-named functions assumed available. Use np for uint64 etc. But undefined names okay in code? Usually these tasks ask code conversion, expected direct translation even if APIs unavailable. I can output Python that references functions like par_start(g), ath_engine_state_kv etc. NumPy used for numeric types and memory calculations. Make sure it's"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 8,
+  "prompt_tokens": 36,
+  "tokens": 256,
+  "ttft": 0.3618765699998221,
+  "tps": 76.74138591605396,
+  "text": "I need to respond with a complete Python module implementing LRU cache with expiry, docstrings and unit tests. Should decide design robust. I'll provide code likely single file with class ExpiringLRUCache generic, OrderedDict, monotonic time injectable clock for tests, maxsize positive, default_ttl optional? Should define semantics clearly. Include get, set/put, delete, contains, len, clear, peek perhaps. Unit tests unittest. Make sure it's complete and correct.\n\nI should think through requirements ambiguities. I can implement TTL per entry, LRU eviction based on recency, expired entries treated absent and purged lazily. Thread safety? Could include RLock for thread safety, but complexity. Complete module with docstrings and unit tests. Use typing Generic TypeVar, Callable, OrderedDict, dataclass? Entry value expires_at. Clock monotonic. Constructor capacity: int, default_ttl: float | None = None, clock: Callable[[], float] = time.monotonic. Python version compatibility perhaps 3.9+ using Optional etc. Better modern Python 3.10? Use from __future__ annotations. Generic class.\n\nSemantics:\n- maxsize >0\n- default_ttl None means no expiration"
+ },
+ {
+  "cond": "new",
+  "kind": "prose",
+  "i": 9,
+  "prompt_tokens": 1330,
+  "tokens": 256,
+  "ttft": 0.8601697570002216,
+  "tps": 73.5907822330954,
+  "text": "I should respond to the user. Should read text and write long detailed essay section by section. Text is fragmentary changelog entries 19.2-19.6 truncated at \"ath_m5_dr\". I'll produce an essay based only on the provided content, perhaps noting incompleteness. Should interpret technical jargon accurately, avoid inventing beyond. User wants long detailed essay section by section. I should structure intro, 19.2 MXFP4 MoE, activation rounding, tests; 19.3 Mistral 5 ops GDN, MXFP8/FP8 KV, new ops, index select, weights grid contract; 19.4 tiny model forward, E4M3 loading, tier placement, numerical validation, dump dtype bug, test tolerance issue, full suite results; 19.5 checkpoint release memory management streaming prefetch, page cache, decoder graph; 19.6 incomplete draft head note cannot summarize beyond fragment. Could include overall significance: engineering log about inference engine supporting Mistral 5/Qwen4, mixed precision, MoE expert offloading/streaming, numerical correctness, testing. Should be careful with dates all 2026-12-23 future relative current? No need to question. I can say dated"
+ },
+ {
+  "cond": "new",
+  "kind": "code",
+  "i": 10,
+  "prompt_tokens": 1216,
+  "tokens": 256,
+  "ttft": 0.8303623029996743,
+  "tps": 78.02576358756913,
+  "text": "I should respond only code. Should interpret request: rewrite C fragment as Python3 NumPy keeping names. Fragment incomplete, weird. I'll produce plausible translation preserving identifiers. Should decide how handle undefined functions/types. User expects code conversion perhaps direct pseudocode Python. Output only code. Should include classes dataclasses? Names ath_gen_job etc. Keep names. NumPy arrays. Translate control flow and structs/functions. Since snippet starts mid-function and ends for, cannot exact executable. I should translate visible portion into Python with placeholders? I'll output only code. Could write functions/classes with same names and calls. Must avoid inventing too much? Usually these tasks ask source-to-source translation, expected approximate. I'll preserve names, use np. I can define dataclasses ath_gen_job, ath_gen_slot, par_open partial. Top fragment references g,e etc undefined. Could encapsulate in function? Keeping names means variables. Perhaps output:\n\nimport numpy as np\nfrom dataclasses import dataclass, field\n...\ndef _generation_tail(g, ps, piece, len, ev, ne, e, n_gen, limit, next, emitted, prompt_n, ended, res):\n    ATH_CHECK(...)\n...\n\nBut `len` shadows built-in"
+ },
+ {
+  "cond": "new",
+  "kind": "question",
+  "i": 11,
+  "prompt_tokens": 36,
+  "tokens": 256,
+  "ttft": 0.4489883229998668,
+  "tps": 76.06229273647735,
+  "text": "I should craft a response explaining public-key crypto step by step and compare RSA with elliptic curves in detail. Should be accurate, clear, structured. Should consider user likely wants educational. I'll explain keys pair, encryption/decryption, signatures, key exchange, hybrid encryption, security assumptions, padding, randomness, certs perhaps. Compare RSA vs ECC detailed: math, key sizes table approximate, performance, signatures, encryption, key agreement, security, implementation, side channels, standards, use cases, migration/post-quantum caveat. Avoid inaccuracies. Perhaps include numeric example? Step-by-step conceptual. Explain public key encrypt private decrypt; signatures reverse concept but not simply \"encrypt with private\" due to security. RSA math: p,q primes, n=pq, phi or lambda, e,d ed \u22611 mod \u03bb(n), c=m^e mod n, m=c^d mod n. OAEP for encryption, PSS signatures. Key sizes 2048/3072 etc. Factoring. ECC: curve y\u00b2=x\u00b3+ax+b over finite field, group points, generator G order r, private scalar d, public Q=dG, ECDH shared x coordinate of kQ etc, ECDSA/EdDSA, E"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "prose",
+  "i": 0,
+  "rep": 0,
+  "prompt_tokens": 1510,
+  "tokens": 256,
+  "ttft": 0.8622421939999185,
+  "tps": 74.38090703721285,
+  "text": "I should respond to the user. Should read text below then write long detailed essay about it, section by section. Text is fragment starting mid-step 14 likely. I'll produce an essay organized sections based on content: opening fragment, step 14 acceptance criteria table, step 13 server and MTP. Should be careful not invent beyond text. Could note excerpt begins mid-sentence and ends truncated. User wants long detailed essay section by section. I should write coherent detailed essay, perhaps title, intro, sections: context and scope; long-context validation; numerics; snapshot resume; size/performance; regression; build/tests; docs; step 13 server/MTP; overall significance. Must preserve exact numbers and caveats. No need to ask clarification. I can mention text appears excerpt from engineering progress report, steps 14 and 13. Long detailed but not absurd. Perhaps 1800-2500 words? User explicitly long detailed. I can do ~1800 words. Make sure to accurately interpret.\n\nI'll parse all details.\n\nOpening: \"rted, the same tokens as without the snapshot.\" likely \"... restarted, same tokens...\" Then list:\n4 Snapshot size per context length reported (bf16 and int8 KV), with time save/load"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 1,
+  "prompt_tokens": 1510,
+  "tokens": 256,
+  "ttft": 0.855322987999898,
+  "tps": 78.02702666919411,
+  "text": "I should respond to the user. Should read text below then write long detailed essay about it, section by section. Text is fragment starting mid-step 14 likely. I'll produce an essay organized sections based on content: opening fragment, step 14 acceptance criteria table, step 13 server and MTP. Should be careful not invent beyond text. Could note excerpt begins mid-sentence and ends truncated. User wants long detailed essay section by section. I should write coherent detailed essay, perhaps title, intro, sections: context and scope; long-context validation; numerics; snapshot resume; size/performance; regression; build/tests; docs; step 13 server/MTP; overall significance. Must preserve exact numbers and caveats. No need to ask clarification. I can mention text appears excerpt from engineering progress report, steps 14 and 13. Long detailed but not absurd. Perhaps 1800-2500 words? User explicitly long detailed. I can do ~1800 words. Make sure to accurately interpret.\n\nI'll parse all details.\n\nOpening: \"rted, the same tokens as without the snapshot.\" likely \"... restarted, same tokens...\" Then list:\n4 Snapshot size per context length reported (bf16 and int8 KV), with time save/load"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 2,
+  "prompt_tokens": 1510,
+  "tokens": 256,
+  "ttft": 0.8581952660001662,
+  "tps": 74.69622158337728,
+  "text": "I should respond to the user. Should read text below then write long detailed essay about it, section by section. Text is fragment starting mid-step 14 likely. I'll produce an essay organized sections based on content: opening fragment, step 14 acceptance criteria table, step 13 server and MTP. Should be careful not invent beyond text. Could note excerpt begins mid-sentence and ends truncated. User wants long detailed essay section by section. I should write coherent detailed essay, perhaps title, intro, sections: context and scope; long-context validation; numerics; snapshot resume; size/performance; regression; build/tests; docs; step 13 server/MTP; overall significance. Must preserve exact numbers and caveats. No need to ask clarification. I can mention text appears excerpt from engineering progress report, steps 14 and 13. Long detailed but not absurd. Perhaps 1800-2500 words? User explicitly long detailed. I can do ~1800 words. Make sure to accurately interpret.\n\nI'll parse all details.\n\nOpening: \"rted, the same tokens as without the snapshot.\" likely \"... restarted, same tokens...\" Then list:\n4 Snapshot size per context length reported (bf16 and int8 KV), with time save/load"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 3,
+  "prompt_tokens": 1510,
+  "tokens": 256,
+  "ttft": 0.8552430660001846,
+  "tps": 75.18937252863141,
+  "text": "I should respond to the user. Should read text below then write long detailed essay about it, section by section. Text is fragment starting mid-step 14 likely. I'll produce an essay organized sections based on content: opening fragment, step 14 acceptance criteria table, step 13 server and MTP. Should be careful not invent beyond text. Could note excerpt begins mid-sentence and ends truncated. User wants long detailed essay section by section. I should write coherent detailed essay, perhaps title, intro, sections: context and scope; long-context validation; numerics; snapshot resume; size/performance; regression; build/tests; docs; step 13 server/MTP; overall significance. Must preserve exact numbers and caveats. No need to ask clarification. I can mention text appears excerpt from engineering progress report, steps 14 and 13. Long detailed but not absurd. Perhaps 1800-2500 words? User explicitly long detailed. I can do ~1800 words. Make sure to accurately interpret.\n\nI'll parse all details.\n\nOpening: \"rted, the same tokens as without the snapshot.\" likely \"... restarted, same tokens...\" Then list:\n4 Snapshot size per context length reported (bf16 and int8 KV), with time save/load"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 4,
+  "prompt_tokens": 1510,
+  "tokens": 256,
+  "ttft": 0.8560924110001906,
+  "tps": 77.88855007275126,
+  "text": "I should respond to the user. Should read text below then write long detailed essay about it, section by section. Text is fragment starting mid-step 14 likely. I'll produce an essay organized sections based on content: opening fragment, step 14 acceptance criteria table, step 13 server and MTP. Should be careful not invent beyond text. Could note excerpt begins mid-sentence and ends truncated. User wants long detailed essay section by section. I should write coherent detailed essay, perhaps title, intro, sections: context and scope; long-context validation; numerics; snapshot resume; size/performance; regression; build/tests; docs; step 13 server/MTP; overall significance. Must preserve exact numbers and caveats. No need to ask clarification. I can mention text appears excerpt from engineering progress report, steps 14 and 13. Long detailed but not absurd. Perhaps 1800-2500 words? User explicitly long detailed. I can do ~1800 words. Make sure to accurately interpret.\n\nI'll parse all details.\n\nOpening: \"rted, the same tokens as without the snapshot.\" likely \"... restarted, same tokens...\" Then list:\n4 Snapshot size per context length reported (bf16 and int8 KV), with time save/load"
+ },
+ {
+  "cond": "repeat",
+  "kind": "prose",
+  "i": 0,
+  "rep": 5,
+  "prompt_tokens": 1510,
+  "tokens": 256,
+  "ttft": 0.8551594059999843,
+  "tps": 76.79002422638312,
+  "text": "I should respond to the user. Should read text below then write long detailed essay about it, section by section. Text is fragment starting mid-step 14 likely. I'll produce an essay organized sections based on content: opening fragment, step 14 acceptance criteria table, step 13 server and MTP. Should be careful not invent beyond text. Could note excerpt begins mid-sentence and ends truncated. User wants long detailed essay section by section. I should write coherent detailed essay, perhaps title, intro, sections: context and scope; long-context validation; numerics; snapshot resume; size/performance; regression; build/tests; docs; step 13 server/MTP; overall significance. Must preserve exact numbers and caveats. No need to ask clarification. I can mention text appears excerpt from engineering progress report, steps 14 and 13. Long detailed but not absurd. Perhaps 1800-2500 words? User explicitly long detailed. I can do ~1800 words. Make sure to accurately interpret.\n\nI'll parse all details.\n\nOpening: \"rted, the same tokens as without the snapshot.\" likely \"... restarted, same tokens...\" Then list:\n4 Snapshot size per context length reported (bf16 and int8 KV), with time save/load"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "code",
+  "i": 1,
+  "rep": 0,
+  "prompt_tokens": 1542,
+  "tokens": 256,
+  "ttft": 0.8711067939998429,
+  "tps": 77.09548890222878,
+  "text": "I'll rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer constants and functions. I'll produce a faithful translation of the partial source. Should decide scope: include dot_r16_scalar, dot_r16_avx512? Python no AVX512 intrinsic; can implement equivalent vectorized NumPy perhaps same function name. transpose_x, dataclasses item/group/job, dot, up_task partial ends at for loop blank. I'll translate what's present, not invent beyond. Should keep names. Should understand Q8_0_R16 layout constants: ATH_Q8_0_BLOCK=32, R16 block=512, bytes likely 18*16? Q8_0 block 34 bytes (2 scale +32 quant), R16 packs 16 blocks = 544 bytes? grp scales first 32 bytes (16 half scales), quant data next 512 bytes. Yes ATH_Q8_0_R16_BYTES=544. ath_q8_0_scale(grp+2*j) reads fp16 scale. Tree sum P. xt shape groups etc.\n\nC scalar:\nP[16]=0\nfor g in range(K//512):\n grp row+g*544\n xg xt+g"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 1,
+  "prompt_tokens": 1542,
+  "tokens": 256,
+  "ttft": 0.873300783999639,
+  "tps": 76.68992043295775,
+  "text": "I'll rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer constants and functions. I'll produce a faithful translation of the partial source. Should decide scope: include dot_r16_scalar, dot_r16_avx512? Python no AVX512 intrinsic; can implement equivalent vectorized NumPy perhaps same function name. transpose_x, dataclasses item/group/job, dot, up_task partial ends at for loop blank. I'll translate what's present, not invent beyond. Should keep names. Should understand Q8_0_R16 layout constants: ATH_Q8_0_BLOCK=32, R16 block=512, bytes likely 18*16? Q8_0 block 34 bytes (2 scale +32 quant), R16 packs 16 blocks = 544 bytes? grp scales first 32 bytes (16 half scales), quant data next 512 bytes. Yes ATH_Q8_0_R16_BYTES=544. ath_q8_0_scale(grp+2*j) reads fp16 scale. Tree sum P. xt shape groups etc.\n\nC scalar:\nP[16]=0\nfor g in range(K//512):\n grp row+g*544\n xg xt+g"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 2,
+  "prompt_tokens": 1542,
+  "tokens": 256,
+  "ttft": 0.8734560210000382,
+  "tps": 75.3873836807568,
+  "text": "I'll rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer constants and functions. I'll produce a faithful translation of the partial source. Should decide scope: include dot_r16_scalar, dot_r16_avx512? Python no AVX512 intrinsic; can implement equivalent vectorized NumPy perhaps same function name. transpose_x, dataclasses item/group/job, dot, up_task partial ends at for loop blank. I'll translate what's present, not invent beyond. Should keep names. Should understand Q8_0_R16 layout constants: ATH_Q8_0_BLOCK=32, R16 block=512, bytes likely 18*16? Q8_0 block 34 bytes (2 scale +32 quant), R16 packs 16 blocks = 544 bytes? grp scales first 32 bytes (16 half scales), quant data next 512 bytes. Yes ATH_Q8_0_R16_BYTES=544. ath_q8_0_scale(grp+2*j) reads fp16 scale. Tree sum P. xt shape groups etc.\n\nC scalar:\nP[16]=0\nfor g in range(K//512):\n grp row+g*544\n xg xt+g"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 3,
+  "prompt_tokens": 1542,
+  "tokens": 256,
+  "ttft": 0.8734432660003222,
+  "tps": 75.98074975204752,
+  "text": "I'll rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer constants and functions. I'll produce a faithful translation of the partial source. Should decide scope: include dot_r16_scalar, dot_r16_avx512? Python no AVX512 intrinsic; can implement equivalent vectorized NumPy perhaps same function name. transpose_x, dataclasses item/group/job, dot, up_task partial ends at for loop blank. I'll translate what's present, not invent beyond. Should keep names. Should understand Q8_0_R16 layout constants: ATH_Q8_0_BLOCK=32, R16 block=512, bytes likely 18*16? Q8_0 block 34 bytes (2 scale +32 quant), R16 packs 16 blocks = 544 bytes? grp scales first 32 bytes (16 half scales), quant data next 512 bytes. Yes ATH_Q8_0_R16_BYTES=544. ath_q8_0_scale(grp+2*j) reads fp16 scale. Tree sum P. xt shape groups etc.\n\nC scalar:\nP[16]=0\nfor g in range(K//512):\n grp row+g*544\n xg xt+g"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 4,
+  "prompt_tokens": 1542,
+  "tokens": 256,
+  "ttft": 0.8754168939999545,
+  "tps": 75.46071867076675,
+  "text": "I'll rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer constants and functions. I'll produce a faithful translation of the partial source. Should decide scope: include dot_r16_scalar, dot_r16_avx512? Python no AVX512 intrinsic; can implement equivalent vectorized NumPy perhaps same function name. transpose_x, dataclasses item/group/job, dot, up_task partial ends at for loop blank. I'll translate what's present, not invent beyond. Should keep names. Should understand Q8_0_R16 layout constants: ATH_Q8_0_BLOCK=32, R16 block=512, bytes likely 18*16? Q8_0 block 34 bytes (2 scale +32 quant), R16 packs 16 blocks = 544 bytes? grp scales first 32 bytes (16 half scales), quant data next 512 bytes. Yes ATH_Q8_0_R16_BYTES=544. ath_q8_0_scale(grp+2*j) reads fp16 scale. Tree sum P. xt shape groups etc.\n\nC scalar:\nP[16]=0\nfor g in range(K//512):\n grp row+g*544\n xg xt+g"
+ },
+ {
+  "cond": "repeat",
+  "kind": "code",
+  "i": 1,
+  "rep": 5,
+  "prompt_tokens": 1542,
+  "tokens": 256,
+  "ttft": 0.8753244969998377,
+  "tps": 76.64713565096125,
+  "text": "I'll rewrite the C snippet as Python 3 with NumPy, keeping names, output only code. Should infer constants and functions. I'll produce a faithful translation of the partial source. Should decide scope: include dot_r16_scalar, dot_r16_avx512? Python no AVX512 intrinsic; can implement equivalent vectorized NumPy perhaps same function name. transpose_x, dataclasses item/group/job, dot, up_task partial ends at for loop blank. I'll translate what's present, not invent beyond. Should keep names. Should understand Q8_0_R16 layout constants: ATH_Q8_0_BLOCK=32, R16 block=512, bytes likely 18*16? Q8_0 block 34 bytes (2 scale +32 quant), R16 packs 16 blocks = 544 bytes? grp scales first 32 bytes (16 half scales), quant data next 512 bytes. Yes ATH_Q8_0_R16_BYTES=544. ath_q8_0_scale(grp+2*j) reads fp16 scale. Tree sum P. xt shape groups etc.\n\nC scalar:\nP[16]=0\nfor g in range(K//512):\n grp row+g*544\n xg xt+g"
+ },
+ {
+  "cond": "repeat-first",
+  "kind": "question",
+  "i": 2,
+  "rep": 0,
+  "prompt_tokens": 38,
+  "tokens": 256,
+  "ttft": 0.418398332000379,
+  "tps": 79.05626053880486,
+  "text": "I should craft a detailed explanation of modern CPU execution from fetch to retire with examples. Should decide scope, accuracy, structure. User asks in detail. I'll explain high-level pipeline, instruction lifecycle, example simple assembly and x86/ARM perhaps RISC-V. Include fetch decode rename dispatch issue execute memory writeback commit retirement, out-of-order superscalar speculative, branch prediction, caches, exceptions interrupts, precise state, register renaming ROB RAT free list, dependencies, memory ordering, store buffer, page tables TLB, virtual memory, privilege, microcode complex instructions, SIMD etc. Examples concrete e.g. RISC-V:\nloop:\n addi t0,t0,-1\n bnez t0, loop\nor simpler:\naddi x5,x0,5\nadd x6,x5,x5\nsw x6,0(x7)\nlw x8,0(x7)\nsub x9,x8,x6\nPerhaps demonstrate dependencies and OOO. Better one coherent example with load-use and branch. Explain fetch PC, instruction cache, decode variable length, predecode, branch predictor, BTB, next PC. Decode micro-ops, operands, source/dest. Rename architectural to physical, eliminate WAW/WAR, allocate ROB. Dispatch"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 1,
+  "prompt_tokens": 38,
+  "tokens": 256,
+  "ttft": 0.40398412199965605,
+  "tps": 78.22753393598917,
+  "text": "I should craft a detailed explanation of modern CPU execution from fetch to retire with examples. Should decide scope, accuracy, structure. User asks in detail. I'll explain high-level pipeline, instruction lifecycle, example simple assembly and x86/ARM perhaps RISC-V. Include fetch decode rename dispatch issue execute memory writeback commit retirement, out-of-order superscalar speculative, branch prediction, caches, exceptions interrupts, precise state, register renaming ROB RAT free list, dependencies, memory ordering, store buffer, page tables TLB, virtual memory, privilege, microcode complex instructions, SIMD etc. Examples concrete e.g. RISC-V:\nloop:\n addi t0,t0,-1\n bnez t0, loop\nor simpler:\naddi x5,x0,5\nadd x6,x5,x5\nsw x6,0(x7)\nlw x8,0(x7)\nsub x9,x8,x6\nPerhaps demonstrate dependencies and OOO. Better one coherent example with load-use and branch. Explain fetch PC, instruction cache, decode variable length, predecode, branch predictor, BTB, next PC. Decode micro-ops, operands, source/dest. Rename architectural to physical, eliminate WAW/WAR, allocate ROB. Dispatch"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 2,
+  "prompt_tokens": 38,
+  "tokens": 256,
+  "ttft": 0.39796427800001766,
+  "tps": 80.90197265399733,
+  "text": "I should craft a detailed explanation of modern CPU execution from fetch to retire with examples. Should decide scope, accuracy, structure. User asks in detail. I'll explain high-level pipeline, instruction lifecycle, example simple assembly and x86/ARM perhaps RISC-V. Include fetch decode rename dispatch issue execute memory writeback commit retirement, out-of-order superscalar speculative, branch prediction, caches, exceptions interrupts, precise state, register renaming ROB RAT free list, dependencies, memory ordering, store buffer, page tables TLB, virtual memory, privilege, microcode complex instructions, SIMD etc. Examples concrete e.g. RISC-V:\nloop:\n addi t0,t0,-1\n bnez t0, loop\nor simpler:\naddi x5,x0,5\nadd x6,x5,x5\nsw x6,0(x7)\nlw x8,0(x7)\nsub x9,x8,x6\nPerhaps demonstrate dependencies and OOO. Better one coherent example with load-use and branch. Explain fetch PC, instruction cache, decode variable length, predecode, branch predictor, BTB, next PC. Decode micro-ops, operands, source/dest. Rename architectural to physical, eliminate WAW/WAR, allocate ROB. Dispatch"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 3,
+  "prompt_tokens": 38,
+  "tokens": 256,
+  "ttft": 0.40224441100008335,
+  "tps": 79.66002072817948,
+  "text": "I should craft a detailed explanation of modern CPU execution from fetch to retire with examples. Should decide scope, accuracy, structure. User asks in detail. I'll explain high-level pipeline, instruction lifecycle, example simple assembly and x86/ARM perhaps RISC-V. Include fetch decode rename dispatch issue execute memory writeback commit retirement, out-of-order superscalar speculative, branch prediction, caches, exceptions interrupts, precise state, register renaming ROB RAT free list, dependencies, memory ordering, store buffer, page tables TLB, virtual memory, privilege, microcode complex instructions, SIMD etc. Examples concrete e.g. RISC-V:\nloop:\n addi t0,t0,-1\n bnez t0, loop\nor simpler:\naddi x5,x0,5\nadd x6,x5,x5\nsw x6,0(x7)\nlw x8,0(x7)\nsub x9,x8,x6\nPerhaps demonstrate dependencies and OOO. Better one coherent example with load-use and branch. Explain fetch PC, instruction cache, decode variable length, predecode, branch predictor, BTB, next PC. Decode micro-ops, operands, source/dest. Rename architectural to physical, eliminate WAW/WAR, allocate ROB. Dispatch"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 4,
+  "prompt_tokens": 38,
+  "tokens": 256,
+  "ttft": 0.39250122500016005,
+  "tps": 80.96995857931284,
+  "text": "I should craft a detailed explanation of modern CPU execution from fetch to retire with examples. Should decide scope, accuracy, structure. User asks in detail. I'll explain high-level pipeline, instruction lifecycle, example simple assembly and x86/ARM perhaps RISC-V. Include fetch decode rename dispatch issue execute memory writeback commit retirement, out-of-order superscalar speculative, branch prediction, caches, exceptions interrupts, precise state, register renaming ROB RAT free list, dependencies, memory ordering, store buffer, page tables TLB, virtual memory, privilege, microcode complex instructions, SIMD etc. Examples concrete e.g. RISC-V:\nloop:\n addi t0,t0,-1\n bnez t0, loop\nor simpler:\naddi x5,x0,5\nadd x6,x5,x5\nsw x6,0(x7)\nlw x8,0(x7)\nsub x9,x8,x6\nPerhaps demonstrate dependencies and OOO. Better one coherent example with load-use and branch. Explain fetch PC, instruction cache, decode variable length, predecode, branch predictor, BTB, next PC. Decode micro-ops, operands, source/dest. Rename architectural to physical, eliminate WAW/WAR, allocate ROB. Dispatch"
+ },
+ {
+  "cond": "repeat",
+  "kind": "question",
+  "i": 2,
+  "rep": 5,
+  "prompt_tokens": 38,
+  "tokens": 256,
+  "ttft": 0.38862357499965583,
+  "tps": 81.0107577673448,
+  "text": "I should craft a detailed explanation of modern CPU execution from fetch to retire with examples. Should decide scope, accuracy, structure. User asks in detail. I'll explain high-level pipeline, instruction lifecycle, example simple assembly and x86/ARM perhaps RISC-V. Include fetch decode rename dispatch issue execute memory writeback commit retirement, out-of-order superscalar speculative, branch prediction, caches, exceptions interrupts, precise state, register renaming ROB RAT free list, dependencies, memory ordering, store buffer, page tables TLB, virtual memory, privilege, microcode complex instructions, SIMD etc. Examples concrete e.g. RISC-V:\nloop:\n addi t0,t0,-1\n bnez t0, loop\nor simpler:\naddi x5,x0,5\nadd x6,x5,x5\nsw x6,0(x7)\nlw x8,0(x7)\nsub x9,x8,x6\nPerhaps demonstrate dependencies and OOO. Better one coherent example with load-use and branch. Explain fetch PC, instruction cache, decode variable length, predecode, branch predictor, BTB, next PC. Decode micro-ops, operands, source/dest. Rename architectural to physical, eliminate WAW/WAR, allocate ROB. Dispatch"
+ }
+]

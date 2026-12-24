@@ -1,0 +1,75 @@
+athanor serve: loading models/Qwen4-35B-A3B-FP8
+athanor serve: Qwen4-35B-A3B-FP8 on NVIDIA GeForce RTX 5080, context 8192, 77 of 256 experts per layer on the device; listening on http://127.0.0.1:8099 (Ctrl-C stops)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.28 s, 4 out in 0.07 s (56.1/s), length (no tools)
+serve: chat stream no-think: prompt 37 (0 cached) in 0.25 s, 128 out in 1.46 s (87.4/s), length (no tools)
+DBG passes 256: 2.38 experts of 8 on the CPU, 4069 moves
+serve: chat stream no-think: prompt 1721 (0 cached) in 0.57 s, 256 out in 2.84 s (90.2/s), length (no tools)
+DBG passes 512: 1.80 experts of 8 on the CPU, 2343 moves
+serve: chat stream no-think: prompt 1736 (0 cached) in 0.59 s, 256 out in 3.17 s (80.8/s), length (no tools)
+DBG passes 768: 2.20 experts of 8 on the CPU, 2571 moves
+serve: chat stream no-think: prompt 46 (0 cached) in 0.28 s, 256 out in 2.96 s (86.4/s), length (no tools)
+DBG passes 1024: 1.67 experts of 8 on the CPU, 2327 moves
+serve: chat stream no-think: prompt 1227 (0 cached) in 0.54 s, 256 out in 2.82 s (90.7/s), length (no tools)
+DBG passes 1280: 1.72 experts of 8 on the CPU, 2253 moves
+serve: chat stream no-think: prompt 1578 (0 cached) in 0.56 s, 256 out in 2.97 s (86.2/s), length (no tools)
+DBG passes 1536: 2.26 experts of 8 on the CPU, 2726 moves
+serve: chat stream no-think: prompt 43 (0 cached) in 0.29 s, 256 out in 2.78 s (91.9/s), length (no tools)
+DBG passes 1792: 1.31 experts of 8 on the CPU, 2067 moves
+serve: chat stream no-think: prompt 1265 (0 cached) in 0.54 s, 256 out in 2.88 s (88.9/s), length (no tools)
+DBG passes 2048: 1.93 experts of 8 on the CPU, 2391 moves
+serve: chat stream no-think: prompt 1479 (0 cached) in 0.55 s, 256 out in 3.02 s (84.8/s), length (no tools)
+DBG passes 2304: 1.78 experts of 8 on the CPU, 2331 moves
+serve: chat stream no-think: prompt 44 (0 cached) in 0.23 s, 256 out in 2.80 s (91.5/s), length (no tools)
+DBG passes 2560: 1.74 experts of 8 on the CPU, 2401 moves
+serve: chat stream no-think: prompt 1425 (0 cached) in 0.55 s, 256 out in 2.90 s (88.3/s), length (no tools)
+DBG passes 2816: 1.70 experts of 8 on the CPU, 2209 moves
+serve: chat stream no-think: prompt 1288 (0 cached) in 0.53 s, 256 out in 3.07 s (83.4/s), length (no tools)
+DBG passes 3072: 2.24 experts of 8 on the CPU, 2537 moves
+serve: chat stream no-think: prompt 45 (0 cached) in 0.25 s, 256 out in 2.89 s (88.5/s), length (no tools)
+DBG passes 3328: 1.43 experts of 8 on the CPU, 1922 moves
+serve: chat stream no-think: prompt 1721 (1716 cached) in 0.04 s, 256 out in 2.68 s (95.6/s), length (no tools)
+DBG passes 3584: 1.00 experts of 8 on the CPU, 1474 moves
+serve: chat stream no-think: prompt 1721 (1716 cached) in 0.04 s, 256 out in 2.45 s (104.3/s), length (no tools)
+DBG passes 3840: 0.91 experts of 8 on the CPU, 1366 moves
+serve: chat stream no-think: prompt 1721 (1716 cached) in 0.04 s, 256 out in 2.45 s (104.5/s), length (no tools)
+DBG passes 4096: 0.91 experts of 8 on the CPU, 1373 moves
+serve: chat stream no-think: prompt 1721 (1716 cached) in 0.04 s, 256 out in 2.45 s (104.5/s), length (no tools)
+DBG passes 4352: 0.91 experts of 8 on the CPU, 1365 moves
+serve: chat stream no-think: prompt 1721 (1716 cached) in 0.04 s, 256 out in 2.44 s (104.8/s), length (no tools)
+DBG passes 4608: 0.91 experts of 8 on the CPU, 1368 moves
+serve: chat stream no-think: prompt 1721 (1716 cached) in 0.04 s, 256 out in 2.44 s (104.7/s), length (no tools)
+DBG passes 4864: 1.72 experts of 8 on the CPU, 2208 moves
+serve: chat stream no-think: prompt 1736 (1731 cached) in 0.04 s, 256 out in 3.15 s (81.4/s), length (no tools)
+DBG passes 5120: 1.27 experts of 8 on the CPU, 1745 moves
+serve: chat stream no-think: prompt 1736 (1731 cached) in 0.04 s, 256 out in 2.56 s (99.8/s), length (no tools)
+DBG passes 5376: 1.03 experts of 8 on the CPU, 1495 moves
+serve: chat stream no-think: prompt 1736 (1731 cached) in 0.04 s, 256 out in 2.52 s (101.6/s), length (no tools)
+DBG passes 5632: 1.01 experts of 8 on the CPU, 1427 moves
+serve: chat stream no-think: prompt 1736 (1731 cached) in 0.04 s, 256 out in 2.50 s (102.5/s), length (no tools)
+DBG passes 5888: 1.01 experts of 8 on the CPU, 1408 moves
+serve: chat stream no-think: prompt 1736 (1731 cached) in 0.04 s, 256 out in 2.50 s (102.2/s), length (no tools)
+DBG passes 6144: 1.01 experts of 8 on the CPU, 1399 moves
+serve: chat stream no-think: prompt 1736 (1731 cached) in 0.04 s, 256 out in 2.51 s (102.0/s), length (no tools)
+DBG passes 6400: 2.12 experts of 8 on the CPU, 2365 moves
+serve: chat stream no-think: prompt 46 (0 cached) in 0.31 s, 256 out in 3.07 s (83.4/s), length (no tools)
+DBG passes 6656: 1.29 experts of 8 on the CPU, 1734 moves
+serve: chat stream no-think: prompt 46 (41 cached) in 0.03 s, 256 out in 2.58 s (99.1/s), length (no tools)
+DBG passes 6912: 1.12 experts of 8 on the CPU, 1542 moves
+serve: chat stream no-think: prompt 46 (41 cached) in 0.03 s, 256 out in 2.55 s (100.4/s), length (no tools)
+DBG passes 7168: 1.11 experts of 8 on the CPU, 1489 moves
+serve: chat stream no-think: prompt 46 (41 cached) in 0.03 s, 256 out in 2.56 s (99.8/s), length (no tools)
+DBG passes 7424: 1.10 experts of 8 on the CPU, 1476 moves
+serve: chat stream no-think: prompt 46 (41 cached) in 0.03 s, 256 out in 2.54 s (100.7/s), length (no tools)
+DBG passes 7680: 1.10 experts of 8 on the CPU, 1478 moves
+serve: chat stream no-think: prompt 46 (41 cached) in 0.03 s, 256 out in 2.55 s (100.5/s), length (no tools)
+athanor serve: stopped

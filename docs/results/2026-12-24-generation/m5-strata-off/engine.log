@@ -1,0 +1,5 @@
+[strata] 2026-12-24 13:21:29 engine started: /home/ciarpa/opt/strata-main/build-nemochonk/strata-nemochonk --serve --model /home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B --ctx 8192 --gpus 1 --promote 3 --chunk 2048
+[nc] Loading Mistral 5 NemoChonk [Safetensors] (40 blocks: 32 GDP, 8 DSA, 28 MoE, 4 Dense, H=3072) on 1 GPU(s)...
+[nc] Loaded in 37.73s | CPU=5 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=3 | MTP=0 | eprof=1 | kv=bf16 | chunk=2048
+[nc]   GPU 0 (NVIDIA GeForce RTX 5080, sm_120 BF16-TC, blocks 0..39): dense=8.13 GiB, kv+scratch=0.75 GiB, experts=5.49 GiB (63/512 slots/MoE = 12.3%)
+[nc]   Total VRAM experts: 1764/14336 (12.3%, peer=0) | Host RAM experts: 44.62 GiB
