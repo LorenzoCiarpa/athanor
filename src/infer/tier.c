@@ -116,19 +116,19 @@ static void fill_task(void *ctx, int32_t k, int32_t n)
 {
     fill_job *j = ctx;
     ath_placement *t = j->t;
-    const int64_t E = t->n_experts;
+    const int64_t E = t->n_experts, mats = 3 - t->first;
     for (int32_t l = (int32_t)((int64_t)t->n_layers * k / n); l < (int32_t)((int64_t)t->n_layers * (k + 1) / n); l++) {
         if (!j->p[((size_t)l * 3 + 1) * E])
             continue;
-        for (int64_t at = 0; at < (3 - t->first) * E; at++) {
-            /* three matrices by kind; two (MXFP4) by expert, so that one is one copy */
-            const int64_t i = t->first ? (at % 2 + 1) * E + at / 2 : at;
+        for (int64_t at = 0; at < mats * E; at++) {
+            /* expert by expert, its matrices one after the other as in a slot: one copy moves it */
+            const int64_t i = (t->first + at % mats) * E + at / mats;
             const ath_param *p = j->p[(size_t)l * 3 * E + i];
             if (t->first && at + 4 < 2 * E) {   /* the file's bytes two experts ahead, on their way */
                 const ath_param *a = j->p[((size_t)l * 3 + (size_t)(at % 2) + 1) * E + (size_t)(at / 2 + 2)];
                 ath_ckpt_prefetch(&t->m->ckpt, a->t.data, ath_tensor_nbytes(&a->t));
             }
-            void *dst = (char *)t->host_mem + ((size_t)t->nth[l] * (size_t)(3 - t->first) * E + (size_t)at) * j->mb;
+            void *dst = (char *)t->host_mem + ((size_t)t->nth[l] * (size_t)(mats * E) + (size_t)at) * j->mb;
             void *q8 = j->q8 ? (char *)j->q8 + (size_t)k * j->q8b : NULL;
             ath_status s = copy_matrix(t->m, p, j->lay, q8, dst);
             if (s != ATH_OK)
@@ -486,9 +486,10 @@ static ath_status start_copies(ath_placement *t, int32_t l)
         const int32_t e = t->in_slot[l * t->slots + s];
         if (e < 0 || t->on_dev[l * E + e])
             continue;
-        for (int mx = t->first; mx < 3; mx++)
-            ATH_CHECK(ath_copy(t->d, slot_addr(t, l, s, mx, mb),
-                               t->host_tab[((size_t)l * 3 + (size_t)mx) * E + (size_t)e], mb, ATH_STREAM_H2D));
+        /* an expert's matrices follow each other in the slot and in host memory (fill_task): one copy */
+        ATH_CHECK(ath_copy(t->d, slot_addr(t, l, s, t->first, mb),
+                           t->host_tab[((size_t)l * 3 + (size_t)t->first) * E + (size_t)e], t->expert_bytes,
+                           ATH_STREAM_H2D));
     }
     ATH_CHECK(ath_event_record(t->d, &t->copied[l], ATH_STREAM_H2D));
     t->moving[l] = 1;

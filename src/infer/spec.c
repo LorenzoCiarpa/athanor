@@ -321,13 +321,16 @@ static ath_status rec_step(ath_spec *sp, const double u[2], int32_t out[2], int3
         ATH_CHECK(queue_rec(sp));   /* rows of both kinds: directly */
     } else if (sp->g.exec) {
         ATH_CHECK(ath_graph_launch(d, &sp->g, ATH_STREAM_COMPUTE));
+        ATH_CHECK(ath_moe_serve(sp->exec.moe_ws, &sp->cpu));
         s->n_past += 2;               /* as the forward call would */
     } else if (sp->rsteps >= 1) {
         /* record (the first step ran directly, which sized the working
          * memory), then run the recording */
         sp->g_pos = n;
         ATH_CHECK(ath_graph_begin(d, ATH_STREAM_COMPUTE));
+        ath_moe_record_begin(sp->exec.moe_ws);
         ath_status st = queue_rec(sp);
+        ath_moe_record_end(sp->exec.moe_ws, &sp->cpu);
         ath_status end = ath_graph_end(d, ATH_STREAM_COMPUTE, &sp->g);
         if (st != ATH_OK || end != ATH_OK) {
             ath_graph_destroy(d, &sp->g);
@@ -335,6 +338,7 @@ static ath_status rec_step(ath_spec *sp, const double u[2], int32_t out[2], int3
             return st != ATH_OK ? st : end;
         }
         ATH_CHECK(ath_graph_launch(d, &sp->g, ATH_STREAM_COMPUTE));
+        ATH_CHECK(ath_moe_serve(sp->exec.moe_ws, &sp->cpu));
     } else {
         ATH_CHECK(queue_rec(sp));
     }

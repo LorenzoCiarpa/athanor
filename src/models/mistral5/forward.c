@@ -452,7 +452,7 @@ static ath_status routed_begin(fwd *f, int32_t l, const ath_m5_layer *L, const a
         }
         ath_tensor hb;
         ATH_CHECK(tmp(f, &hb, act, 3, T, k, c->expert_inter));
-        return ath_moe_experts_begin(f->dev, &z, &ids, ex, f->x->moe_ws, &hb, &r->y, &r->p);
+        return ath_moe_experts_begin(f->dev, &z, &ids, ex, f->x->moe_ws, true, &hb, &r->y, &r->p);
     }
     ath_moe_experts ex;
     ATH_CHECK(cpu_experts(f, L, &ex));

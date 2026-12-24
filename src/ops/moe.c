@@ -22,6 +22,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <time.h>
 
 /* ---- router ---------------------------------------------------------------------- */
 
@@ -225,11 +226,14 @@ ath_status ath_moe_experts_gpu(const ath_device *d, const ath_tensor *x, const a
 
 #define JOB_RING 4096   /* jobs of passes that are not captured, reused in turn */
 
-typedef struct {
+typedef struct cpu_job {
     ath_moe_ws            *ws;
     const ath_moe_experts *ex;
     int64_t                T;
     ath_dtype              dt;
+    const int32_t         *ids;     /* pinned: ws->ids, or the bell's                 */
+    int32_t                bell;    /* which bell calls for it (ath_moe_serve)        */
+    struct cpu_job        *next;    /* the recorded step's next chunk                 */
 } cpu_job;
 
 struct ath_moe_ws {
@@ -243,6 +247,13 @@ struct ath_moe_ws {
     ath_arena         kept;            /* jobs of captured passes: they live as long as ws            */
     cpu_job           ring[JOB_RING];
     int64_t           next;
+    /* a recorded step's chunks served by the caller (ath_moe_record_begin) */
+    ath_moe_bell     *bells;           /* pinned: [ATH_MOE_BELLS]                                     */
+    uint32_t         *rings;           /* device: [ATH_MOE_BELLS] how often each rang                 */
+    uint32_t          served[ATH_MOE_BELLS];
+    bool              recording;
+    cpu_job          *rec_first, *rec_last;
+    int32_t           rec_n;
     /* experts streamed to the device (step 17, ath_moe_ws_stream) */
     int64_t           E;               /* experts per layer                                           */
     size_t            mb;              /* bytes of one expert matrix                                  */
@@ -275,6 +286,18 @@ ath_status ath_moe_ws_create(ath_moe_ws **out, const ath_device *d, ath_pool *po
         s = ath_pinned_alloc(d, (size_t)(max_tokens * k) * sizeof(int32_t), &ws->ids);
     if (s == ATH_OK)
         s = ath_pinned_alloc(d, (size_t)(max_tokens * k * hidden) * sizeof(float), &ws->y);
+    void *b = NULL, *r = NULL;
+    if (s == ATH_OK)
+        s = ath_pinned_alloc(d, ATH_MOE_BELLS * sizeof *ws->bells, &b);
+    if (s == ATH_OK) {
+        ws->bells = b;
+        memset(b, 0, ATH_MOE_BELLS * sizeof *ws->bells);
+        s = ath_dev_alloc(d, ATH_MOE_BELLS * sizeof *ws->rings, &r);
+    }
+    if (s == ATH_OK) {
+        ws->rings = r;
+        s = ath_memset(d, r, 0, ATH_MOE_BELLS * sizeof *ws->rings, ATH_STREAM_COMPUTE);
+    }
     if (s == ATH_OK)
         s = ath_event_create(d, &ws->ready, false);
     if (s == ATH_OK)
@@ -311,6 +334,9 @@ void ath_moe_ws_free(ath_moe_ws *ws)
     ath_event_destroy(ws->d, &ws->ready);
     ath_event_destroy(ws->d, &ws->done);
     ath_event_destroy(ws->d, &ws->aux_done);
+    ath_dev_free(ws->d, ws->rings);
+    ath_pinned_free(ws->d, ws->bells);
+    ws->rings = NULL, ws->bells = NULL;
     ath_pinned_free(ws->d, ws->x);
     ath_pinned_free(ws->d, ws->ids);
     ath_pinned_free(ws->d, ws->y);
@@ -329,7 +355,7 @@ static void cpu_run(void *ctx)
     ath_tensor x, ids, y;
     ath_status s = ath_tensor_init(&x, j->dt, 2, (const int64_t[]){j->T, ws->H}, ws->x, ATH_TIER_PINNED);
     if (s == ATH_OK)
-        s = ath_tensor_init(&ids, ATH_DTYPE_I32, 2, (const int64_t[]){j->T, ws->k}, ws->ids, ATH_TIER_PINNED);
+        s = ath_tensor_init(&ids, ATH_DTYPE_I32, 2, (const int64_t[]){j->T, ws->k}, (void *)(uintptr_t)j->ids, ATH_TIER_PINNED);
     if (s == ATH_OK)
         s = ath_tensor_init(&y, j->dt, 3, (const int64_t[]){j->T, ws->k, ws->H}, ws->y, ATH_TIER_PINNED);
     if (s == ATH_OK)
@@ -539,13 +565,54 @@ static ath_status new_job(ath_moe_ws *ws, cpu_job **out)
     return ATH_OK;
 }
 
+void ath_moe_record_begin(ath_moe_ws *ws)
+{
+    if (ws)
+        ws->recording = true, ws->rec_first = ws->rec_last = NULL, ws->rec_n = 0;
+}
+
+void ath_moe_record_end(ath_moe_ws *ws, ath_moe_record *r)
+{
+    *r = ws ? (ath_moe_record){.first = ws->rec_first, .n = ws->rec_n} : (ath_moe_record){0};
+    if (ws)
+        ws->recording = false;
+}
+
+ath_status ath_moe_serve(ath_moe_ws *ws, const ath_moe_record *r)
+{
+    if (!ws)
+        return ATH_OK;
+    for (cpu_job *j = r->first; j; j = j->next) {
+        ath_moe_bell *b = &ws->bells[j->bell];
+        const uint32_t want = ++ws->served[j->bell];
+        struct timespec t0 = {0}, t;
+        for (uint32_t i = 1; __atomic_load_n(&b->rung, __ATOMIC_ACQUIRE) != want; i++) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+            if (i % (1u << 20))
+                continue;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            if (!t0.tv_sec)
+                t0 = t;
+            if (t.tv_sec - t0.tv_sec > 10) {
+                ath_log(ATH_LOG_ERROR, "moe: the device did not call for a layer's experts in 10 s");
+                return ATH_ERR_DEVICE;
+            }
+        }
+        cpu_run(j);
+        __atomic_store_n(&b->done, want, __ATOMIC_RELEASE);
+    }
+    return ATH_OK;
+}
+
 /* A chunk of at most ws->max_tokens tokens queued: the bus's plan, the
  * CPU's share on the side stream, the device's experts on the compute
  * stream or (aux) on ATH_STREAM_AUX forked from it; *tab the table the
- * merge reads. */
+ * merge reads, *bell the bell that calls the CPU, -1 for a host call. */
 static ath_status chunk_begin(const ath_device *d, const ath_tensor *xc, const ath_tensor *ic,
                               const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *hc, ath_tensor *yc, bool aux,
-                              const void *const **tab)
+                              const void *const **tab, int32_t *bell)
 {
     const int64_t n = xc->shape[0], H = xc->shape[1], k = ic->shape[1];
     /* the bus: the pass's table, with the host copies of its experts
@@ -555,13 +622,28 @@ static ath_status chunk_begin(const ath_device *d, const ath_tensor *xc, const a
         ATH_CHECK(ath_moe_bus_plan_launch(d, ic, ex->dev_tab, ex->bus_tab, ex->n_experts, ex->bus, ex->bus_pass));
         *tab = (const void *const *)ex->bus_pass;
     }
-    if (ex->host_tab || aux)
+    *bell = -1;
+    if (ex->host_tab && ws->recording && n * k <= ATH_MOE_BELL_IDS && ws->rec_n < ATH_MOE_BELLS) {
+        /* the caller serves it after each launch: a bell instead of a host call */
+        cpu_job *j = ath_arena_alloc(&ws->kept, sizeof *j, _Alignof(cpu_job));
+        if (!j)
+            return ATH_ERR_NOMEM;
+        *bell = ws->rec_n++;
+        *j = (cpu_job){.ws = ws, .ex = ex, .T = n, .dt = xc->dtype, .ids = ws->bells[*bell].ids, .bell = *bell};
+        if (ws->rec_last)
+            ws->rec_last->next = j;
+        else
+            ws->rec_first = j;
+        ws->rec_last = j;
+        ATH_CHECK(ath_moe_bell_launch(d, xc, ic, *tab, ex->n_experts, ws->rings + *bell, ws->x, ws->bells + *bell));
+    }
+    if ((ex->host_tab && *bell < 0) || aux)
         ATH_CHECK(ath_event_record(d, &ws->ready, ATH_STREAM_COMPUTE));
-    if (ex->host_tab) {
+    if (ex->host_tab && *bell < 0) {
         /* the side stream: inputs to pinned memory, then the CPU */
         cpu_job *j;
         ATH_CHECK(new_job(ws, &j));
-        *j = (cpu_job){.ws = ws, .ex = ex, .T = n, .dt = xc->dtype};
+        *j = (cpu_job){.ws = ws, .ex = ex, .T = n, .dt = xc->dtype, .ids = ws->ids};
         ATH_CHECK(ath_stream_wait(d, ATH_STREAM_D2H, &ws->ready));
         ATH_CHECK(ath_copy(d, ws->x, xc->data, (size_t)(n * H) * ath_dtype_size(xc->dtype), ATH_STREAM_D2H));
         ATH_CHECK(ath_copy(d, ws->ids, ic->data, (size_t)(n * k) * sizeof(int32_t), ATH_STREAM_D2H));
@@ -581,14 +663,16 @@ static ath_status chunk_begin(const ath_device *d, const ath_tensor *xc, const a
 
 /* The compute stream waits for the chunk's experts, then merges the CPU's. */
 static ath_status chunk_end(const ath_device *d, const ath_tensor *ic, const ath_moe_experts *ex, ath_moe_ws *ws,
-                            const void *const *tab, ath_tensor *yc, bool aux)
+                            const void *const *tab, ath_tensor *yc, bool aux, int32_t bell)
 {
     if (aux)
         ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->aux_done));
     if (!ex->host_tab)
         return ATH_OK;
+    if (bell >= 0)
+        return ath_moe_merge_launch(d, ic, tab, ex->n_experts, ws->y, ws->rings + bell, &ws->bells[bell].done, yc);
     ATH_CHECK(ath_stream_wait(d, ATH_STREAM_COMPUTE, &ws->done));
-    return ath_moe_merge_launch(d, ic, tab, ex->n_experts, ws->y, yc);
+    return ath_moe_merge_launch(d, ic, tab, ex->n_experts, ws->y, NULL, NULL, yc);
 }
 
 ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
@@ -614,14 +698,15 @@ ath_status ath_moe_experts_split(const ath_device *d, const ath_tensor *x, const
         ATH_CHECK(ath_tensor_slice(h, 0, t0, n, &hc));
         ATH_CHECK(ath_tensor_slice(y, 0, t0, n, &yc));
         const void *const *tab;
-        ATH_CHECK(chunk_begin(d, &xc, &ic, ex, ws, &hc, &yc, false, &tab));
-        ATH_CHECK(chunk_end(d, &ic, ex, ws, tab, &yc, false));
+        int32_t bell;
+        ATH_CHECK(chunk_begin(d, &xc, &ic, ex, ws, &hc, &yc, false, &tab, &bell));
+        ATH_CHECK(chunk_end(d, &ic, ex, ws, tab, &yc, false, bell));
     }
     return ATH_OK;
 }
 
 ath_status ath_moe_experts_begin(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
-                                 const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y,
+                                 const ath_moe_experts *ex, ath_moe_ws *ws, bool side, ath_tensor *h, ath_tensor *y,
                                  ath_moe_pending *p)
 {
     static const char op[] = "moe_experts_begin";
@@ -636,8 +721,9 @@ ath_status ath_moe_experts_begin(const ath_device *d, const ath_tensor *x, const
     if (T > ws->max_tokens || (T >= ws->stream_min && streams(ws, ex)))
         return ath_moe_experts_split(d, x, ids, ex, ws, h, y);   /* whole, now */
     const void *const *tab;
-    ATH_CHECK(chunk_begin(d, x, ids, ex, ws, h, y, true, &tab));
-    *p = (ath_moe_pending){.ex = ex, .ws = ws, .ids = *ids, .y = *y, .tab = tab, .open = true};
+    int32_t bell;
+    ATH_CHECK(chunk_begin(d, x, ids, ex, ws, h, y, side, &tab, &bell));
+    *p = (ath_moe_pending){.ex = ex, .ws = ws, .ids = *ids, .y = *y, .tab = tab, .bell = bell, .side = side, .open = true};
     return ATH_OK;
 }
 
@@ -646,5 +732,5 @@ ath_status ath_moe_experts_end(const ath_device *d, ath_moe_pending *p)
     if (!p || !p->open)
         return ATH_OK;
     p->open = false;
-    return chunk_end(d, &p->ids, p->ex, p->ws, p->tab, &p->y, true);
+    return chunk_end(d, &p->ids, p->ex, p->ws, p->tab, &p->y, p->side, p->bell);
 }

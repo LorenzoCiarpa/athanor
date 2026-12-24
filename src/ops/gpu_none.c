@@ -375,10 +375,18 @@ ath_status ath_moe_fp4_mma_launch(const ath_device *d, const ath_tensor *x, int6
 }
 
 ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, const void *const *tab,
-                                int64_t n_experts, const void *src, ath_tensor *y)
+                                int64_t n_experts, const void *src, const uint32_t *count, const uint32_t *done,
+                                ath_tensor *y)
 {
-    (void)d, (void)ids, (void)tab, (void)n_experts, (void)src, (void)y;
+    (void)d, (void)ids, (void)tab, (void)n_experts, (void)src, (void)count, (void)done, (void)y;
     return none("moe_merge");
+}
+
+ath_status ath_moe_bell_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *ids, const void *const *tab,
+                               int64_t n_experts, uint32_t *count, void *x_out, ath_moe_bell *bell)
+{
+    (void)d, (void)x, (void)ids, (void)tab, (void)n_experts, (void)count, (void)x_out, (void)bell;
+    return none("moe_bell");
 }
 
 ath_status ath_moe_bus_plan_launch(const ath_device *d, const ath_tensor *ids, const void *const *dev_tab,

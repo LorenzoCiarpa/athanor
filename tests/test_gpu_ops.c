@@ -642,6 +642,34 @@ ATH_TEST(gpu_moe_split)
     }
     ath_graph_destroy(&g.d, &gr_);
 
+    /* recorded with bells (ath_moe_record_begin): this thread computes the
+     * CPU's share of every replay; two chunks, so two bells */
+    ath_moe_record rec;
+    ATH_REQUIRE_OK(ath_graph_begin(&g.d, ATH_STREAM_COMPUTE));
+    ath_moe_record_begin(ws);
+    cap = ath_memset(&g.d, yd.data, 0, ath_tensor_nbytes(&yd), ATH_STREAM_COMPUTE);
+    if (cap == ATH_OK)
+        cap = ath_moe_experts_split(&g.d, &xd, &idd, &ex, ws, &hd, &yd);
+    ath_moe_record_end(ws, &rec);
+    ATH_REQUIRE_OK(ath_graph_end(&g.d, ATH_STREAM_COMPUTE, &gr_));
+    ATH_REQUIRE_OK(cap);
+    ATH_EXPECT(rec.n == 2);
+    for (int round = 0; round < 40; round++) {
+        if (round % 4 == 0)
+            PLACE(e % 2 == 1);
+        else if (round % 4 == 1)
+            PLACE(false);
+        else if (round % 4 == 2)
+            PLACE(true);
+        else
+            PLACE(e != 6);                /* one expert away, in both chunks */
+        ATH_REQUIRE_OK(ath_graph_launch(&g.d, &gr_, ATH_STREAM_COMPUTE));
+        ATH_REQUIRE_OK(ath_moe_serve(ws, &rec));
+        ath_tensor rep = down(&g, &yd);
+        ATH_EXPECT(memcmp(rep.data, want.data, ath_tensor_nbytes(&want)) == 0);
+    }
+    ath_graph_destroy(&g.d, &gr_);
+
     /* device copies regrouped too (Q8_0_R16, the tier's slots): the same bits */
     for (int64_t e = 0; e < E; e++) {
         gd[e] = up(&g, &gr[e]), ud[e] = up(&g, &ur[e]), dd[e] = up(&g, &dr[e]);

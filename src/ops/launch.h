@@ -175,7 +175,21 @@ ath_status ath_moe_fp4_mma_launch(const ath_device *d, const ath_tensor *x, int6
                                   const void *const *tab, const void *ring, size_t mb, int64_t n_experts,
                                   int64_t inter, ath_tensor *h, ath_tensor *y);
 ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, const void *const *tab,
-                                int64_t n_experts, const void *src, ath_tensor *y);
+                                int64_t n_experts, const void *src, const uint32_t *count, const uint32_t *done,
+                                ath_tensor *y);
+/* A chunk's bell (ops.h, ath_moe_record_begin), in pinned memory: rung is
+ * the device's count of the steps that rang, written after ids (and x);
+ * done the host's of those it answered, written after y. ath_moe_bell_launch
+ * adds one to *count (device memory), writes ids, x into x_out when the
+ * table lacks one of them, and rung. ath_moe_merge_launch with count and
+ * done waits for *done == *count before it reads src; both NULL: no wait. */
+typedef struct {
+    uint32_t rung, pad0[15];
+    uint32_t done, pad1[15];
+    int32_t  ids[ATH_MOE_BELL_IDS];
+} ath_moe_bell;
+ath_status ath_moe_bell_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *ids, const void *const *tab,
+                               int64_t n_experts, uint32_t *count, void *x_out, ath_moe_bell *bell);
 /* The bus (ops.h, ATH_MOE_BUS_PICK): a pass's table of experts into pass,
  * from dev_tab and bus_tab, for the choices in ids (at most
  * ATH_MOE_BUS_CHOICES). */

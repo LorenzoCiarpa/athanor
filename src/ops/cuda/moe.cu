@@ -731,12 +731,83 @@ extern "C" ath_status ath_moe_experts_list_launch(const ath_device *d, const ath
     return ath_gpu_launched("expert_down_list");
 }
 
+/* A clock of the device in nanoseconds, for a bound on waiting. */
+static __device__ __forceinline__ uint64_t k_now_ns(void)
+{
+#if defined(__HIP_PLATFORM_AMD__)
+    return wall_clock64() * 10ull;   /* 100 MHz */
+#else
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
+#define BELL_TIMEOUT_NS 20000000000ull   /* the host gave up after 10 s (ath_moe_serve) */
+
+/* launch.h: the choices and, with an expert away, x to pinned memory, then
+ * the count. What a thread writes before __threadfence_system() is seen by
+ * the host before what is written after it; the barrier makes the count's
+ * write come after every thread's fence. */
+static __global__ void bell_kernel(const uint32_t *x, int64_t words, const int32_t *ids, int n, const void *const *tab,
+                                   int64_t E, uint32_t *count, uint32_t *x_out, ath_moe_bell *b)
+{
+    const int i = threadIdx.x;
+    int away = 0;
+    if (i < n) {
+        const int32_t e = ids[i];
+        b->ids[i] = e;
+        away = e >= 0 && e < E && tab[2 * E + e] == NULL;
+    }
+    if (__syncthreads_or(away))
+        for (int64_t w = i; w < words; w += blockDim.x)
+            x_out[w] = x[w];
+    __threadfence_system();
+    __syncthreads();
+    if (i == 0) {
+        const uint32_t c = *count + 1;
+        *count = c;
+        *(volatile uint32_t *)&b->rung = c;
+        __threadfence_system();
+    }
+}
+
+extern "C" ath_status ath_moe_bell_launch(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
+                                          const void *const *tab, int64_t n_experts, uint32_t *count, void *x_out,
+                                          ath_moe_bell *bell)
+{
+    const int64_t n = ath_tensor_numel(ids), bytes = (int64_t)ath_tensor_nbytes(x);
+    if (n < 1 || n > ATH_MOE_BELL_IDS || bytes % 4)
+        return ATH_ERR_INVALID_ARG;
+    ATH_CHECK(ath_gpu_use(d));
+    bell_kernel<<<1, ATH_MOE_BELL_IDS, 0, k_stream(d)>>>((const uint32_t *)x->data, bytes / 4, (const int32_t *)ids->data,
+                                                         (int)n, tab, n_experts, count, (uint32_t *)x_out, bell);
+    return ath_gpu_launched("bell_kernel");
+}
+
 /* The CPU's outputs (in pinned host memory, which the device reads over the
  * bus: unified addressing) copied into y where the expert is not on the
  * device: only those rows cross the bus. */
 static __global__ void merge_kernel(const int32_t *ids, const void *const *tab, int64_t n_experts, const void *src,
-                                    void *y, int64_t T, int64_t k, int64_t H, size_t es)
+                                    const uint32_t *count, const uint32_t *done, void *y, int64_t T, int64_t k,
+                                    int64_t H, size_t es)
 {
+    if (done) {   /* the CPU's answer, if this block's choices need it (at least 2 us of the bus per look) */
+        int away = 0;
+        K_FOR(e, T * k * H) {
+            const int32_t x = ids[e / H];
+            away |= x >= 0 && x < n_experts && tab[2 * n_experts + x] == NULL;
+        }
+        if (__syncthreads_or(away)) {
+            if (threadIdx.x == 0) {
+                const uint32_t want = *count;
+                const uint64_t t0 = k_now_ns();
+                while (*(const volatile uint32_t *)done != want && k_now_ns() - t0 < BELL_TIMEOUT_NS)
+                    ;
+            }
+            __threadfence_system();
+            __syncthreads();
+        }
+    }
     K_FOR(e, T * k * H) {
         const int64_t tc = e / H;
         const int32_t x = ids[tc];
@@ -798,13 +869,15 @@ extern "C" ath_status ath_moe_bus_plan_launch(const ath_device *d, const ath_ten
 }
 
 extern "C" ath_status ath_moe_merge_launch(const ath_device *d, const ath_tensor *ids, const void *const *tab,
-                                           int64_t n_experts, const void *src, ath_tensor *y)
+                                           int64_t n_experts, const void *src, const uint32_t *count,
+                                           const uint32_t *done, ath_tensor *y)
 {
     const int64_t T = y->shape[0], k = y->shape[1], H = y->shape[2];
     if (T * k * H == 0)
         return ATH_OK;
     ATH_CHECK(ath_gpu_use(d));
     merge_kernel<<<k_blocks(T * k * H, 256), 256, 0, k_stream(d)>>>((const int32_t *)ids->data, tab, n_experts, src,
-                                                                    y->data, T, k, H, ath_dtype_size(y->dtype));
+                                                                    count, done, y->data, T, k, H,
+                                                                    ath_dtype_size(y->dtype));
     return ath_gpu_launched("merge_kernel");
 }

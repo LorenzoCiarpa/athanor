@@ -412,28 +412,38 @@ static ath_status cpu_weight(fwd *f, const ath_qwen4_w *w, ath_tensor *out)
     return ath_fp8_dequant_ref(&w->w->t, &w->scale->t, f->c->fp8_block, out);
 }
 
+/* The shared expert's output ys and its gate's logit sg. */
+static ath_status shared_expert(fwd *f, const ath_qwen4_layer *L, const ath_tensor *h, ath_tensor *sg, ath_tensor *ys)
+{
+    const int64_t T = f->T, Is = f->c->shared_inter;
+    ath_tensor gs, us, hs;
+    ATH_CHECK(tmp(f, &gs, f->act, 2, T, Is, 0));
+    ATH_CHECK(tmp(f, &us, f->act, 2, T, Is, 0));
+    ATH_CHECK(tmp(f, &hs, f->act, 2, T, Is, 0));
+    const ath_tensor *pw[] = {W(f, L->shared_gate_proj), W(f, L->shared_up_proj), W(f, L->shared_gate)};
+    ath_tensor *po[] = {&gs, &us, sg};
+    ATH_CHECK(ath_matmul_n(f->dev, f->pool, h, 3, pw, po));
+    ATH_CHECK(ath_swiglu(f->dev, &gs, &us, &hs));
+    return mm(f, &hs, L->shared_down_proj, ys);
+}
+
 /* The router's logits rounded to the activation dtype (the reference's
  * bf16 linear), then softmax, the k best, their weights renormalized
- * (ath_moe_route: norm_topk); the shared expert and its gate; the routed
- * experts; out = Σ w y + sigmoid(gate) · shared, rounded once
+ * (ath_moe_route: norm_topk); the routed experts, on a GPU beside the
+ * shared expert and its gate (ath_moe_experts_begin: with an expert away
+ * from the device the GPU has that to do while the CPU computes); out = Σ w y + sigmoid(gate) · shared, rounded once
  * (ath_moe_combine; the reference adds expert by expert, rounding each
  * time: within a bf16 rounding of it). */
 static ath_status moe(fwd *f, int32_t l, const ath_qwen4_layer *L, const ath_tensor *h, ath_tensor *out)
 {
     const ath_qwen4_config *c = f->c;
     const int64_t T = f->T, H = c->hidden, E = c->n_experts, k = c->n_active;
-    const int64_t I = c->expert_inter, Is = c->shared_inter;
+    const int64_t I = c->expert_inter;
     const ath_dtype act = f->act;
 
-    ath_tensor logits, lf, gs, us, sg, ids, w, hs, ys, y;
+    ath_tensor logits, lf, sg, ids, w, ys, y;
     ATH_CHECK(tmp(f, &logits, act, 2, T, E, 0));
-    ATH_CHECK(tmp(f, &gs, act, 2, T, Is, 0));
-    ATH_CHECK(tmp(f, &us, act, 2, T, Is, 0));
-    ATH_CHECK(tmp(f, &sg, act, 2, T, 1, 0));
-    const ath_tensor *pw[] = {W(f, L->router), W(f, L->shared_gate_proj), W(f, L->shared_up_proj),
-                              W(f, L->shared_gate)};
-    ath_tensor *po[] = {&logits, &gs, &us, &sg};
-    ATH_CHECK(ath_matmul_n(f->dev, f->pool, h, 4, pw, po));
+    ATH_CHECK(mm(f, h, L->router, &logits));
     lf = logits;
     if (act != ATH_DTYPE_F32) {
         ATH_CHECK(tmp(f, &lf, ATH_DTYPE_F32, 2, T, E, 0));
@@ -442,11 +452,8 @@ static ath_status moe(fwd *f, int32_t l, const ath_qwen4_layer *L, const ath_ten
     ATH_CHECK(tmp(f, &ids, ATH_DTYPE_I32, 2, T, k, 0));
     ATH_CHECK(tmp(f, &w, act, 2, T, k, 0));
     ATH_CHECK(f->dev ? ath_moe_route_gpu(f->dev, &lf, &ids, &w) : ath_moe_route_ref(&lf, &ids, &w));
-    ATH_CHECK(tmp(f, &hs, act, 2, T, Is, 0));
-    ATH_CHECK(ath_swiglu(f->dev, &gs, &us, &hs));
+    ATH_CHECK(tmp(f, &sg, act, 2, T, 1, 0));
     ATH_CHECK(tmp(f, &ys, act, 2, T, H, 0));
-    ATH_CHECK(mm(f, &hs, L->shared_down_proj, &ys));
-
     ATH_CHECK(tmp(f, &y, act, 3, T, k, H));
     if (f->dev) {
         const ath_moe_experts *ex = f->x->experts ? &f->x->experts[l] : NULL;
@@ -455,9 +462,13 @@ static ath_status moe(fwd *f, int32_t l, const ath_qwen4_layer *L, const ath_ten
             return ATH_ERR_UNSUPPORTED;
         }
         ath_tensor hb;
+        ath_moe_pending p;
         ATH_CHECK(tmp(f, &hb, act, 3, T, k, I));
-        ATH_CHECK(ath_moe_experts_split(f->dev, h, &ids, ex, f->x->moe_ws, &hb, &y));
+        ATH_CHECK(ath_moe_experts_begin(f->dev, h, &ids, ex, f->x->moe_ws, false, &hb, &y, &p));
+        const ath_status st = shared_expert(f, L, h, &sg, &ys), en = ath_moe_experts_end(f->dev, &p);
+        ATH_CHECK(st != ATH_OK ? st : en);
     } else {
+        ATH_CHECK(shared_expert(f, L, h, &sg, &ys));
         /* each chosen expert once: its weights read (dequantized), then its tokens */
         const int32_t *id = ids.data;
         const size_t es = ath_dtype_size(act);
@@ -592,7 +603,12 @@ static ath_status ngram_rows(fwd *f, const ath_qwen4_ple *p, ath_tensor *e)
  * tokens, one after the other on the stream: the ids state goes from each
  * to the next. The ids state is the CPU's while a pass is queued: copy or
  * reset a state after its passes have finished (ath_model_forward with
- * logits on the host waits for them). */
+ * logits on the host waits for them).
+ *
+ * A pass of at most WS_TOKENS tokens leaves its rows in pinned memory and a
+ * kernel of the n-gram layer reads them there (2026-12-24, ath_embed on the
+ * rows as a table): a copy would wait in the copy engine behind the experts
+ * that the tier moves between steps, 0.4 ms of a decoded token. */
 
 enum { WS_TOKENS = 256, WS_RING = 8 };
 
@@ -601,6 +617,7 @@ typedef struct q4_ws q4_ws;
 typedef struct {
     q4_ws    *ws;
     int32_t   T;                               /* the piece's tokens */
+    int32_t   at;                              /* its first row in rows */
     ath_dtype act;
     int32_t  *ids_state[ATH_QWEN4_MAX_PLE];    /* each n-gram layer's, host memory */
 } ple_job;
@@ -612,6 +629,7 @@ struct q4_ws {
     void                  *rows;     /* pinned [n_ple][WS_TOKENS][ple_dim] f32-sized */
     int32_t               *hist;     /* [WS_TOKENS + ngram]                          */
     int64_t               *picked;   /* [WS_TOKENS][32]: the piece's table rows      */
+    void                  *iota;     /* device [WS_TOKENS]: 0, 1, 2, …               */
     ath_event              ready, done;
     ath_arena              kept;     /* the jobs of recorded passes, for the engine's life */
     ple_job                ring[WS_RING];
@@ -630,7 +648,8 @@ static void ple_run(void *ctx)
     const ath_qwen4_config *c = &ws->q->c;
     const bool cont = ws->in[WS_TOKENS] > 0;
     for (int32_t i = 0; i < c->n_ple; i++)
-        ngram_fill(c, &ws->q->ple[i], j->ids_state[i], cont, ws->in, j->T, j->act, ws_rows(ws, i), ws->hist,
+        ngram_fill(c, &ws->q->ple[i], j->ids_state[i], cont, ws->in, j->T, j->act,
+                   (char *)ws_rows(ws, i) + (size_t)j->at * (size_t)c->ple_dim * ath_dtype_size(j->act), ws->hist,
                    ws->picked);
 }
 
@@ -671,17 +690,18 @@ static ath_status ple_queue(fwd *f, const ath_tensor *ids)
     ATH_CHECK(ath_stream_wait(d, ATH_STREAM_D2H, &ws->ready));
     /* pieces of the call's tokens, or (f->seqs, step 20) a row per sequence */
     const int64_t piece = f->seqs ? 1 : WS_TOKENS;
+    const bool stay = T <= WS_TOKENS;   /* every row fits in pinned memory: ple reads them there */
     for (int64_t t0 = 0; t0 < T; t0 += piece) {
         const int64_t n = T - t0 < piece ? T - t0 : piece;
         ple_job *j;
         ATH_CHECK(ws_job(ws, &j));
-        *j = (ple_job){.ws = ws, .T = (int32_t)n, .act = f->act};
+        *j = (ple_job){.ws = ws, .T = (int32_t)n, .at = stay ? (int32_t)t0 : 0, .act = f->act};
         for (int32_t i = 0; i < c->n_ple; i++)
             j->ids_state[i] = seq(f, t0)->buf[f->q->ple[i].ids_state];
         ATH_CHECK(ath_copy(d, ws->in, (const int32_t *)ids->data + t0, (size_t)n * sizeof(int32_t), ATH_STREAM_D2H));
         ATH_CHECK(ath_copy(d, ws->in + WS_TOKENS, (const int32_t *)f->pos.data + t0, sizeof(int32_t), ATH_STREAM_D2H));
         ATH_CHECK(ath_host_call(d, ATH_STREAM_D2H, ple_run, j));
-        for (int32_t i = 0; i < c->n_ple; i++)
+        for (int32_t i = 0; i < c->n_ple && !stay; i++)
             ATH_CHECK(ath_copy(d, (char *)f->ple_rows[i].data + (size_t)(t0 * D) * es, ws_rows(ws, i),
                                (size_t)(n * D) * es, ATH_STREAM_D2H));
     }
@@ -713,6 +733,7 @@ void ath_qwen4_ws_close(void *p)
         ath_event_destroy(ws->d, &ws->done);
         ath_pinned_free(ws->d, ws->in);
         ath_pinned_free(ws->d, ws->rows);
+        ath_dev_free(ws->d, ws->iota);
     }
     ath_arena_free(&ws->kept);
     memset(ws, 0, sizeof *ws);
@@ -736,6 +757,15 @@ ath_status ath_qwen4_ws_open(const ath_model *m, const ath_device *d, ath_arena 
     ws->in = in;
     if (st == ATH_OK)
         st = ath_pinned_alloc(d, (size_t)q->c.n_ple * WS_TOKENS * (size_t)q->c.ple_dim * sizeof(float), &ws->rows);
+    if (st == ATH_OK)
+        st = ath_dev_alloc(d, WS_TOKENS * sizeof(int32_t), &ws->iota);
+    if (st == ATH_OK) {
+        for (int32_t i = 0; i < WS_TOKENS; i++)
+            ws->in[i] = i;
+        st = ath_copy(d, ws->iota, ws->in, WS_TOKENS * sizeof(int32_t), ATH_STREAM_COMPUTE);
+        if (st == ATH_OK)
+            st = ath_stream_sync(d, ATH_STREAM_COMPUTE);
+    }
     if (st == ATH_OK)
         st = ath_event_create(d, &ws->ready, false);
     if (st == ATH_OK)
@@ -763,6 +793,13 @@ static ath_status ple(fwd *f, const ath_qwen4_ple *p, ath_tensor *X)
         ATH_CHECK(ath_stream_wait(f->dev, ATH_STREAM_COMPUTE, &ws->done));
         f->ple_pending = false;
         e = f->ple_rows[p - f->q->ple];
+        if (T <= WS_TOKENS) {
+            ath_tensor rows, at;
+            ATH_CHECK(ath_tensor_init(&rows, act, 2, (const int64_t[]){T, c->ple_dim},
+                                      ws_rows(ws, (int32_t)(p - f->q->ple)), ATH_TIER_PINNED));
+            ATH_CHECK(ath_tensor_init(&at, ATH_DTYPE_I32, 1, &T, ws->iota, ATH_TIER_VRAM));
+            ATH_CHECK(ath_embed(f->dev, &rows, &at, &e));
+        }
     } else {
         ATH_CHECK(ngram_rows(f, p, &e));
     }
@@ -850,14 +887,16 @@ static ath_status run(fwd *fp, const ath_batch *b, const ath_hooks *h, ath_arena
             f.pos = pos_host;
         }
     }
+    /* the embedding into every branch; then the n-gram rows' side stream: a
+     * recorded step runs what was queued before the fork without waiting for
+     * the runtime's thread that gathers them */
+    ATH_CHECK(tmp(&f, &e, f.act, 2, T, H, 0));
+    ATH_CHECK(ath_embed(f.dev, W(&f, q->embed), &ids, &e));
+    ATH_CHECK(tmp(&f, &X, f.act, 2, T, G * H, 0));
+    for (int64_t g = 0; g < G; g++)
+        ATH_CHECK(put_cols(&f, &e, g * H, &X));
     if (f.dev && c->n_ple > 0)
         ATH_CHECK(ple_queue(&f, &ids));
-    /* the embedding into every branch */
-    ATH_CHECK(ple_join(&f, tmp(&f, &e, f.act, 2, T, H, 0)));
-    ATH_CHECK(ple_join(&f, ath_embed(f.dev, W(&f, q->embed), &ids, &e)));
-    ATH_CHECK(ple_join(&f, tmp(&f, &X, f.act, 2, T, G * H, 0)));
-    for (int64_t g = 0; g < G; g++)
-        ATH_CHECK(ple_join(&f, put_cols(&f, &e, g * H, &X)));
 
     for (int32_t l = 0; l < c->n_layers; l++) {
         if (h && h->on_residual)

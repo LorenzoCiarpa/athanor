@@ -90,6 +90,7 @@ typedef struct {
     ath_tensor       rlogits;        /* device f32 [2, vocab]: the pass's rows            */
     ath_tensor       rdlogits;       /* device f32 [2, vocab]: the draft's rows           */
     ath_graph        g;
+    ath_moe_record   cpu;         /* g's chunks of experts that the caller serves (ops.h) */
     int32_t          g_pos;          /* n_past g was recorded at                          */
     int64_t          rsteps;         /* recorded-path steps run                           */
 } ath_spec;

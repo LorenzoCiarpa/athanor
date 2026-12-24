@@ -635,6 +635,31 @@ uint64_t   ath_moe_ws_streamed(const ath_moe_ws *ws);
 /* Passes of at least min_tokens tokens stream from now on (a ring made). */
 ath_status ath_moe_ws_stream_min(ath_moe_ws *ws, int64_t min_tokens);
 
+/* The CPU's share of a recorded step without the runtime's host calls
+ * (2026-12-24). A host call reaches the CPU through threads of the runtime
+ * and comes back through them; a step that is replayed can do without.
+ * Between ath_moe_record_begin and _end (around the recording) every chunk
+ * of experts records two things on the compute stream instead: a kernel that
+ * writes the choices, and x when an expert is away, to pinned memory and
+ * raises a count there (rings a bell), and the wait of the merge for the
+ * CPU's answer. *r then lists the step's chunks. After every launch of the
+ * recording the caller must call ath_moe_serve, which waits for each bell in
+ * turn, computes the chunk's experts on the calling thread and the pool, and
+ * answers; it returns when the last chunk is answered, before the step ends.
+ * One recorded step runs at a time per ws. Chunks of more than
+ * ATH_MOE_BELL_IDS choices, and steps of more than ATH_MOE_BELLS chunks,
+ * keep the host call. ws NULL (no MoE): nothing to do. ATH_ERR_DEVICE when
+ * a bell does not come in 10 seconds. */
+#define ATH_MOE_BELLS 256
+#define ATH_MOE_BELL_IDS 256
+typedef struct {
+    void   *first;   /* the step's chunks, kept by ws */
+    int32_t n;
+} ath_moe_record;
+void       ath_moe_record_begin(ath_moe_ws *ws);
+void       ath_moe_record_end(ath_moe_ws *ws, ath_moe_record *r);
+ath_status ath_moe_serve(ath_moe_ws *ws, const ath_moe_record *r);
+
 /* The routed experts of one layer on a GPU, wherever they are: y[t, c] for
  * every token and choice, the experts on the device computed there
  * (ath_moe_experts_gpu) while the others run on the CPU from their host
@@ -666,10 +691,12 @@ typedef struct {
     ath_moe_ws            *ws;
     ath_tensor             ids, y;
     const void *const     *tab;
+    int32_t                bell;   /* the bell that calls the CPU, or -1 */
+    bool                   side;   /* the device's experts are on ATH_STREAM_AUX */
     bool                   open;   /* _end has work to do */
 } ath_moe_pending;
 ath_status ath_moe_experts_begin(const ath_device *d, const ath_tensor *x, const ath_tensor *ids,
-                                 const ath_moe_experts *ex, ath_moe_ws *ws, ath_tensor *h, ath_tensor *y,
+                                 const ath_moe_experts *ex, ath_moe_ws *ws, bool side, ath_tensor *h, ath_tensor *y,
                                  ath_moe_pending *p);
 ath_status ath_moe_experts_end(const ath_device *d, ath_moe_pending *p);
 

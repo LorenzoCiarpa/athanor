@@ -314,7 +314,9 @@ ath_status ath_decoder_step(ath_decoder *dc, int32_t token, double u, int32_t *n
          * for the work the launch does. */
         dc->g_pos = s->n_past;
         ATH_CHECK(ath_graph_begin(&e->dev, ATH_STREAM_COMPUTE));
+        ath_moe_record_begin(e->exec.moe_ws);
         ath_status st = queue_step(dc);
+        ath_moe_record_end(e->exec.moe_ws, &dc->cpu);
         ath_status end = ath_graph_end(&e->dev, ATH_STREAM_COMPUTE, &dc->g);
         if (st != ATH_OK || end != ATH_OK) {
             ath_graph_destroy(&e->dev, &dc->g);
@@ -322,10 +324,12 @@ ath_status ath_decoder_step(ath_decoder *dc, int32_t token, double u, int32_t *n
             return st != ATH_OK ? st : end;
         }
         ATH_CHECK(ath_graph_launch(&e->dev, &dc->g, ATH_STREAM_COMPUTE));
+        ATH_CHECK(ath_moe_serve(e->exec.moe_ws, &dc->cpu));
     } else if (dc->g.exec) {
         /* a replay: the work of ath_model_forward without the call, so this
          * keeps the state's count as the call would */
         ATH_CHECK(ath_graph_launch(&e->dev, &dc->g, ATH_STREAM_COMPUTE));
+        ATH_CHECK(ath_moe_serve(e->exec.moe_ws, &dc->cpu));
         s->n_past++;
     } else {
         ATH_CHECK(queue_step(dc));    /* the first step, directly */
@@ -515,13 +519,16 @@ ath_status ath_seqdec_step(ath_seqdec *sd, const ath_seq *rows, int32_t n, const
     if (replay) {
         /* the work of the pass without the call: each count as the call would keep it */
         ATH_CHECK(ath_graph_launch(&e->dev, &sd->g, ATH_STREAM_COMPUTE));
+        ATH_CHECK(ath_moe_serve(e->exec.moe_ws, &sd->cpu));
         for (int32_t i = 0; i < n; i++)
             states[i]->n_past++;
     } else if (again) {
         /* the same rows a second time in a row: record them, then run the recording */
         ath_graph_destroy(&e->dev, &sd->g);
         ATH_CHECK(ath_graph_begin(&e->dev, ATH_STREAM_COMPUTE));
+        ath_moe_record_begin(e->exec.moe_ws);
         ath_status st = seq_queue(sd, rows, n, states);
+        ath_moe_record_end(e->exec.moe_ws, &sd->cpu);
         ath_status end = ath_graph_end(&e->dev, ATH_STREAM_COMPUTE, &sd->g);
         if (st != ATH_OK || end != ATH_OK) {
             ath_graph_destroy(&e->dev, &sd->g);
@@ -534,6 +541,7 @@ ath_status ath_seqdec_step(ath_seqdec *sd, const ath_seq *rows, int32_t n, const
         memcpy(sd->g_past, past, (size_t)n * sizeof *past);
         sd->records++;
         ATH_CHECK(ath_graph_launch(&e->dev, &sd->g, ATH_STREAM_COMPUTE));
+        ATH_CHECK(ath_moe_serve(e->exec.moe_ws, &sd->cpu));
     } else {
         ATH_CHECK(seq_queue(sd, rows, n, states));
     }

@@ -121,6 +121,7 @@ typedef struct {
                                       * presence penalty (ath_decoder_forget clears it) */
     ath_arena       scratch;         /* host working memory of the forward calls      */
     ath_graph       g;
+    ath_moe_record  cpu;          /* g's chunks of experts that the caller serves (ops.h) */
     int32_t         g_pos;           /* the position g was recorded at                */
     int64_t         steps;           /* steps run so far                              */
 } ath_decoder;
@@ -182,6 +183,7 @@ typedef struct {
                                     * sampler the device does not run      */
     ath_arena    scratch;
     ath_graph    g;
+    ath_moe_record cpu;     /* g's chunks of experts that the caller serves (ops.h) */
     /* the rows of g, and of the last step */
     int32_t      g_n, last_n;
     ath_seq      g_rows[ATH_SEQS_MAX], last_rows[ATH_SEQS_MAX];
