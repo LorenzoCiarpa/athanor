@@ -1,0 +1,962 @@
+[strata] Last time, Strata did not end normally (the window was closed hard, the power went off, or the computer ran out of memory). Your files are fine and this start goes on as usual. If it stops again while loading, close other programs and start again.
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] engine priority: nice +5 (this PC has built-in Radeon graphics that usually draw the desktop; STRATA_ENGINE_NICE=0 turns it off)
+[strata] still starting (20 s) - please wait ...
+[strata] still starting (40 s) - please wait ...
+[strata] NemoChonk-Nano-95B-A7B: reasoning effort is high for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:8099/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 65536 tokens)
+       open http://127.0.0.1:8099/ in a browser to chat; close this window to stop the model
+[strata] done: 4 tokens in 0 s (68.4 tok/s) (length, cancel=False), expert cache 28.2% hit [request d51101ca63e3, 2026-12-24 01:58:57]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,807 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,807 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,807 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,807 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,807 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,807 tokens, 10 s so far
+[strata] reading the prompt: 12,807 of 12,807 tokens, 11 s so far
+[strata] thinking: 42 of budget 24000 (max 32000) tokens, 41.9 tok/s, 12 s
+[strata] thinking: 93 of budget 24000 (max 32000) tokens, 45.8 tok/s, 13 s
+[strata] thinking: 137 of budget 24000 (max 32000) tokens, 44.9 tok/s, 14 s
+[strata] answering: 185 of max 32000 tokens, 45.1 tok/s, 15 s
+[strata] tool call complete: 238 of max 32000 tokens, 46.3 tok/s, 16 s
+[strata] done: 260 tokens in 17 s (47.1 tok/s) (stop, cancel=False), expert cache 54.1% hit [request cc748f39558a, 2026-12-24 01:59:14]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 3 of budget 24000 (max 32000) tokens, 12.0 tok/s, 1 s
+[strata] thinking: 49 of budget 24000 (max 32000) tokens, 43.0 tok/s, 2 s
+[strata] thinking: 85 of budget 24000 (max 32000) tokens, 39.5 tok/s, 3 s
+[strata] thinking: 134 of budget 24000 (max 32000) tokens, 42.5 tok/s, 4 s
+[strata] thinking: 185 of budget 24000 (max 32000) tokens, 44.4 tok/s, 5 s
+[strata] thinking: 239 of budget 24000 (max 32000) tokens, 46.2 tok/s, 6 s
+[strata] thinking: 299 of budget 24000 (max 32000) tokens, 48.3 tok/s, 7 s
+[strata] thinking: 346 of budget 24000 (max 32000) tokens, 48.0 tok/s, 8 s
+[strata] thinking: 400 of budget 24000 (max 32000) tokens, 48.7 tok/s, 9 s
+[strata] thinking: 456 of budget 24000 (max 32000) tokens, 49.3 tok/s, 10 s
+[strata] done: 480 tokens in 11 s (49.8 tok/s) (stop, cancel=False), expert cache 55.4% hit [request 976ae4e53b12, 2026-12-24 01:59:24]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 31 of budget 24000 (max 32000) tokens, 51.4 tok/s, 1 s
+[strata] thinking: 86 of budget 24000 (max 32000) tokens, 53.1 tok/s, 2 s
+[strata] done: 90 tokens in 2 s (52.3 tok/s) (stop, cancel=False), expert cache 55.9% hit [request 6dc34370eed8, 2026-12-24 01:59:26]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 42 of budget 24000 (max 32000) tokens, 45.2 tok/s, 1 s
+[strata] done: 88 tokens in 2 s (51.3 tok/s) (stop, cancel=False), expert cache 53.7% hit [request e35a8d72ad59, 2026-12-24 01:59:28]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 24 of budget 24000 (max 32000) tokens, 41.1 tok/s, 1 s
+[strata] answering: 76 of max 32000 tokens, 47.4 tok/s, 2 s
+[strata] done: 87 tokens in 2 s (48.1 tok/s) (stop, cancel=False), expert cache 59.0% hit [request ad8c1cb00f9c, 2026-12-24 01:59:30]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,811 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,811 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 12,811 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 12,811 tokens, 8 s so far
+[strata] reading the prompt: 10,240 of 12,811 tokens, 10 s so far
+[strata] reading the prompt: 12,288 of 12,811 tokens, 12 s so far
+[strata] reading the prompt: 12,811 of 12,811 tokens, 14 s so far
+[strata] thinking: 47 of budget 24000 (max 32000) tokens, 45.7 tok/s, 15 s
+[strata] thinking: 91 of budget 24000 (max 32000) tokens, 44.4 tok/s, 16 s
+[strata] thinking: 136 of budget 24000 (max 32000) tokens, 44.5 tok/s, 17 s
+[strata] done: 147 tokens in 17 s (44.7 tok/s) (stop, cancel=False), expert cache 55.2% hit [request 11a5a3799ae1, 2026-12-24 01:59:48]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 22 of budget 24000 (max 32000) tokens, 41.2 tok/s, 1 s
+[strata] thinking: 62 of budget 24000 (max 32000) tokens, 39.8 tok/s, 2 s
+[strata] thinking: 115 of budget 24000 (max 32000) tokens, 44.0 tok/s, 3 s
+[strata] done: 162 tokens in 4 s (46.0 tok/s) (stop, cancel=False), expert cache 50.3% hit [request c91ee6844a4e, 2026-12-24 01:59:52]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 20 of budget 24000 (max 32000) tokens, 59.6 tok/s, 1 s
+[strata] done: 47 tokens in 1 s (59.7 tok/s) (stop, cancel=False), expert cache 54.8% hit [request 83ed506f4f97, 2026-12-24 01:59:53]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 37 of budget 24000 (max 32000) tokens, 51.9 tok/s, 1 s
+[strata] answering: 81 of max 32000 tokens, 47.0 tok/s, 2 s
+[strata] done: 86 tokens in 2 s (48.5 tok/s) (stop, cancel=False), expert cache 55.0% hit [request 2da7ec36df5a, 2026-12-24 01:59:55]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,790 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,790 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,790 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,790 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,790 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,790 tokens, 10 s so far
+[strata] reading the prompt: 12,790 of 12,790 tokens, 11 s so far
+[strata] answering: 47 of max 32000 tokens, 46.7 tok/s, 12 s
+[strata] tool call complete: 103 of max 32000 tokens, 51.3 tok/s, 13 s
+[strata] done: 120 tokens in 13 s (52.2 tok/s) (stop, cancel=False), expert cache 53.5% hit [request d2faac02d897, 2026-12-24 02:00:09]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 14 of budget 24000 (max 32000) tokens, 31.4 tok/s, 1 s
+[strata] thinking: 58 of budget 24000 (max 32000) tokens, 39.7 tok/s, 2 s
+[strata] thinking: 103 of budget 24000 (max 32000) tokens, 41.8 tok/s, 3 s
+[strata] done: 136 tokens in 4 s (43.2 tok/s) (stop, cancel=False), expert cache 45.2% hit [request f229ee5c2c25, 2026-12-24 02:00:13]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] done: 25 tokens in 1 s (49.8 tok/s) (stop, cancel=False), expert cache 48.2% hit [request e80c4d396ac8, 2026-12-24 02:00:13]
+[strata] reasoning not remembered: the reply (110 chars) had no thinking
+[strata] reasoning not restored: the previous answer (110 chars) matches none of the last 11; nearest (151 chars) differs at char 33: sent 'test_calc.py", "description": "Run calcu', written '-I /tmp/athanor-conformance-claude-csv-s'
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] answering: 36 of max 32000 tokens, 37.3 tok/s, 1 s
+[strata] done: 62 tokens in 1 s (43.2 tok/s) (stop, cancel=False), expert cache 50.3% hit [request cb4a340523ff, 2026-12-24 02:00:15]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,855 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,855 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,855 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,855 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,855 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,855 tokens, 10 s so far
+[strata] reading the prompt: 12,855 of 12,855 tokens, 11 s so far
+[strata] thinking: 40 of budget 24000 (max 32000) tokens, 39.6 tok/s, 12 s
+[strata] thinking: 84 of budget 24000 (max 32000) tokens, 41.6 tok/s, 13 s
+[strata] thinking: 131 of budget 24000 (max 32000) tokens, 43.4 tok/s, 14 s
+[strata] thinking: 177 of budget 24000 (max 32000) tokens, 43.9 tok/s, 15 s
+[strata] done: 200 tokens in 16 s (44.4 tok/s) (stop, cancel=False), expert cache 54.3% hit [request 3019355d3717, 2026-12-24 02:00:31]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 33 of budget 24000 (max 32000) tokens, 35.1 tok/s, 1 s
+[strata] thinking: 77 of budget 24000 (max 32000) tokens, 39.7 tok/s, 2 s
+[strata] thinking: 116 of budget 24000 (max 32000) tokens, 39.2 tok/s, 3 s
+[strata] thinking: 164 of budget 24000 (max 32000) tokens, 41.3 tok/s, 4 s
+[strata] thinking: 215 of budget 24000 (max 32000) tokens, 42.8 tok/s, 5 s
+[strata] thinking: 273 of budget 24000 (max 32000) tokens, 45.2 tok/s, 6 s
+[strata] done: 286 tokens in 6 s (45.9 tok/s) (stop, cancel=False), expert cache 43.3% hit [request c199ea64fed7, 2026-12-24 02:00:37]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 40 of max 32000 tokens, 62.0 tok/s, 1 s
+[strata] done: 47 tokens in 1 s (59.1 tok/s) (stop, cancel=False), expert cache 53.8% hit [request d466b502997b, 2026-12-24 02:00:38]
+[strata] reasoning not remembered: the reply (151 chars) had no thinking
+[strata] reasoning not restored: the previous answer (151 chars) matches none of the last 14; nearest (151 chars) differs at char 33: sent '/tmp/athanor-conformance-claude-new-file', written '-I /tmp/athanor-conformance-claude-csv-s'
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 38 of budget 24000 (max 32000) tokens, 51.3 tok/s, 1 s
+[strata] thinking: 87 of budget 24000 (max 32000) tokens, 49.3 tok/s, 2 s
+[strata] thinking: 136 of budget 24000 (max 32000) tokens, 48.7 tok/s, 3 s
+[strata] answering: 188 of max 32000 tokens, 49.1 tok/s, 4 s
+[strata] done: 239 tokens in 5 s (50.3 tok/s) (stop, cancel=False), expert cache 54.1% hit [request e3985d3a842a, 2026-12-24 02:00:44]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,792 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,792 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,792 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,792 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,792 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,792 tokens, 10 s so far
+[strata] reading the prompt: 12,792 of 12,792 tokens, 11 s so far
+[strata] answering: 41 of max 32000 tokens, 41.0 tok/s, 12 s
+[strata] answering: 90 of max 32000 tokens, 44.3 tok/s, 13 s
+[strata] done: 111 tokens in 14 s (46.4 tok/s) (stop, cancel=False), expert cache 49.4% hit [request 26c6a220b15f, 2026-12-24 02:00:57]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 19 of budget 24000 (max 32000) tokens, 37.4 tok/s, 1 s
+[strata] tool call complete: 69 of max 32000 tokens, 45.0 tok/s, 2 s
+[strata] done: 131 tokens in 3 s (52.2 tok/s) (stop, cancel=False), expert cache 54.3% hit [request 0361b1a3e4c6, 2026-12-24 02:01:00]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 11 of budget 24000 (max 32000) tokens, 44.0 tok/s, 1 s
+[strata] tool call complete: 66 of max 32000 tokens, 53.3 tok/s, 2 s
+[strata] tool call complete: 130 of max 32000 tokens, 57.6 tok/s, 3 s
+[strata] done: 171 tokens in 4 s (59.4 tok/s) (stop, cancel=False), expert cache 53.3% hit [request 5984887f2e14, 2026-12-24 02:01:04]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 20 of budget 24000 (max 32000) tokens, 39.3 tok/s, 1 s
+[strata] thinking: 68 of budget 24000 (max 32000) tokens, 44.8 tok/s, 2 s
+[strata] done: 122 tokens in 3 s (51.1 tok/s) (stop, cancel=False), expert cache 54.8% hit [request 86d0915b5d5d, 2026-12-24 02:01:07]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 42 of budget 24000 (max 32000) tokens, 46.1 tok/s, 1 s
+[strata] answering: 97 of max 32000 tokens, 50.3 tok/s, 2 s
+[strata] done: 144 tokens in 3 s (52.5 tok/s) (stop, cancel=False), expert cache 54.8% hit [request 22c75911d2d3, 2026-12-24 02:01:10]
+[strata] /v1/responses: left out the hosted tools web_search (this server cannot run them)
+[strata] reading the prompt: 2,048 of 8,604 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,604 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 8,604 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 8,604 tokens, 7 s so far
+[strata] reading the prompt: 8,604 of 8,604 tokens, 8 s so far
+[strata] done: 41 tokens in 9 s (43.8 tok/s) (stop, cancel=False), expert cache 49.5% hit [request 1bb10dee41be, 2026-12-24 02:01:19]
+[strata] thinking: 4 of budget 42432 (max 56576) tokens, 16.0 tok/s, 1 s
+[strata] thinking: 37 of budget 42432 (max 56576) tokens, 30.2 tok/s, 2 s
+[strata] thinking: 78 of budget 42432 (max 56576) tokens, 34.7 tok/s, 3 s
+[strata] answering: 128 of max 56576 tokens, 38.8 tok/s, 4 s
+[strata] done: 159 tokens in 5 s (39.9 tok/s) (stop, cancel=False), expert cache 37.5% hit [request a8e73c72286c, 2026-12-24 02:01:23]
+[strata] thinking: 34 of budget 42304 (max 56405) tokens, 41.0 tok/s, 1 s
+[strata] thinking: 82 of budget 42304 (max 56405) tokens, 43.9 tok/s, 2 s
+[strata] done: 110 tokens in 3 s (46.1 tok/s) (stop, cancel=False), expert cache 38.0% hit [request 4f64b87737e4, 2026-12-24 02:01:26]
+[strata] thinking: 25 of budget 42190 (max 56253) tokens, 38.0 tok/s, 1 s
+[strata] thinking: 63 of budget 42190 (max 56253) tokens, 37.8 tok/s, 2 s
+[strata] thinking: 109 of budget 42190 (max 56253) tokens, 40.7 tok/s, 3 s
+[strata] thinking: 157 of budget 42190 (max 56253) tokens, 42.5 tok/s, 4 s
+[strata] thinking: 204 of budget 42190 (max 56253) tokens, 43.2 tok/s, 5 s
+[strata] thinking: 257 of budget 42190 (max 56253) tokens, 44.9 tok/s, 6 s
+[strata] answering: 297 of max 56253 tokens, 44.1 tok/s, 7 s
+[strata] done: 323 tokens in 8 s (45.1 tok/s) (stop, cancel=False), expert cache 54.1% hit [request 9b28e7f43d3c, 2026-12-24 02:01:34]
+[strata] answering: 27 of max 55839 tokens, 50.0 tok/s, 1 s
+[strata] answering: 79 of max 55839 tokens, 50.5 tok/s, 2 s
+[strata] done: 80 tokens in 2 s (51.2 tok/s) (stop, cancel=False), expert cache 51.4% hit [request d86948d84f0c, 2026-12-24 02:01:36]
+[strata] reasoning not remembered: the reply (265 chars) had no thinking
+[strata] reading the prompt: 2,048 of 8,605 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,605 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 8,605 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 8,605 tokens, 7 s so far
+[strata] reading the prompt: 8,605 of 8,605 tokens, 8 s so far
+[strata] thinking: 41 of budget 42693 (max 56923) tokens, 39.9 tok/s, 9 s
+[strata] thinking: 83 of budget 42693 (max 56923) tokens, 40.8 tok/s, 10 s
+[strata] thinking: 132 of budget 42693 (max 56923) tokens, 43.3 tok/s, 11 s
+[strata] answering: 181 of max 56923 tokens, 44.5 tok/s, 12 s
+[strata] done: 235 tokens in 13 s (46.6 tok/s) (stop, cancel=False), expert cache 52.4% hit [request 4493f3d54dc2, 2026-12-24 02:01:49]
+[strata] thinking: 23 of budget 42443 (max 56590) tokens, 49.9 tok/s, 1 s
+[strata] thinking: 70 of budget 42443 (max 56590) tokens, 47.9 tok/s, 2 s
+[strata] thinking: 118 of budget 42443 (max 56590) tokens, 47.8 tok/s, 3 s
+[strata] done: 158 tokens in 4 s (50.4 tok/s) (stop, cancel=False), expert cache 51.3% hit [request f062de78cbcf, 2026-12-24 02:01:53]
+[strata] thinking: 35 of budget 42294 (max 56392) tokens, 47.4 tok/s, 1 s
+[strata] thinking: 91 of budget 42294 (max 56392) tokens, 52.3 tok/s, 2 s
+[strata] done: 126 tokens in 3 s (54.6 tok/s) (stop, cancel=False), expert cache 62.5% hit [request 4d083c53709d, 2026-12-24 02:01:55]
+[strata] reading the prompt: 2,048 of 8,590 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,590 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 8,590 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 8,590 tokens, 7 s so far
+[strata] thinking: 2 of budget 42704 (max 56938) tokens, 8.0 tok/s, 8 s
+[strata] answering: 47 of max 56938 tokens, 44.0 tok/s, 9 s
+[strata] answering: 92 of max 56938 tokens, 43.8 tok/s, 10 s
+[strata] answering: 157 of max 56938 tokens, 50.0 tok/s, 11 s
+[strata] done: 181 tokens in 11 s (50.4 tok/s) (stop, cancel=False), expert cache 55.6% hit [request b8a7019437fb, 2026-12-24 02:02:07]
+[strata] thinking: 11 of budget 42451 (max 56601) tokens, 31.7 tok/s, 1 s
+[strata] thinking: 53 of budget 42451 (max 56601) tokens, 39.2 tok/s, 2 s
+[strata] thinking: 101 of budget 42451 (max 56601) tokens, 42.9 tok/s, 3 s
+[strata] thinking: 154 of budget 42451 (max 56601) tokens, 45.7 tok/s, 4 s
+[strata] done: 164 tokens in 4 s (45.7 tok/s) (stop, cancel=False), expert cache 55.1% hit [request 1692c5a2a70e, 2026-12-24 02:02:11]
+[strata] thinking: 8 of budget 42236 (max 56314) tokens, 32.0 tok/s, 1 s
+[strata] answering: 57 of max 56314 tokens, 47.6 tok/s, 2 s
+[strata] answering: 119 of max 56314 tokens, 53.9 tok/s, 3 s
+[strata] done: 121 tokens in 3 s (54.8 tok/s) (stop, cancel=False), expert cache 51.6% hit [request 6ec51183f639, 2026-12-24 02:02:14]
+[strata] thinking: 16 of budget 42041 (max 56054) tokens, 50.0 tok/s, 1 s
+[strata] thinking: 62 of budget 42041 (max 56054) tokens, 46.8 tok/s, 2 s
+[strata] thinking: 113 of budget 42041 (max 56054) tokens, 48.4 tok/s, 3 s
+[strata] thinking: 161 of budget 42041 (max 56054) tokens, 48.1 tok/s, 4 s
+[strata] thinking: 220 of budget 42041 (max 56054) tokens, 50.4 tok/s, 5 s
+[strata] thinking: 272 of budget 42041 (max 56054) tokens, 50.5 tok/s, 6 s
+[strata] thinking: 326 of budget 42041 (max 56054) tokens, 51.1 tok/s, 7 s
+[strata] thinking: 386 of budget 42041 (max 56054) tokens, 51.9 tok/s, 8 s
+[strata] done: 423 tokens in 9 s (52.7 tok/s) (stop, cancel=False), expert cache 66.0% hit [request 44d6c1c675a2, 2026-12-24 02:02:23]
+[strata] thinking: 13 of budget 41423 (max 55230) tokens, 51.5 tok/s, 1 s
+[strata] thinking: 66 of budget 41423 (max 55230) tokens, 51.3 tok/s, 2 s
+[strata] thinking: 137 of budget 41423 (max 55230) tokens, 58.6 tok/s, 3 s
+[strata] done: 177 tokens in 4 s (61.6 tok/s) (stop, cancel=False), expert cache 64.8% hit [request f1ac524bac9b, 2026-12-24 02:02:27]
+[strata] thinking: 14 of budget 41201 (max 54934) tokens, 41.0 tok/s, 1 s
+[strata] thinking: 58 of budget 41201 (max 54934) tokens, 42.8 tok/s, 2 s
+[strata] thinking: 110 of budget 41201 (max 54934) tokens, 45.9 tok/s, 3 s
+[strata] thinking: 160 of budget 41201 (max 54934) tokens, 46.9 tok/s, 4 s
+[strata] thinking: 218 of budget 41201 (max 54934) tokens, 49.2 tok/s, 5 s
+[strata] thinking: 283 of budget 41201 (max 54934) tokens, 52.1 tok/s, 6 s
+[strata] done: 286 tokens in 6 s (52.2 tok/s) (stop, cancel=False), expert cache 58.8% hit [request c36f35fa8321, 2026-12-24 02:02:33]
+[strata] thinking: 10 of budget 40899 (max 54532) tokens, 39.7 tok/s, 1 s
+[strata] thinking: 56 of budget 40899 (max 54532) tokens, 44.6 tok/s, 2 s
+[strata] answering: 117 of max 54532 tokens, 51.6 tok/s, 3 s
+[strata] done: 127 tokens in 3 s (51.9 tok/s) (stop, cancel=False), expert cache 55.9% hit [request 7b5956162cb9, 2026-12-24 02:02:36]
+[strata] reading the prompt: 2,048 of 8,640 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,640 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,640 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,640 tokens, 8 s so far
+[strata] reading the prompt: 8,640 of 8,640 tokens, 10 s so far
+[strata] thinking: 44 of budget 42666 (max 56888) tokens, 43.8 tok/s, 11 s
+[strata] thinking: 85 of budget 42666 (max 56888) tokens, 42.4 tok/s, 12 s
+[strata] thinking: 126 of budget 42666 (max 56888) tokens, 41.9 tok/s, 13 s
+[strata] thinking: 178 of budget 42666 (max 56888) tokens, 44.1 tok/s, 14 s
+[strata] answering: 222 of max 56888 tokens, 43.9 tok/s, 15 s
+[strata] answering: 275 of max 56888 tokens, 45.2 tok/s, 16 s
+[strata] answering: 322 of max 56888 tokens, 45.4 tok/s, 17 s
+[strata] answering: 377 of max 56888 tokens, 46.5 tok/s, 18 s
+[strata] answering: 437 of max 56888 tokens, 47.9 tok/s, 19 s
+[strata] done: 459 tokens in 19 s (48.3 tok/s) (stop, cancel=False), expert cache 45.7% hit [request bb5cd7f60f4c, 2026-12-24 02:02:56]
+[strata] thinking: 12 of budget 42252 (max 56336) tokens, 33.9 tok/s, 1 s
+[strata] thinking: 59 of budget 42252 (max 56336) tokens, 43.5 tok/s, 2 s
+[strata] thinking: 110 of budget 42252 (max 56336) tokens, 46.5 tok/s, 3 s
+[strata] thinking: 160 of budget 42252 (max 56336) tokens, 47.5 tok/s, 4 s
+[strata] thinking: 211 of budget 42252 (max 56336) tokens, 48.3 tok/s, 5 s
+[strata] thinking: 258 of budget 42252 (max 56336) tokens, 47.9 tok/s, 6 s
+[strata] thinking: 308 of budget 42252 (max 56336) tokens, 48.2 tok/s, 7 s
+[strata] done: 368 tokens in 8 s (49.9 tok/s) (stop, cancel=False), expert cache 63.7% hit [request d8c6072ef9fa, 2026-12-24 02:03:04]
+[strata] thinking: 26 of budget 41949 (max 55931) tokens, 43.8 tok/s, 1 s
+[strata] answering: 80 of max 55931 tokens, 49.2 tok/s, 2 s
+[strata] answering: 136 of max 55931 tokens, 50.9 tok/s, 3 s
+[strata] answering: 198 of max 55931 tokens, 53.7 tok/s, 4 s
+[strata] answering: 264 of max 55931 tokens, 56.1 tok/s, 5 s
+[strata] done: 270 tokens in 5 s (56.3 tok/s) (stop, cancel=False), expert cache 55.8% hit [request 411cb3880d68, 2026-12-24 02:03:10]
+[strata] thinking: 25 of budget 41690 (max 55586) tokens, 43.0 tok/s, 1 s
+[strata] thinking: 69 of budget 41690 (max 55586) tokens, 43.6 tok/s, 2 s
+[strata] thinking: 114 of budget 41690 (max 55586) tokens, 43.2 tok/s, 3 s
+[strata] answering: 164 of max 55586 tokens, 44.7 tok/s, 4 s
+[strata] answering: 221 of max 55586 tokens, 47.1 tok/s, 5 s
+[strata] done: 229 tokens in 5 s (48.1 tok/s) (stop, cancel=False), expert cache 54.3% hit [request 1884fb1587da, 2026-12-24 02:03:15]
+[strata] reading the prompt: 2,048 of 8,573 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,573 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 8,573 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 8,573 tokens, 7 s so far
+[strata] thinking: 2 of budget 42717 (max 56955) tokens, 8.0 tok/s, 8 s
+[strata] thinking: 44 of budget 42717 (max 56955) tokens, 41.6 tok/s, 9 s
+[strata] answering: 89 of max 56955 tokens, 42.8 tok/s, 10 s
+[strata] answering: 146 of max 56955 tokens, 47.4 tok/s, 11 s
+[strata] done: 173 tokens in 11 s (47.4 tok/s) (stop, cancel=False), expert cache 51.3% hit [request cfe592903dd0, 2026-12-24 02:03:27]
+[strata] thinking: 25 of budget 42547 (max 56729) tokens, 40.0 tok/s, 1 s
+[strata] thinking: 85 of budget 42547 (max 56729) tokens, 51.9 tok/s, 2 s
+[strata] thinking: 151 of budget 42547 (max 56729) tokens, 57.2 tok/s, 3 s
+[strata] done: 166 tokens in 3 s (57.4 tok/s) (stop, cancel=False), expert cache 56.9% hit [request e89941856b2d, 2026-12-24 02:03:30]
+[strata] reading the prompt: 9,703 of 9,703 tokens, 1 s so far
+[strata] thinking: 40 of budget 41869 (max 55825) tokens, 39.9 tok/s, 2 s
+[strata] thinking: 91 of budget 41869 (max 55825) tokens, 44.9 tok/s, 3 s
+[strata] thinking: 144 of budget 41869 (max 55825) tokens, 47.5 tok/s, 4 s
+[strata] thinking: 198 of budget 41869 (max 55825) tokens, 49.0 tok/s, 5 s
+[strata] done: 209 tokens in 5 s (49.8 tok/s) (stop, cancel=False), expert cache 56.6% hit [request 496d69a56145, 2026-12-24 02:03:35]
+[strata] thinking: 11 of budget 41505 (max 55339) tokens, 44.0 tok/s, 1 s
+[strata] answering: 53 of max 55339 tokens, 43.0 tok/s, 2 s
+[strata] answering: 113 of max 55339 tokens, 50.3 tok/s, 3 s
+[strata] answering: 180 of max 55339 tokens, 54.9 tok/s, 4 s
+[strata] answering: 247 of max 55339 tokens, 57.2 tok/s, 5 s
+[strata] done: 295 tokens in 6 s (58.8 tok/s) (stop, cancel=False), expert cache 56.1% hit [request 72636351d73a, 2026-12-24 02:03:41]
+[strata] thinking: 17 of budget 41142 (max 54855) tokens, 39.7 tok/s, 1 s
+[strata] thinking: 68 of budget 41142 (max 54855) tokens, 46.8 tok/s, 2 s
+[strata] thinking: 120 of budget 41142 (max 54855) tokens, 48.9 tok/s, 3 s
+[strata] thinking: 179 of budget 41142 (max 54855) tokens, 51.5 tok/s, 4 s
+[strata] thinking: 235 of budget 41142 (max 54855) tokens, 52.1 tok/s, 5 s
+[strata] thinking: 286 of budget 41142 (max 54855) tokens, 51.8 tok/s, 6 s
+[strata] thinking: 337 of budget 41142 (max 54855) tokens, 51.5 tok/s, 7 s
+[strata] thinking: 390 of budget 41142 (max 54855) tokens, 51.5 tok/s, 8 s
+[strata] thinking: 443 of budget 41142 (max 54855) tokens, 51.7 tok/s, 9 s
+[strata] done: 474 tokens in 10 s (52.2 tok/s) (stop, cancel=False), expert cache 65.5% hit [request d41529e57da7, 2026-12-24 02:03:51]
+[strata] thinking: 12 of budget 40506 (max 54008) tokens, 46.0 tok/s, 1 s
+[strata] thinking: 58 of budget 40506 (max 54008) tokens, 45.0 tok/s, 2 s
+[strata] thinking: 109 of budget 40506 (max 54008) tokens, 47.5 tok/s, 3 s
+[strata] thinking: 161 of budget 40506 (max 54008) tokens, 48.6 tok/s, 4 s
+[strata] thinking: 210 of budget 40506 (max 54008) tokens, 48.5 tok/s, 5 s
+[strata] thinking: 264 of budget 40506 (max 54008) tokens, 49.2 tok/s, 6 s
+[strata] thinking: 325 of budget 40506 (max 54008) tokens, 50.7 tok/s, 7 s
+[strata] thinking: 399 of budget 40506 (max 54008) tokens, 53.6 tok/s, 8 s
+[strata] thinking: 471 of budget 40506 (max 54008) tokens, 55.7 tok/s, 9 s
+[strata] done: 511 tokens in 10 s (56.1 tok/s) (stop, cancel=False), expert cache 61.6% hit [request c1e8b926ef7c, 2026-12-24 02:04:01]
+[strata] answering: 23 of max 53326 tokens, 50.5 tok/s, 1 s
+[strata] done: 77 tokens in 2 s (62.0 tok/s) (stop, cancel=False), expert cache 58.7% hit [request 36bf214788d1, 2026-12-24 02:04:03]
+[strata] thinking: 33 of budget 39909 (max 53211) tokens, 45.1 tok/s, 1 s
+[strata] thinking: 89 of budget 39909 (max 53211) tokens, 50.4 tok/s, 2 s
+[strata] thinking: 142 of budget 39909 (max 53211) tokens, 50.6 tok/s, 3 s
+[strata] thinking: 190 of budget 39909 (max 53211) tokens, 49.7 tok/s, 4 s
+[strata] thinking: 249 of budget 39909 (max 53211) tokens, 51.2 tok/s, 5 s
+[strata] thinking: 305 of budget 39909 (max 53211) tokens, 51.8 tok/s, 6 s
+[strata] done: 344 tokens in 7 s (52.4 tok/s) (stop, cancel=False), expert cache 61.5% hit [request e20ea72fe455, 2026-12-24 02:04:10]
+[strata] thinking: 8 of budget 39343 (max 52457) tokens, 32.0 tok/s, 1 s
+[strata] thinking: 57 of budget 39343 (max 52457) tokens, 48.2 tok/s, 2 s
+[strata] thinking: 108 of budget 39343 (max 52457) tokens, 49.3 tok/s, 3 s
+[strata] thinking: 165 of budget 39343 (max 52457) tokens, 51.6 tok/s, 4 s
+[strata] done: 181 tokens in 4 s (52.6 tok/s) (stop, cancel=False), expert cache 60.9% hit [request 3756348b9181, 2026-12-24 02:04:14]
+[strata] thinking: 37 of budget 39168 (max 52224) tokens, 56.6 tok/s, 1 s
+[strata] thinking: 85 of budget 39168 (max 52224) tokens, 51.3 tok/s, 2 s
+[strata] thinking: 133 of budget 39168 (max 52224) tokens, 49.5 tok/s, 3 s
+[strata] thinking: 188 of budget 39168 (max 52224) tokens, 50.4 tok/s, 4 s
+[strata] thinking: 241 of budget 39168 (max 52224) tokens, 50.7 tok/s, 5 s
+[strata] thinking: 306 of budget 39168 (max 52224) tokens, 53.1 tok/s, 6 s
+[strata] done: 311 tokens in 6 s (53.1 tok/s) (stop, cancel=False), expert cache 61.6% hit [request 30219d10ec61, 2026-12-24 02:04:20]
+[strata] thinking: 31 of budget 38897 (max 51862) tokens, 45.0 tok/s, 1 s
+[strata] thinking: 90 of budget 38897 (max 51862) tokens, 52.6 tok/s, 2 s
+[strata] answering: 152 of max 51862 tokens, 55.7 tok/s, 3 s
+[strata] done: 185 tokens in 4 s (57.3 tok/s) (stop, cancel=False), expert cache 57.1% hit [request 0fa5fc00f570, 2026-12-24 02:04:24]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,806 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,806 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,806 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,806 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,806 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,806 tokens, 10 s so far
+[strata] reading the prompt: 12,806 of 12,806 tokens, 11 s so far
+[strata] thinking: 46 of budget 24000 (max 32000) tokens, 45.3 tok/s, 12 s
+[strata] thinking: 91 of budget 24000 (max 32000) tokens, 44.9 tok/s, 13 s
+[strata] answering: 143 of max 32000 tokens, 46.5 tok/s, 14 s
+[strata] tool call complete: 189 of max 32000 tokens, 46.3 tok/s, 15 s
+[strata] done: 190 tokens in 15 s (46.5 tok/s) (stop, cancel=False), expert cache 53.8% hit [request 3f227d6a1f8e, 2026-12-24 02:04:39]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 18 of budget 24000 (max 32000) tokens, 53.6 tok/s, 1 s
+[strata] done: 37 tokens in 1 s (57.7 tok/s) (stop, cancel=False), expert cache 51.4% hit [request 6a3706077a1d, 2026-12-24 02:04:41]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 14 of budget 24000 (max 32000) tokens, 31.4 tok/s, 1 s
+[strata] thinking: 60 of budget 24000 (max 32000) tokens, 40.5 tok/s, 2 s
+[strata] thinking: 111 of budget 24000 (max 32000) tokens, 43.8 tok/s, 3 s
+[strata] thinking: 154 of budget 24000 (max 32000) tokens, 43.1 tok/s, 4 s
+[strata] thinking: 195 of budget 24000 (max 32000) tokens, 42.6 tok/s, 5 s
+[strata] thinking: 243 of budget 24000 (max 32000) tokens, 43.5 tok/s, 6 s
+[strata] thinking: 291 of budget 24000 (max 32000) tokens, 44.0 tok/s, 7 s
+[strata] thinking: 342 of budget 24000 (max 32000) tokens, 44.8 tok/s, 8 s
+[strata] thinking: 393 of budget 24000 (max 32000) tokens, 45.5 tok/s, 9 s
+[strata] thinking: 442 of budget 24000 (max 32000) tokens, 45.7 tok/s, 10 s
+[strata] thinking: 498 of budget 24000 (max 32000) tokens, 46.5 tok/s, 11 s
+[strata] thinking: 546 of budget 24000 (max 32000) tokens, 46.6 tok/s, 12 s
+[strata] thinking: 598 of budget 24000 (max 32000) tokens, 47.0 tok/s, 13 s
+[strata] answering: 650 of max 32000 tokens, 47.2 tok/s, 14 s
+[strata] answering: 695 of max 32000 tokens, 46.9 tok/s, 15 s
+[strata] answering: 749 of max 32000 tokens, 47.2 tok/s, 16 s
+[strata] done: 795 tokens in 17 s (47.9 tok/s) (stop, cancel=False), expert cache 56.5% hit [request 93ffadeffae2, 2026-12-24 02:04:58]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 41 of budget 24000 (max 32000) tokens, 62.9 tok/s, 1 s
+[strata] done: 51 tokens in 1 s (59.5 tok/s) (stop, cancel=False), expert cache 54.0% hit [request 5b7b6553030d, 2026-12-24 02:04:59]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] done: 45 tokens in 1 s (66.8 tok/s) (stop, cancel=False), expert cache 63.0% hit [request ee80b5d1d0dc, 2026-12-24 02:05:00]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 37 of budget 24000 (max 32000) tokens, 50.0 tok/s, 1 s
+[strata] done: 77 tokens in 2 s (52.1 tok/s) (stop, cancel=False), expert cache 59.7% hit [request b28ab9259e2b, 2026-12-24 02:05:02]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,811 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,811 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,811 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,811 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,811 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,811 tokens, 10 s so far
+[strata] reading the prompt: 12,811 of 12,811 tokens, 11 s so far
+[strata] thinking: 44 of budget 24000 (max 32000) tokens, 43.0 tok/s, 12 s
+[strata] thinking: 91 of budget 24000 (max 32000) tokens, 44.0 tok/s, 13 s
+[strata] thinking: 137 of budget 24000 (max 32000) tokens, 44.0 tok/s, 14 s
+[strata] tool call complete: 186 of max 32000 tokens, 45.2 tok/s, 15 s
+[strata] done: 219 tokens in 16 s (46.3 tok/s) (stop, cancel=False), expert cache 52.3% hit [request 6adcb916b87a, 2026-12-24 02:05:18]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 19 of budget 24000 (max 32000) tokens, 34.5 tok/s, 1 s
+[strata] thinking: 59 of budget 24000 (max 32000) tokens, 37.6 tok/s, 2 s
+[strata] thinking: 105 of budget 24000 (max 32000) tokens, 40.4 tok/s, 3 s
+[strata] done: 123 tokens in 3 s (42.0 tok/s) (stop, cancel=False), expert cache 50.2% hit [request 16c9b045e6c6, 2026-12-24 02:05:21]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 23 of budget 24000 (max 32000) tokens, 60.9 tok/s, 1 s
+[strata] done: 50 tokens in 1 s (61.8 tok/s) (stop, cancel=False), expert cache 53.7% hit [request acc7c08946af, 2026-12-24 02:05:23]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 32 of budget 24000 (max 32000) tokens, 46.3 tok/s, 1 s
+[strata] done: 62 tokens in 2 s (50.8 tok/s) (stop, cancel=False), expert cache 59.0% hit [request 0445a590eb25, 2026-12-24 02:05:24]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,793 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,793 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,793 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,793 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,793 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,793 tokens, 10 s so far
+[strata] reading the prompt: 12,793 of 12,793 tokens, 11 s so far
+[strata] thinking: 47 of budget 24000 (max 32000) tokens, 46.4 tok/s, 12 s
+[strata] answering: 95 of max 32000 tokens, 45.9 tok/s, 13 s
+[strata] done: 145 tokens in 14 s (48.8 tok/s) (stop, cancel=False), expert cache 54.2% hit [request 45d484fa9b7b, 2026-12-24 02:05:39]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 15 of budget 24000 (max 32000) tokens, 34.0 tok/s, 1 s
+[strata] thinking: 61 of budget 24000 (max 32000) tokens, 41.9 tok/s, 2 s
+[strata] thinking: 110 of budget 24000 (max 32000) tokens, 44.6 tok/s, 3 s
+[strata] done: 136 tokens in 4 s (44.7 tok/s) (stop, cancel=False), expert cache 60.0% hit [request 9afdfc65451f, 2026-12-24 02:05:42]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 27 of budget 24000 (max 32000) tokens, 53.4 tok/s, 1 s
+[strata] done: 83 tokens in 2 s (58.5 tok/s) (stop, cancel=False), expert cache 49.9% hit [request dca41f452885, 2026-12-24 02:05:44]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] done: 31 tokens in 1 s (58.6 tok/s) (stop, cancel=False), expert cache 59.0% hit [request fb2231d55424, 2026-12-24 02:05:45]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 38 of budget 24000 (max 32000) tokens, 39.1 tok/s, 1 s
+[strata] answering: 93 of max 32000 tokens, 46.7 tok/s, 2 s
+[strata] done: 102 tokens in 2 s (48.0 tok/s) (stop, cancel=False), expert cache 54.8% hit [request c39c6aace290, 2026-12-24 02:05:47]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,852 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,852 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,852 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,852 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,852 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,852 tokens, 10 s so far
+[strata] reading the prompt: 12,852 of 12,852 tokens, 11 s so far
+[strata] thinking: 41 of budget 24000 (max 32000) tokens, 39.9 tok/s, 12 s
+[strata] thinking: 83 of budget 24000 (max 32000) tokens, 40.2 tok/s, 13 s
+[strata] thinking: 126 of budget 24000 (max 32000) tokens, 40.6 tok/s, 14 s
+[strata] thinking: 168 of budget 24000 (max 32000) tokens, 40.7 tok/s, 15 s
+[strata] thinking: 213 of budget 24000 (max 32000) tokens, 41.4 tok/s, 16 s
+[strata] done: 259 tokens in 17 s (42.4 tok/s) (stop, cancel=False), expert cache 46.5% hit [request f6a98e38ea68, 2026-12-24 02:06:05]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 38 of budget 24000 (max 32000) tokens, 39.8 tok/s, 1 s
+[strata] thinking: 88 of budget 24000 (max 32000) tokens, 45.0 tok/s, 2 s
+[strata] thinking: 126 of budget 24000 (max 32000) tokens, 42.5 tok/s, 3 s
+[strata] thinking: 175 of budget 24000 (max 32000) tokens, 43.8 tok/s, 4 s
+[strata] thinking: 221 of budget 24000 (max 32000) tokens, 44.2 tok/s, 5 s
+[strata] thinking: 275 of budget 24000 (max 32000) tokens, 45.8 tok/s, 6 s
+[strata] done: 324 tokens in 7 s (47.9 tok/s) (stop, cancel=False), expert cache 44.8% hit [request 64ecab92b444, 2026-12-24 02:06:12]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 38 of max 32000 tokens, 60.2 tok/s, 1 s
+[strata] done: 46 tokens in 1 s (55.8 tok/s) (stop, cancel=False), expert cache 55.5% hit [request 957cbc1a1276, 2026-12-24 02:06:13]
+[strata] reasoning not remembered: the reply (151 chars) had no thinking
+[strata] reasoning not restored: the previous answer (151 chars) matches none of the last 66; nearest (151 chars) differs at char 33: sent '/tmp/athanor-conformance-claude-new-file', written '-I /tmp/athanor-conformance-claude-csv-s'
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 39 of budget 24000 (max 32000) tokens, 50.5 tok/s, 1 s
+[strata] thinking: 89 of budget 24000 (max 32000) tokens, 49.1 tok/s, 2 s
+[strata] answering: 152 of max 32000 tokens, 53.4 tok/s, 3 s
+[strata] done: 179 tokens in 4 s (53.9 tok/s) (stop, cancel=False), expert cache 56.6% hit [request b026644985f2, 2026-12-24 02:06:17]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,791 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,791 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 12,791 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 12,791 tokens, 8 s so far
+[strata] reading the prompt: 10,240 of 12,791 tokens, 10 s so far
+[strata] reading the prompt: 12,288 of 12,791 tokens, 12 s so far
+[strata] reading the prompt: 12,791 of 12,791 tokens, 14 s so far
+[strata] thinking: 38 of budget 24000 (max 32000) tokens, 38.1 tok/s, 15 s
+[strata] thinking: 87 of budget 24000 (max 32000) tokens, 43.1 tok/s, 16 s
+[strata] thinking: 136 of budget 24000 (max 32000) tokens, 44.9 tok/s, 17 s
+[strata] answering: 182 of max 32000 tokens, 45.1 tok/s, 18 s
+[strata] done: 214 tokens in 18 s (46.1 tok/s) (stop, cancel=False), expert cache 53.9% hit [request 44378ac2160e, 2026-12-24 02:06:35]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 15 of budget 24000 (max 32000) tokens, 47.5 tok/s, 1 s
+[strata] tool call complete: 73 of max 32000 tokens, 54.8 tok/s, 2 s
+[strata] done: 94 tokens in 2 s (57.1 tok/s) (stop, cancel=False), expert cache 53.0% hit [request f97e05ad545d, 2026-12-24 02:06:38]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 2 of budget 24000 (max 32000) tokens, 8.0 tok/s, 1 s
+[strata] thinking: 45 of budget 24000 (max 32000) tokens, 40.8 tok/s, 2 s
+[strata] tool call complete: 105 of max 32000 tokens, 49.3 tok/s, 3 s
+[strata] tool call complete: 171 of max 32000 tokens, 54.6 tok/s, 4 s
+[strata] done: 187 tokens in 4 s (56.0 tok/s) (stop, cancel=False), expert cache 53.8% hit [request 1a5e327cfe7e, 2026-12-24 02:06:42]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 14 of budget 24000 (max 32000) tokens, 40.2 tok/s, 1 s
+[strata] thinking: 60 of budget 24000 (max 32000) tokens, 44.0 tok/s, 2 s
+[strata] thinking: 112 of budget 24000 (max 32000) tokens, 47.2 tok/s, 3 s
+[strata] thinking: 165 of budget 24000 (max 32000) tokens, 48.6 tok/s, 4 s
+[strata] thinking: 214 of budget 24000 (max 32000) tokens, 48.1 tok/s, 5 s
+[strata] tool call complete: 278 of max 32000 tokens, 50.7 tok/s, 6 s
+[strata] done: 295 tokens in 6 s (51.1 tok/s) (stop, cancel=False), expert cache 60.1% hit [request adc0e03c5ee0, 2026-12-24 02:06:48]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 38 of budget 24000 (max 32000) tokens, 40.7 tok/s, 1 s
+[strata] answering: 88 of max 32000 tokens, 44.4 tok/s, 2 s
+[strata] done: 133 tokens in 3 s (46.9 tok/s) (stop, cancel=False), expert cache 54.1% hit [request 98697da84fd9, 2026-12-24 02:06:51]
+[strata] reading the prompt: 2,048 of 8,596 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,596 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 8,596 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 8,596 tokens, 7 s so far
+[strata] reading the prompt: 8,596 of 8,596 tokens, 8 s so far
+[strata] done: 40 tokens in 9 s (46.0 tok/s) (stop, cancel=False), expert cache 47.0% hit [request d068db1609ca, 2026-12-24 02:07:00]
+[strata] thinking: 4 of budget 42438 (max 56584) tokens, 16.0 tok/s, 1 s
+[strata] thinking: 37 of budget 42438 (max 56584) tokens, 30.3 tok/s, 2 s
+[strata] thinking: 82 of budget 42438 (max 56584) tokens, 36.1 tok/s, 3 s
+[strata] answering: 124 of max 56584 tokens, 37.8 tok/s, 4 s
+[strata] answering: 172 of max 56584 tokens, 40.0 tok/s, 5 s
+[strata] done: 212 tokens in 6 s (41.8 tok/s) (stop, cancel=False), expert cache 35.7% hit [request a336f85e0d7c, 2026-12-24 02:07:06]
+[strata] answering: 20 of max 56330 tokens, 38.2 tok/s, 1 s
+[strata] done: 59 tokens in 2 s (49.0 tok/s) (stop, cancel=False), expert cache 47.1% hit [request 9ffd28d0b609, 2026-12-24 02:07:08]
+[strata] answering: 30 of max 56229 tokens, 52.0 tok/s, 1 s
+[strata] done: 66 tokens in 2 s (51.4 tok/s) (stop, cancel=False), expert cache 47.6% hit [request df8427beea58, 2026-12-24 02:07:09]
+[strata] reasoning not remembered: the reply (222 chars) had no thinking
+[strata] reading the prompt: 2,048 of 8,597 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,597 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,597 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,597 tokens, 8 s so far
+[strata] reading the prompt: 8,597 of 8,597 tokens, 10 s so far
+[strata] thinking: 49 of budget 42699 (max 56931) tokens, 47.3 tok/s, 11 s
+[strata] thinking: 95 of budget 42699 (max 56931) tokens, 46.3 tok/s, 12 s
+[strata] answering: 151 of max 56931 tokens, 48.6 tok/s, 13 s
+[strata] answering: 199 of max 56931 tokens, 48.3 tok/s, 14 s
+[strata] done: 225 tokens in 14 s (48.3 tok/s) (stop, cancel=False), expert cache 52.4% hit [request 6f091d0b4bf6, 2026-12-24 02:07:24]
+[strata] thinking: 8 of budget 42456 (max 56607) tokens, 32.0 tok/s, 1 s
+[strata] thinking: 48 of budget 42456 (max 56607) tokens, 39.5 tok/s, 2 s
+[strata] thinking: 98 of budget 42456 (max 56607) tokens, 43.6 tok/s, 3 s
+[strata] thinking: 147 of budget 42456 (max 56607) tokens, 44.6 tok/s, 4 s
+[strata] done: 187 tokens in 5 s (46.8 tok/s) (stop, cancel=False), expert cache 55.8% hit [request 30dfa8ef56b9, 2026-12-24 02:07:29]
+[strata] thinking: 5 of budget 42216 (max 56287) tokens, 20.0 tok/s, 1 s
+[strata] thinking: 70 of budget 42216 (max 56287) tokens, 61.0 tok/s, 2 s
+[strata] done: 80 tokens in 2 s (62.7 tok/s) (stop, cancel=False), expert cache 61.2% hit [request dec69843c0b7, 2026-12-24 02:07:31]
+[strata] thinking: 31 of budget 42126 (max 56167) tokens, 48.0 tok/s, 1 s
+[strata] thinking: 84 of budget 42126 (max 56167) tokens, 50.4 tok/s, 2 s
+[strata] thinking: 138 of budget 42126 (max 56167) tokens, 51.6 tok/s, 3 s
+[strata] done: 177 tokens in 4 s (52.3 tok/s) (stop, cancel=False), expert cache 60.5% hit [request 628f4aeee8f7, 2026-12-24 02:07:35]
+[strata] reading the prompt: 2,048 of 8,582 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,582 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,582 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,582 tokens, 8 s so far
+[strata] reading the prompt: 8,582 of 8,582 tokens, 10 s so far
+[strata] thinking: 48 of budget 42710 (max 56946) tokens, 46.3 tok/s, 11 s
+[strata] answering: 99 of max 56946 tokens, 47.7 tok/s, 12 s
+[strata] answering: 156 of max 56946 tokens, 50.0 tok/s, 13 s
+[strata] done: 159 tokens in 13 s (50.1 tok/s) (stop, cancel=False), expert cache 54.3% hit [request 4c356f96b98e, 2026-12-24 02:07:48]
+[strata] thinking: 17 of budget 42540 (max 56719) tokens, 41.9 tok/s, 1 s
+[strata] thinking: 57 of budget 42540 (max 56719) tokens, 40.3 tok/s, 2 s
+[strata] thinking: 120 of budget 42540 (max 56719) tokens, 49.0 tok/s, 3 s
+[strata] done: 153 tokens in 4 s (50.0 tok/s) (stop, cancel=False), expert cache 54.3% hit [request 8ccc08126f38, 2026-12-24 02:07:52]
+[strata] reading the prompt: 9,677 of 9,677 tokens, 1 s so far
+[strata] answering: 39 of max 55851 tokens, 38.2 tok/s, 2 s
+[strata] done: 96 tokens in 4 s (46.6 tok/s) (stop, cancel=False), expert cache 48.7% hit [request 44b2aadda7ef, 2026-12-24 02:07:55]
+[strata] thinking: 10 of budget 41723 (max 55630) tokens, 40.0 tok/s, 1 s
+[strata] thinking: 71 of budget 41723 (max 55630) tokens, 56.0 tok/s, 2 s
+[strata] done: 109 tokens in 3 s (58.7 tok/s) (stop, cancel=False), expert cache 55.5% hit [request cadb7e265397, 2026-12-24 02:07:58]
+[strata] thinking: 18 of budget 41536 (max 55381) tokens, 55.1 tok/s, 1 s
+[strata] thinking: 66 of budget 41536 (max 55381) tokens, 49.3 tok/s, 2 s
+[strata] thinking: 120 of budget 41536 (max 55381) tokens, 51.1 tok/s, 3 s
+[strata] thinking: 168 of budget 41536 (max 55381) tokens, 50.1 tok/s, 4 s
+[strata] answering: 217 of max 55381 tokens, 49.7 tok/s, 5 s
+[strata] answering: 273 of max 55381 tokens, 50.6 tok/s, 6 s
+[strata] answering: 344 of max 55381 tokens, 53.6 tok/s, 7 s
+[strata] done: 370 tokens in 7 s (54.6 tok/s) (stop, cancel=False), expert cache 64.5% hit [request e91fdfd1681b, 2026-12-24 02:08:06]
+[strata] thinking: 3 of budget 41096 (max 54794) tokens, 12.0 tok/s, 1 s
+[strata] thinking: 51 of budget 41096 (max 54794) tokens, 45.8 tok/s, 2 s
+[strata] thinking: 101 of budget 41096 (max 54794) tokens, 47.5 tok/s, 3 s
+[strata] thinking: 150 of budget 41096 (max 54794) tokens, 47.8 tok/s, 4 s
+[strata] thinking: 209 of budget 41096 (max 54794) tokens, 50.3 tok/s, 5 s
+[strata] done: 257 tokens in 6 s (52.3 tok/s) (stop, cancel=False), expert cache 60.6% hit [request 54e9da63475d, 2026-12-24 02:08:12]
+[strata] thinking: 12 of budget 40814 (max 54418) tokens, 43.3 tok/s, 1 s
+[strata] answering: 57 of max 54418 tokens, 44.3 tok/s, 2 s
+[strata] done: 85 tokens in 3 s (48.0 tok/s) (stop, cancel=False), expert cache 55.1% hit [request 4abf20549066, 2026-12-24 02:08:14]
+[strata] reading the prompt: 2,048 of 8,640 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,640 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,640 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,640 tokens, 8 s so far
+[strata] reading the prompt: 8,640 of 8,640 tokens, 10 s so far
+[strata] thinking: 45 of budget 42666 (max 56888) tokens, 44.4 tok/s, 11 s
+[strata] thinking: 98 of budget 42666 (max 56888) tokens, 48.2 tok/s, 12 s
+[strata] thinking: 154 of budget 42666 (max 56888) tokens, 50.2 tok/s, 13 s
+[strata] thinking: 200 of budget 42666 (max 56888) tokens, 48.8 tok/s, 14 s
+[strata] thinking: 243 of budget 42666 (max 56888) tokens, 47.6 tok/s, 15 s
+[strata] thinking: 293 of budget 42666 (max 56888) tokens, 47.7 tok/s, 16 s
+[strata] thinking: 341 of budget 42666 (max 56888) tokens, 47.6 tok/s, 17 s
+[strata] thinking: 387 of budget 42666 (max 56888) tokens, 47.4 tok/s, 18 s
+[strata] answering: 445 of max 56888 tokens, 48.4 tok/s, 19 s
+[strata] answering: 496 of max 56888 tokens, 48.5 tok/s, 20 s
+[strata] answering: 556 of max 56888 tokens, 49.5 tok/s, 21 s
+[strata] answering: 618 of max 56888 tokens, 50.4 tok/s, 22 s
+[strata] done: 623 tokens in 22 s (50.6 tok/s) (stop, cancel=False), expert cache 52.7% hit [request 298a38fad534, 2026-12-24 02:08:37]
+[strata] thinking: 13 of budget 42129 (max 56171) tokens, 37.7 tok/s, 1 s
+[strata] thinking: 65 of budget 42129 (max 56171) tokens, 47.6 tok/s, 2 s
+[strata] thinking: 123 of budget 42129 (max 56171) tokens, 51.9 tok/s, 3 s
+[strata] thinking: 189 of budget 42129 (max 56171) tokens, 55.6 tok/s, 4 s
+[strata] thinking: 239 of budget 42129 (max 56171) tokens, 54.1 tok/s, 5 s
+[strata] thinking: 292 of budget 42129 (max 56171) tokens, 53.8 tok/s, 6 s
+[strata] thinking: 345 of budget 42129 (max 56171) tokens, 53.6 tok/s, 7 s
+[strata] answering: 405 of max 56171 tokens, 54.3 tok/s, 8 s
+[strata] answering: 458 of max 56171 tokens, 54.0 tok/s, 9 s
+[strata] answering: 517 of max 56171 tokens, 54.5 tok/s, 10 s
+[strata] answering: 589 of max 56171 tokens, 56.0 tok/s, 11 s
+[strata] done: 594 tokens in 11 s (55.9 tok/s) (stop, cancel=False), expert cache 62.7% hit [request 4da09784be36, 2026-12-24 02:08:48]
+[strata] thinking: 14 of budget 41627 (max 55502) tokens, 36.0 tok/s, 1 s
+[strata] thinking: 59 of budget 41627 (max 55502) tokens, 42.5 tok/s, 2 s
+[strata] thinking: 106 of budget 41627 (max 55502) tokens, 44.3 tok/s, 3 s
+[strata] thinking: 147 of budget 41627 (max 55502) tokens, 43.3 tok/s, 4 s
+[strata] done: 203 tokens in 5 s (45.6 tok/s) (stop, cancel=False), expert cache 53.1% hit [request 6292557ccdda, 2026-12-24 02:08:53]
+[strata] reading the prompt: 2,048 of 8,581 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,581 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,581 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,581 tokens, 8 s so far
+[strata] reading the prompt: 8,581 of 8,581 tokens, 10 s so far
+[strata] thinking: 43 of budget 42711 (max 56947) tokens, 43.1 tok/s, 11 s
+[strata] answering: 93 of max 56947 tokens, 45.4 tok/s, 12 s
+[strata] answering: 146 of max 56947 tokens, 47.5 tok/s, 13 s
+[strata] done: 152 tokens in 13 s (47.8 tok/s) (stop, cancel=False), expert cache 53.2% hit [request f9c0e2250d5e, 2026-12-24 02:09:06]
+[strata] thinking: 17 of budget 42555 (max 56739) tokens, 39.7 tok/s, 1 s
+[strata] thinking: 70 of budget 42555 (max 56739) tokens, 48.9 tok/s, 2 s
+[strata] tool call complete: 136 of max 56739 tokens, 55.9 tok/s, 3 s
+[strata] done: 198 tokens in 4 s (59.7 tok/s) (stop, cancel=False), expert cache 57.0% hit [request 981ccea64936, 2026-12-24 02:09:10]
+[strata] thinking: 2 of budget 42240 (max 56320) tokens, 8.0 tok/s, 1 s
+[strata] thinking: 47 of budget 42240 (max 56320) tokens, 43.9 tok/s, 2 s
+[strata] tool call complete: 116 of max 56320 tokens, 54.8 tok/s, 3 s
+[strata] tool call complete: 191 of max 56320 tokens, 61.1 tok/s, 4 s
+[strata] done: 225 tokens in 5 s (63.3 tok/s) (stop, cancel=False), expert cache 60.1% hit [request 339a08754c48, 2026-12-24 02:09:15]
+[strata] reading the prompt: 9,805 of 9,805 tokens, 1 s so far
+[strata] answering: 40 of max 55723 tokens, 38.5 tok/s, 2 s
+[strata] answering: 89 of max 55723 tokens, 43.4 tok/s, 3 s
+[strata] answering: 154 of max 55723 tokens, 49.7 tok/s, 4 s
+[strata] answering: 223 of max 55723 tokens, 54.0 tok/s, 5 s
+[strata] done: 277 tokens in 6 s (55.6 tok/s) (stop, cancel=False), expert cache 53.6% hit [request 1f55585c28c8, 2026-12-24 02:09:21]
+[strata] thinking: 23 of budget 41547 (max 55395) tokens, 42.1 tok/s, 1 s
+[strata] thinking: 68 of budget 41547 (max 55395) tokens, 43.9 tok/s, 2 s
+[strata] answering: 122 of max 55395 tokens, 47.8 tok/s, 3 s
+[strata] tool call complete: 192 of max 55395 tokens, 53.5 tok/s, 4 s
+[strata] done: 234 tokens in 5 s (56.2 tok/s) (stop, cancel=False), expert cache 59.1% hit [request bdd910eba03c, 2026-12-24 02:09:26]
+[strata] thinking: 6 of budget 41023 (max 54697) tokens, 24.0 tok/s, 1 s
+[strata] thinking: 52 of budget 41023 (max 54697) tokens, 44.5 tok/s, 2 s
+[strata] answering: 103 of max 54697 tokens, 47.4 tok/s, 3 s
+[strata] done: 160 tokens in 4 s (53.0 tok/s) (stop, cancel=False), expert cache 55.0% hit [request 519144d3ce8f, 2026-12-24 02:09:30]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,806 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,806 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 12,806 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 12,806 tokens, 8 s so far
+[strata] reading the prompt: 10,240 of 12,806 tokens, 10 s so far
+[strata] reading the prompt: 12,288 of 12,806 tokens, 13 s so far
+[strata] reading the prompt: 12,806 of 12,806 tokens, 14 s so far
+[strata] thinking: 43 of budget 24000 (max 32000) tokens, 42.3 tok/s, 15 s
+[strata] thinking: 92 of budget 24000 (max 32000) tokens, 44.8 tok/s, 16 s
+[strata] thinking: 138 of budget 24000 (max 32000) tokens, 45.2 tok/s, 17 s
+[strata] thinking: 191 of budget 24000 (max 32000) tokens, 46.8 tok/s, 18 s
+[strata] thinking: 231 of budget 24000 (max 32000) tokens, 45.1 tok/s, 19 s
+[strata] thinking: 282 of budget 24000 (max 32000) tokens, 46.0 tok/s, 20 s
+[strata] thinking: 346 of budget 24000 (max 32000) tokens, 48.4 tok/s, 21 s
+[strata] thinking: 389 of budget 24000 (max 32000) tokens, 47.7 tok/s, 22 s
+[strata] done: 412 tokens in 23 s (47.8 tok/s) (stop, cancel=False), expert cache 55.6% hit [request a179ae8dcc5f, 2026-12-24 02:09:53]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 3 of max 32000 tokens, 12.0 tok/s, 1 s
+[strata] done: 30 tokens in 1 s (53.5 tok/s) (stop, cancel=False), expert cache 54.9% hit [request 58cca6a91e1a, 2026-12-24 02:09:54]
+[strata] reasoning not remembered: the reply (88 chars) had no thinking
+[strata] reasoning not restored: the previous answer (88 chars) matches none of the last 96; nearest (88 chars) differs at char 69: sent 'x1Gw2O/data.csv"}]]', written 'Egk8H0/data.csv"}]]'
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 8 of budget 24000 (max 32000) tokens, 32.0 tok/s, 1 s
+[strata] thinking: 48 of budget 24000 (max 32000) tokens, 38.2 tok/s, 2 s
+[strata] thinking: 88 of budget 24000 (max 32000) tokens, 38.5 tok/s, 3 s
+[strata] thinking: 135 of budget 24000 (max 32000) tokens, 40.6 tok/s, 4 s
+[strata] thinking: 197 of budget 24000 (max 32000) tokens, 45.2 tok/s, 5 s
+[strata] thinking: 256 of budget 24000 (max 32000) tokens, 47.6 tok/s, 6 s
+[strata] thinking: 301 of budget 24000 (max 32000) tokens, 47.2 tok/s, 7 s
+[strata] thinking: 349 of budget 24000 (max 32000) tokens, 47.1 tok/s, 8 s
+[strata] thinking: 398 of budget 24000 (max 32000) tokens, 47.2 tok/s, 9 s
+[strata] thinking: 449 of budget 24000 (max 32000) tokens, 47.4 tok/s, 10 s
+[strata] thinking: 499 of budget 24000 (max 32000) tokens, 47.6 tok/s, 11 s
+[strata] done: 553 tokens in 12 s (48.3 tok/s) (stop, cancel=False), expert cache 55.0% hit [request 2e940ad92479, 2026-12-24 02:10:07]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 28 of budget 24000 (max 32000) tokens, 42.9 tok/s, 1 s
+[strata] thinking: 79 of budget 24000 (max 32000) tokens, 47.2 tok/s, 2 s
+[strata] done: 130 tokens in 3 s (50.4 tok/s) (stop, cancel=False), expert cache 61.8% hit [request bedb95af22d2, 2026-12-24 02:10:10]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 43 of budget 24000 (max 32000) tokens, 46.1 tok/s, 1 s
+[strata] thinking: 95 of budget 24000 (max 32000) tokens, 49.0 tok/s, 2 s
+[strata] thinking: 147 of budget 24000 (max 32000) tokens, 49.8 tok/s, 3 s
+[strata] thinking: 200 of budget 24000 (max 32000) tokens, 50.3 tok/s, 4 s
+[strata] thinking: 252 of budget 24000 (max 32000) tokens, 50.4 tok/s, 5 s
+[strata] thinking: 307 of budget 24000 (max 32000) tokens, 51.1 tok/s, 6 s
+[strata] thinking: 358 of budget 24000 (max 32000) tokens, 51.0 tok/s, 7 s
+[strata] thinking: 408 of budget 24000 (max 32000) tokens, 50.7 tok/s, 8 s
+[strata] thinking: 458 of budget 24000 (max 32000) tokens, 50.4 tok/s, 9 s
+[strata] thinking: 513 of budget 24000 (max 32000) tokens, 50.8 tok/s, 10 s
+[strata] done: 557 tokens in 11 s (51.3 tok/s) (stop, cancel=False), expert cache 65.0% hit [request 6927f9c2901b, 2026-12-24 02:10:20]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] done: 51 tokens in 1 s (60.4 tok/s) (stop, cancel=False), expert cache 55.3% hit [request b0901c543e22, 2026-12-24 02:10:22]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 38 of budget 24000 (max 32000) tokens, 52.7 tok/s, 1 s
+[strata] thinking: 90 of budget 24000 (max 32000) tokens, 51.5 tok/s, 2 s
+[strata] thinking: 145 of budget 24000 (max 32000) tokens, 52.5 tok/s, 3 s
+[strata] thinking: 192 of budget 24000 (max 32000) tokens, 51.0 tok/s, 4 s
+[strata] answering: 246 of max 32000 tokens, 51.2 tok/s, 5 s
+[strata] done: 252 tokens in 5 s (51.4 tok/s) (stop, cancel=False), expert cache 62.5% hit [request 836f778a011d, 2026-12-24 02:10:27]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,813 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,813 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,813 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,813 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,813 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,813 tokens, 10 s so far
+[strata] reading the prompt: 12,813 of 12,813 tokens, 11 s so far
+[strata] thinking: 44 of budget 24000 (max 32000) tokens, 44.0 tok/s, 12 s
+[strata] thinking: 88 of budget 24000 (max 32000) tokens, 43.3 tok/s, 13 s
+[strata] thinking: 131 of budget 24000 (max 32000) tokens, 42.6 tok/s, 14 s
+[strata] done: 174 tokens in 15 s (44.2 tok/s) (stop, cancel=False), expert cache 52.6% hit [request 1dafd392ac92, 2026-12-24 02:10:42]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 23 of budget 24000 (max 32000) tokens, 41.5 tok/s, 1 s
+[strata] done: 53 tokens in 2 s (44.7 tok/s) (stop, cancel=False), expert cache 44.0% hit [request f1bd2edd8f60, 2026-12-24 02:10:44]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 18 of budget 24000 (max 32000) tokens, 51.7 tok/s, 1 s
+[strata] thinking: 58 of budget 24000 (max 32000) tokens, 43.0 tok/s, 2 s
+[strata] thinking: 110 of budget 24000 (max 32000) tokens, 45.8 tok/s, 3 s
+[strata] done: 119 tokens in 3 s (46.2 tok/s) (stop, cancel=False), expert cache 51.6% hit [request ba3ae8e7887b, 2026-12-24 02:10:47]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] done: 42 tokens in 1 s (50.9 tok/s) (stop, cancel=False), expert cache 47.6% hit [request ac0d1e954aec, 2026-12-24 02:10:48]
+[strata] reasoning not remembered: the reply (132 chars) had no thinking
+[strata] reasoning not restored: the previous answer (132 chars) matches none of the last 104; nearest (132 chars) differs at char 111: sent 'ySmSuZ/answer.txt"}]]', written 'TMViMS/answer.txt"}]]'
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 27 of budget 24000 (max 32000) tokens, 46.4 tok/s, 1 s
+[strata] done: 67 tokens in 2 s (50.3 tok/s) (stop, cancel=False), expert cache 60.6% hit [request 769ccd30d8f3, 2026-12-24 02:10:50]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,791 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,791 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 12,791 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 12,791 tokens, 8 s so far
+[strata] reading the prompt: 10,240 of 12,791 tokens, 10 s so far
+[strata] reading the prompt: 12,288 of 12,791 tokens, 12 s so far
+[strata] reading the prompt: 12,791 of 12,791 tokens, 14 s so far
+[strata] answering: 50 of max 32000 tokens, 48.1 tok/s, 15 s
+[strata] tool call complete: 106 of max 32000 tokens, 51.4 tok/s, 16 s
+[strata] done: 119 tokens in 16 s (51.5 tok/s) (stop, cancel=False), expert cache 54.2% hit [request 30aa8d582172, 2026-12-24 02:11:06]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 6 of budget 24000 (max 32000) tokens, 24.0 tok/s, 1 s
+[strata] thinking: 48 of budget 24000 (max 32000) tokens, 38.6 tok/s, 2 s
+[strata] done: 64 tokens in 2 s (40.9 tok/s) (stop, cancel=False), expert cache 46.8% hit [request 05879d264981, 2026-12-24 02:11:08]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 25 of budget 24000 (max 32000) tokens, 52.7 tok/s, 1 s
+[strata] done: 77 tokens in 2 s (53.7 tok/s) (stop, cancel=False), expert cache 45.1% hit [request 0b4b0b4f68d8, 2026-12-24 02:11:10]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] done: 36 tokens in 1 s (58.0 tok/s) (stop, cancel=False), expert cache 53.8% hit [request 65400018f9be, 2026-12-24 02:11:11]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] answering: 38 of max 32000 tokens, 38.5 tok/s, 1 s
+[strata] done: 77 tokens in 2 s (43.3 tok/s) (stop, cancel=False), expert cache 47.5% hit [request 632dc45305dd, 2026-12-24 02:11:13]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,850 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,850 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 12,850 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 12,850 tokens, 8 s so far
+[strata] reading the prompt: 10,240 of 12,850 tokens, 10 s so far
+[strata] reading the prompt: 12,288 of 12,850 tokens, 13 s so far
+[strata] reading the prompt: 12,850 of 12,850 tokens, 14 s so far
+[strata] thinking: 42 of budget 24000 (max 32000) tokens, 41.3 tok/s, 15 s
+[strata] thinking: 88 of budget 24000 (max 32000) tokens, 43.6 tok/s, 16 s
+[strata] thinking: 129 of budget 24000 (max 32000) tokens, 42.4 tok/s, 17 s
+[strata] thinking: 178 of budget 24000 (max 32000) tokens, 43.5 tok/s, 18 s
+[strata] thinking: 219 of budget 24000 (max 32000) tokens, 42.6 tok/s, 19 s
+[strata] thinking: 260 of budget 24000 (max 32000) tokens, 42.1 tok/s, 20 s
+[strata] thinking: 303 of budget 24000 (max 32000) tokens, 42.0 tok/s, 21 s
+[strata] thinking: 346 of budget 24000 (max 32000) tokens, 42.0 tok/s, 22 s
+[strata] thinking: 397 of budget 24000 (max 32000) tokens, 42.8 tok/s, 23 s
+[strata] done: 445 tokens in 24 s (44.1 tok/s) (stop, cancel=False), expert cache 44.3% hit [request 07059cf944aa, 2026-12-24 02:11:37]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 26 of max 32000 tokens, 53.0 tok/s, 1 s
+[strata] done: 46 tokens in 1 s (49.8 tok/s) (stop, cancel=False), expert cache 51.8% hit [request 742606a8b8cd, 2026-12-24 02:11:39]
+[strata] reasoning not remembered: the reply (151 chars) had no thinking
+[strata] reasoning not restored: the previous answer (151 chars) matches none of the last 110; nearest (151 chars) differs at char 33: sent '/tmp/athanor-conformance-claude-new-file', written '-I /tmp/athanor-conformance-claude-csv-s'
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 31 of budget 24000 (max 32000) tokens, 47.0 tok/s, 1 s
+[strata] thinking: 77 of budget 24000 (max 32000) tokens, 46.0 tok/s, 2 s
+[strata] answering: 127 of max 32000 tokens, 47.3 tok/s, 3 s
+[strata] answering: 182 of max 32000 tokens, 49.2 tok/s, 4 s
+[strata] done: 185 tokens in 4 s (49.5 tok/s) (stop, cancel=False), expert cache 54.8% hit [request 9ed6e537e5ca, 2026-12-24 02:11:43]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] reading the prompt: 2,048 of 12,793 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 12,793 tokens, 3 s so far
+[strata] reading the prompt: 6,144 of 12,793 tokens, 5 s so far
+[strata] reading the prompt: 8,192 of 12,793 tokens, 7 s so far
+[strata] reading the prompt: 10,240 of 12,793 tokens, 8 s so far
+[strata] reading the prompt: 12,288 of 12,793 tokens, 10 s so far
+[strata] reading the prompt: 12,793 of 12,793 tokens, 11 s so far
+[strata] thinking: 41 of budget 24000 (max 32000) tokens, 40.3 tok/s, 12 s
+[strata] thinking: 88 of budget 24000 (max 32000) tokens, 43.4 tok/s, 13 s
+[strata] answering: 135 of max 32000 tokens, 44.5 tok/s, 14 s
+[strata] answering: 191 of max 32000 tokens, 46.8 tok/s, 15 s
+[strata] done: 194 tokens in 15 s (46.9 tok/s) (stop, cancel=False), expert cache 53.2% hit [request 1da97fe516be, 2026-12-24 02:11:58]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 20 of budget 24000 (max 32000) tokens, 37.0 tok/s, 1 s
+[strata] tool call complete: 75 of max 32000 tokens, 48.2 tok/s, 2 s
+[strata] done: 103 tokens in 2 s (52.3 tok/s) (stop, cancel=False), expert cache 50.7% hit [request d06086471834, 2026-12-24 02:12:01]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 14 of budget 24000 (max 32000) tokens, 44.2 tok/s, 1 s
+[strata] tool call complete: 75 of max 32000 tokens, 56.0 tok/s, 2 s
+[strata] tool call complete: 140 of max 32000 tokens, 59.7 tok/s, 3 s
+[strata] done: 173 tokens in 4 s (61.2 tok/s) (stop, cancel=False), expert cache 55.0% hit [request b91fb65a9b10, 2026-12-24 02:12:05]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 20 of budget 24000 (max 32000) tokens, 39.6 tok/s, 1 s
+[strata] thinking: 64 of budget 24000 (max 32000) tokens, 42.2 tok/s, 2 s
+[strata] thinking: 115 of budget 24000 (max 32000) tokens, 45.1 tok/s, 3 s
+[strata] tool call complete: 177 of max 32000 tokens, 49.5 tok/s, 4 s
+[strata] done: 210 tokens in 5 s (50.8 tok/s) (stop, cancel=False), expert cache 56.9% hit [request 00885c6810c4, 2026-12-24 02:12:09]
+[strata] thinking limited to 24000 of max_tokens 32000 so the answer has room ("answer_room": false in the config turns this off)
+[strata] thinking: 10 of budget 24000 (max 32000) tokens, 40.0 tok/s, 1 s
+[strata] thinking: 56 of budget 24000 (max 32000) tokens, 43.8 tok/s, 2 s
+[strata] answering: 112 of max 32000 tokens, 48.8 tok/s, 3 s
+[strata] done: 144 tokens in 4 s (50.2 tok/s) (stop, cancel=False), expert cache 55.8% hit [request 8e96e7d9d054, 2026-12-24 02:12:13]
+[strata] reading the prompt: 2,048 of 8,604 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,604 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,604 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,604 tokens, 8 s so far
+[strata] reading the prompt: 8,604 of 8,604 tokens, 10 s so far
+[strata] done: 40 tokens in 10 s (46.4 tok/s) (stop, cancel=False), expert cache 48.2% hit [request 56d66169b7ab, 2026-12-24 02:12:24]
+[strata] reading the prompt: 8,953 of 8,953 tokens, 1 s so far
+[strata] answering: 45 of max 56575 tokens, 43.3 tok/s, 2 s
+[strata] done: 60 tokens in 3 s (43.6 tok/s) (stop, cancel=False), expert cache 46.8% hit [request ed47a06bbcee, 2026-12-24 02:12:26]
+[strata] thinking: 39 of budget 42378 (max 56503) tokens, 45.0 tok/s, 1 s
+[strata] thinking: 86 of budget 42378 (max 56503) tokens, 45.5 tok/s, 2 s
+[strata] done: 129 tokens in 3 s (46.5 tok/s) (stop, cancel=False), expert cache 44.9% hit [request 38986cee5832, 2026-12-24 02:12:29]
+[strata] answering: 26 of max 56282 tokens, 51.3 tok/s, 1 s
+[strata] answering: 85 of max 56282 tokens, 54.5 tok/s, 2 s
+[strata] done: 128 tokens in 3 s (54.9 tok/s) (stop, cancel=False), expert cache 47.9% hit [request c998f7b5be60, 2026-12-24 02:12:32]
+[strata] thinking: 30 of budget 42086 (max 56114) tokens, 44.0 tok/s, 1 s
+[strata] answering: 86 of max 56114 tokens, 49.9 tok/s, 2 s
+[strata] done: 95 tokens in 2 s (49.3 tok/s) (stop, cancel=False), expert cache 53.7% hit [request b09a1919e6c8, 2026-12-24 02:12:34]
+[strata] answering: 27 of max 55949 tokens, 48.2 tok/s, 1 s
+[strata] done: 58 tokens in 2 s (49.7 tok/s) (stop, cancel=False), expert cache 51.8% hit [request dcc0d22f50d1, 2026-12-24 02:12:36]
+[strata] reasoning not remembered: the reply (226 chars) had no thinking
+[strata] reading the prompt: 2,048 of 8,613 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,613 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,613 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,613 tokens, 8 s so far
+[strata] reading the prompt: 8,613 of 8,613 tokens, 10 s so far
+[strata] thinking: 49 of budget 42687 (max 56915) tokens, 47.7 tok/s, 11 s
+[strata] answering: 92 of max 56915 tokens, 45.3 tok/s, 12 s
+[strata] answering: 145 of max 56915 tokens, 47.7 tok/s, 13 s
+[strata] done: 154 tokens in 13 s (48.1 tok/s) (stop, cancel=False), expert cache 50.9% hit [request a6ce77e4299c, 2026-12-24 02:12:49]
+[strata] thinking: 8 of budget 42495 (max 56660) tokens, 32.0 tok/s, 1 s
+[strata] thinking: 51 of budget 42495 (max 56660) tokens, 41.6 tok/s, 2 s
+[strata] thinking: 95 of budget 42495 (max 56660) tokens, 42.2 tok/s, 3 s
+[strata] thinking: 154 of budget 42495 (max 56660) tokens, 46.8 tok/s, 4 s
+[strata] done: 170 tokens in 4 s (48.1 tok/s) (stop, cancel=False), expert cache 49.3% hit [request 4b2d074ac14d, 2026-12-24 02:12:54]
+[strata] thinking: 34 of budget 42338 (max 56450) tokens, 53.2 tok/s, 1 s
+[strata] done: 65 tokens in 2 s (58.1 tok/s) (stop, cancel=False), expert cache 58.2% hit [request 08fde69566b5, 2026-12-24 02:12:55]
+[strata] reading the prompt: 2,048 of 8,582 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,582 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,582 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,582 tokens, 8 s so far
+[strata] reading the prompt: 8,582 of 8,582 tokens, 10 s so far
+[strata] thinking: 44 of budget 42710 (max 56946) tokens, 42.8 tok/s, 11 s
+[strata] answering: 89 of max 56946 tokens, 43.5 tok/s, 12 s
+[strata] answering: 146 of max 56946 tokens, 47.5 tok/s, 13 s
+[strata] done: 202 tokens in 13 s (51.2 tok/s) (stop, cancel=False), expert cache 54.0% hit [request 5bb5e6e113eb, 2026-12-24 02:13:09]
+[strata] thinking: 2 of budget 42441 (max 56588) tokens, 8.0 tok/s, 1 s
+[strata] thinking: 45 of budget 42441 (max 56588) tokens, 40.5 tok/s, 2 s
+[strata] done: 75 tokens in 3 s (46.2 tok/s) (stop, cancel=False), expert cache 49.1% hit [request 4fcc9b52f64f, 2026-12-24 02:13:12]
+[strata] thinking: 7 of budget 42293 (max 56390) tokens, 28.0 tok/s, 1 s
+[strata] answering: 59 of max 56390 tokens, 48.0 tok/s, 2 s
+[strata] answering: 117 of max 56390 tokens, 52.3 tok/s, 3 s
+[strata] done: 126 tokens in 3 s (52.9 tok/s) (stop, cancel=False), expert cache 49.4% hit [request d59b8046fd25, 2026-12-24 02:13:15]
+[strata] thinking: 14 of budget 42094 (max 56125) tokens, 44.0 tok/s, 1 s
+[strata] thinking: 64 of budget 42094 (max 56125) tokens, 47.4 tok/s, 2 s
+[strata] thinking: 115 of budget 42094 (max 56125) tokens, 48.8 tok/s, 3 s
+[strata] thinking: 175 of budget 42094 (max 56125) tokens, 52.0 tok/s, 4 s
+[strata] thinking: 234 of budget 42094 (max 56125) tokens, 53.3 tok/s, 5 s
+[strata] thinking: 296 of budget 42094 (max 56125) tokens, 54.6 tok/s, 6 s
+[strata] done: 308 tokens in 6 s (54.9 tok/s) (stop, cancel=False), expert cache 64.3% hit [request 53a4399c9e07, 2026-12-24 02:13:21]
+[strata] thinking: 33 of budget 41833 (max 55777) tokens, 52.5 tok/s, 1 s
+[strata] answering: 91 of max 55777 tokens, 54.8 tok/s, 2 s
+[strata] done: 111 tokens in 2 s (55.8 tok/s) (stop, cancel=False), expert cache 56.3% hit [request ae80ecefa4e7, 2026-12-24 02:13:24]
+[strata] reading the prompt: 2,048 of 8,632 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,632 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,632 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,632 tokens, 8 s so far
+[strata] reading the prompt: 8,632 of 8,632 tokens, 10 s so far
+[strata] thinking: 44 of budget 42672 (max 56896) tokens, 43.5 tok/s, 11 s
+[strata] thinking: 85 of budget 42672 (max 56896) tokens, 41.8 tok/s, 12 s
+[strata] thinking: 128 of budget 42672 (max 56896) tokens, 41.7 tok/s, 13 s
+[strata] thinking: 163 of budget 42672 (max 56896) tokens, 39.9 tok/s, 14 s
+[strata] thinking: 210 of budget 42672 (max 56896) tokens, 41.3 tok/s, 15 s
+[strata] thinking: 260 of budget 42672 (max 56896) tokens, 42.7 tok/s, 16 s
+[strata] answering: 312 of max 56896 tokens, 43.9 tok/s, 17 s
+[strata] answering: 362 of max 56896 tokens, 44.4 tok/s, 18 s
+[strata] answering: 413 of max 56896 tokens, 45.1 tok/s, 19 s
+[strata] answering: 474 of max 56896 tokens, 46.6 tok/s, 20 s
+[strata] done: 492 tokens in 20 s (46.8 tok/s) (stop, cancel=False), expert cache 51.1% hit [request 81832fe57d20, 2026-12-24 02:13:44]
+[strata] thinking: 23 of budget 42271 (max 56361) tokens, 39.7 tok/s, 1 s
+[strata] answering: 77 of max 56361 tokens, 48.0 tok/s, 2 s
+[strata] done: 88 tokens in 2 s (49.2 tok/s) (stop, cancel=False), expert cache 52.4% hit [request 4440cf9dbd11, 2026-12-24 02:13:47]
+[strata] thinking: 32 of budget 42149 (max 56198) tokens, 58.1 tok/s, 1 s
+[strata] thinking: 82 of budget 42149 (max 56198) tokens, 52.7 tok/s, 2 s
+[strata] answering: 133 of max 56198 tokens, 51.4 tok/s, 3 s
+[strata] done: 172 tokens in 4 s (51.8 tok/s) (stop, cancel=False), expert cache 52.7% hit [request 890e4a1b28aa, 2026-12-24 02:13:51]
+[strata] reading the prompt: 2,048 of 8,573 tokens, 2 s so far
+[strata] reading the prompt: 4,096 of 8,573 tokens, 4 s so far
+[strata] reading the prompt: 6,144 of 8,573 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 8,573 tokens, 8 s so far
+[strata] reading the prompt: 8,573 of 8,573 tokens, 10 s so far
+[strata] thinking: 44 of budget 42717 (max 56955) tokens, 43.5 tok/s, 11 s
+[strata] answering: 92 of max 56955 tokens, 44.7 tok/s, 12 s
+[strata] answering: 142 of max 56955 tokens, 46.4 tok/s, 13 s
+[strata] done: 188 tokens in 14 s (47.9 tok/s) (stop, cancel=False), expert cache 51.9% hit [request b6930d3fd998, 2026-12-24 02:14:04]
+[strata] thinking: 15 of budget 42536 (max 56714) tokens, 32.9 tok/s, 1 s
+[strata] thinking: 70 of budget 42536 (max 56714) tokens, 47.3 tok/s, 2 s
+[strata] done: 109 tokens in 3 s (51.3 tok/s) (stop, cancel=False), expert cache 51.9% hit [request 1271470d14cb, 2026-12-24 02:14:07]
+[strata] thinking: 5 of budget 42344 (max 56458) tokens, 20.0 tok/s, 1 s
+[strata] thinking: 64 of budget 42344 (max 56458) tokens, 57.9 tok/s, 2 s
+[strata] done: 122 tokens in 3 s (63.8 tok/s) (stop, cancel=False), expert cache 60.5% hit [request b5ed7edf7cd0, 2026-12-24 02:14:10]
+[strata] reading the prompt: 9,469 of 9,469 tokens, 1 s so far
+[strata] answering: 43 of max 56059 tokens, 41.9 tok/s, 2 s
+[strata] answering: 107 of max 56059 tokens, 52.5 tok/s, 3 s
+[strata] answering: 171 of max 56059 tokens, 56.2 tok/s, 4 s
+[strata] answering: 236 of max 56059 tokens, 58.4 tok/s, 5 s
+[strata] done: 263 tokens in 6 s (58.9 tok/s) (stop, cancel=False), expert cache 55.5% hit [request facf8e087f6e, 2026-12-24 02:14:16]
+[strata] thinking: 13 of budget 41748 (max 55663) tokens, 46.5 tok/s, 1 s
+[strata] thinking: 63 of budget 41748 (max 55663) tokens, 48.6 tok/s, 2 s
+[strata] thinking: 114 of budget 41748 (max 55663) tokens, 49.1 tok/s, 3 s
+[strata] thinking: 167 of budget 41748 (max 55663) tokens, 50.1 tok/s, 4 s
+[strata] thinking: 221 of budget 41748 (max 55663) tokens, 50.9 tok/s, 5 s
+[strata] thinking: 271 of budget 41748 (max 55663) tokens, 50.6 tok/s, 6 s
+[strata] thinking: 328 of budget 41748 (max 55663) tokens, 51.3 tok/s, 7 s
+[strata] thinking: 377 of budget 41748 (max 55663) tokens, 50.9 tok/s, 8 s
+[strata] thinking: 444 of budget 41748 (max 55663) tokens, 52.7 tok/s, 9 s
+[strata] done: 450 tokens in 9 s (52.8 tok/s) (stop, cancel=False), expert cache 66.0% hit [request c7d324661933, 2026-12-24 02:14:25]
+[strata] thinking: 10 of budget 41282 (max 55042) tokens, 38.4 tok/s, 1 s
+[strata] thinking: 63 of budget 41282 (max 55042) tokens, 49.7 tok/s, 2 s
+[strata] thinking: 121 of budget 41282 (max 55042) tokens, 52.8 tok/s, 3 s
+[strata] thinking: 179 of budget 41282 (max 55042) tokens, 53.9 tok/s, 4 s
+[strata] answering: 229 of max 55042 tokens, 53.0 tok/s, 5 s
+[strata] answering: 282 of max 55042 tokens, 52.5 tok/s, 6 s
+[strata] answering: 354 of max 55042 tokens, 55.5 tok/s, 7 s
+[strata] done: 384 tokens in 8 s (56.0 tok/s) (stop, cancel=False), expert cache 62.2% hit [request d69b753988b5, 2026-12-24 02:14:33]
+[strata] thinking: 13 of budget 40875 (max 54499) tokens, 45.3 tok/s, 1 s
+[strata] thinking: 64 of budget 40875 (max 54499) tokens, 48.9 tok/s, 2 s
+[strata] thinking: 118 of budget 40875 (max 54499) tokens, 50.8 tok/s, 3 s
+[strata] thinking: 179 of budget 40875 (max 54499) tokens, 53.7 tok/s, 4 s
+[strata] thinking: 236 of budget 40875 (max 54499) tokens, 54.4 tok/s, 5 s
+[strata] thinking: 311 of budget 40875 (max 54499) tokens, 57.9 tok/s, 6 s
+[strata] done: 327 tokens in 6 s (58.6 tok/s) (stop, cancel=False), expert cache 64.1% hit [request 99b398a74d70, 2026-12-24 02:14:39]
+[strata] thinking: 8 of budget 40497 (max 53995) tokens, 32.0 tok/s, 1 s
+[strata] thinking: 74 of budget 40497 (max 53995) tokens, 58.6 tok/s, 2 s
+[strata] thinking: 126 of budget 40497 (max 53995) tokens, 55.0 tok/s, 3 s
+[strata] thinking: 183 of budget 40497 (max 53995) tokens, 55.2 tok/s, 4 s
+[strata] thinking: 236 of budget 40497 (max 53995) tokens, 54.2 tok/s, 5 s
+[strata] thinking: 305 of budget 40497 (max 53995) tokens, 56.7 tok/s, 6 s
+[strata] done: 312 tokens in 6 s (57.1 tok/s) (stop, cancel=False), expert cache 62.4% hit [request 1d3bb8052610, 2026-12-24 02:14:45]
+[strata] reading the prompt: 12,247 of 12,247 tokens, 1 s so far
+[strata] thinking: 50 of budget 39961 (max 53281) tokens, 48.8 tok/s, 2 s
+[strata] answering: 98 of max 53281 tokens, 47.9 tok/s, 3 s
+[strata] done: 153 tokens in 4 s (51.1 tok/s) (stop, cancel=False), expert cache 53.9% hit [request 7e36eaf7bcdb, 2026-12-24 02:14:50]

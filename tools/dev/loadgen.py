@@ -10,6 +10,9 @@ there were (the usage the server reports, else the content chunks).
   tools/dev/loadgen.py --url http://127.0.0.1:8080 --users 4 --requests 2 \
       --prompt-tokens 1024 --max-tokens 256 --corpus docs/STATUS.md
 
+The same --seed gives the same prompts: runs against one server that has a
+prompt cache need a seed each, and servers compared need the same seeds.
+
 Prints one line per request and the totals: output tokens over the wall
 time (the server's throughput), median time to first token, median time
 between tokens, and each user's decode speed. --json writes them too.
@@ -25,10 +28,11 @@ import time
 import urllib.parse
 
 
-def prompt_for(corpus, user, req, chars):
-    start = ((user * 7919 + req * 104729) * 61) % max(1, len(corpus) - chars)
+def prompt_for(corpus, seed, user, req, chars):
+    start = ((user * 7919 + req * 104729 + seed * 15485863) * 61) % max(1, len(corpus) - chars)
     text = corpus[start:start + chars]
-    return (f"Request {user}.{req}. Read the text below and then write a long, detailed essay "
+    name = f"{seed}.{user}.{req}" if seed else f"{user}.{req}"
+    return (f"Request {name}. Read the text below and then write a long, detailed essay "
             f"about it, section by section.\n\n{text}")
 
 
@@ -36,7 +40,7 @@ def one_request(o, corpus, user, req, out):
     u = urllib.parse.urlparse(o.url)
     body = {
         "model": o.model,
-        "messages": [{"role": "user", "content": prompt_for(corpus, user, req, o.prompt_tokens * 4)}],
+        "messages": [{"role": "user", "content": prompt_for(corpus, o.seed, user, req, o.prompt_tokens * 4)}],
         "max_tokens": o.max_tokens,
         "temperature": 0,
         "stream": True,
@@ -107,6 +111,8 @@ def main():
     ap.add_argument("--prompt-tokens", type=int, default=512, help="about this many tokens of corpus per prompt")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--corpus", required=True, help="a text file the prompts are cut from")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="other prompts: a server that has seen a seed answers it from its prompt cache")
     ap.add_argument("--no-think", action="store_true", help="ask the server not to think")
     ap.add_argument("--ignore-eos", action="store_true", help="llama-server: generate max-tokens always")
     ap.add_argument("--json", help="write the records and totals here")

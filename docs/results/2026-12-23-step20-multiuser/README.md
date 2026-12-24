@@ -66,6 +66,13 @@ Counters in the scheduler (time in prompt pieces and in steps by rows, the tier'
 - A prompt piece took 450 to 525 ms whatever its length (122 tokens: 453 ms, 1024: 485): the experts away from the device the piece streams to the GPU. The prompts were cut at 1024 tokens while others decoded, so most cost two pieces. Whole (up to `--chunk`, 4096), the rows "prompts whole" above: Qwen4 108.7 → 128.8 tok/s with 4 users and the first token in 0.64 s instead of 1.17; Mistral 5 84.3 → 96.4, 2.90 → 2.47 s.
 - Records of the step: 19 of 592 steps; the snapshots the prompts leave in the store: 12 to 16 ms each.
 
+## Corrected on 2026-12-24
+
+- **Two of Qwen4's 4-user rows had a user's prompts in the cache**: one at a time (69.1) and "prompts whole" (128.8). `loadgen.py` cut the same prompts at every launch, and the run with 1 user came before on the same server (user 0's first token in 0.04 s in the records). The row `--parallel 4` between them (108.7) did not, so the gain of whole prompts, 108.7 → 128.8, is overstated.
+- **Measured again**, prompts new to the server each time (`--seed`), 5 rounds, medians, 4 users: Qwen4 114.1 tok/s and TTFT 0.71 s, Mistral 5 92.1 and 2.52 s, with `--bus 25` 96.5 and 2.50 s. Those are the figures to quote.
+- **llama-server was not tuned.** With `--n-cpu-moe 28 -b 4096 -ub 2048 -t 7` it gives 54.1 tok/s with 4 users (not 47.1) and TTFT 6.0 s. athanor's 114.1 is 2.1 times that.
+- Every engine under one load, and against Strata and vLLM: `docs/results/2026-12-24-comparison/`.
+
 ## What stays
 
 - A prompt still stops the others' decoding for its 0.45 s (Mistral 5: 0.8 s), and prompts that come together pay the experts' streaming each: one pass with several states' tokens (prompts and decoding rows) would share it.

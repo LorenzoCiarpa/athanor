@@ -1,0 +1,35 @@
+{
+ "totals": {
+  "users": 1,
+  "requests": 2,
+  "errors": 0,
+  "wall_s": 11.224229715997353,
+  "output_tokens": 512,
+  "throughput_tps": 45.61560240256586,
+  "ttft_median_s": 0.5597361725231167,
+  "itl_median_ms": 19.79887901688926,
+  "decode_tps_median": 50.49555798560763
+ },
+ "records": [
+  {
+   "user": 0,
+   "req": 0,
+   "start": 478236.909818139,
+   "end": 478242.411426199,
+   "tokens": 256,
+   "prompt_tokens": 1299,
+   "ttft": 0.554017944028601,
+   "decode_tps": 51.541643253475755
+  },
+  {
+   "user": 0,
+   "req": 1,
+   "start": 478242.41150125,
+   "end": 478248.133813222,
+   "tokens": 256,
+   "prompt_tokens": 1467,
+   "ttft": 0.5654544010176323,
+   "decode_tps": 49.4494727177395
+  }
+ ]
+}

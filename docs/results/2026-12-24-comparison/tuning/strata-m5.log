@@ -1,0 +1,81 @@
+== official plan
+{
+ "args": [
+  "--model",
+  "/home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B",
+  "--gpus",
+  "1",
+  "--gpu-ids",
+  "0",
+  "--ctx",
+  "8192",
+  "--promote",
+  "3",
+  "--mtp",
+  "1",
+  "--mtp-depth",
+  "2"
+ ],
+ "ctx": 8192,
+ "mtp": true,
+ "mode": "single_gpu",
+ "note": "Single-GPU + Host RAM MoE overlap"
+}
+== Qwen4 tokenizer
+tokenizer-compat
+tokenizer_config.json
+hy4_tokenizer.py
+inkling_tokenizer.py
+ling32_tokenizer.py
+nemochonk_tokenizer.py
+strata_tokenizer.py
+test_hy4_tokenizer.py
+test_inkling_tokenizer.py
+test_ling32_tokenizer.py
+test_ling32_tokenizer_convert.py
+test_strata_tokenizer.py
+test_te_tokenizer.py
+test_tokenizer_plain_spans.py
+== bench variants
+-- base: --mtp-dir /home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B --mtp-depth 2 --promote 3
+[nc] Tekken v15 tokenizer loaded (262144 vocab) in 0.11s
+[nc]   GPU 0 PCIe H2D probe: 31.5 GB/s (CPU=5 thr) -> cold-expert GPU prefill OFF (CPU AVX2)
+[nc] Loaded in 40.32s | CPU=5 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=3 | MTP=1 | eprof=0 | kv=bf16 | chunk=256
+[nc]   GPU 0 (NVIDIA GeForce RTX 5080, sm_120 BF16-TC, blocks 0..39): dense=8.49 GiB, kv+scratch=0.11 GiB, experts=5.69 GiB (63/512 slots/MoE = 12.3%)
+[nc] MTP: accepted=149/212 (70.3%, 2.37 tok/step)
+| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | Promotes |
+[nc] MTP: accepted=154/200 (77.0%, 2.51 tok/step)
+-- cold: --mtp-dir /home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B --mtp-depth 2 --promote 3
+[nc] Tekken v15 tokenizer loaded (262144 vocab) in 0.12s
+[nc] Loaded in 40.34s | CPU=5 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=3 | MTP=1 | eprof=1 | kv=bf16 | chunk=256
+[nc]   GPU 0 (NVIDIA GeForce RTX 5080, sm_120 BF16-TC, blocks 0..39): dense=8.49 GiB, kv+scratch=0.11 GiB, experts=5.60 GiB (62/512 slots/MoE = 12.1%)
+[nc] MTP: accepted=155/201 (77.1%, 2.52 tok/step)
+| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | Promotes |
+[nc] MTP: accepted=155/201 (77.1%, 2.53 tok/step)
+-- cold_c2048: --mtp-dir /home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B --mtp-depth 2 --promote 3 --chunk 2048
+[nc] Tekken v15 tokenizer loaded (262144 vocab) in 0.11s
+[nc] Loaded in 39.87s | CPU=5 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=3 | MTP=1 | eprof=1 | kv=bf16 | chunk=2048
+[nc]   GPU 0 (NVIDIA GeForce RTX 5080, sm_120 BF16-TC, blocks 0..39): dense=8.54 GiB, kv+scratch=0.75 GiB, experts=4.87 GiB (54/512 slots/MoE = 10.5%)
+[nc] MTP: accepted=157/199 (78.9%, 2.57 tok/step)
+| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | Promotes |
+[nc] MTP: accepted=153/204 (75.0%, 2.49 tok/step)
+-- cold_c2048_t8: --mtp-dir /home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B --mtp-depth 2 --promote 3 --chunk 2048 --cpu-threads 8
+[nc] Tekken v15 tokenizer loaded (262144 vocab) in 0.11s
+[nc] Loaded in 39.59s | CPU=8 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=3 | MTP=1 | eprof=1 | kv=bf16 | chunk=2048
+[nc]   GPU 0 (NVIDIA GeForce RTX 5080, sm_120 BF16-TC, blocks 0..39): dense=8.54 GiB, kv+scratch=0.75 GiB, experts=4.87 GiB (54/512 slots/MoE = 10.5%)
+[nc] MTP: accepted=155/202 (76.7%, 2.52 tok/step)
+| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | Promotes |
+[nc] MTP: accepted=157/198 (79.3%, 2.59 tok/step)
+-- cold_c2048_nomtp: --mtp 0 --promote 3 --chunk 2048 --cpu-threads 8
+[nc] Tekken v15 tokenizer loaded (262144 vocab) in 0.11s
+[nc] Loaded in 38.47s | CPU=8 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=3 | MTP=0 | eprof=1 | kv=bf16 | chunk=2048
+[nc]   GPU 0 (NVIDIA GeForce RTX 5080, sm_120 BF16-TC, blocks 0..39): dense=8.13 GiB, kv+scratch=0.75 GiB, experts=5.32 GiB (61/512 slots/MoE = 11.9%)
+| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | Promotes |
+-- cold_c2048_p16: --mtp-dir /home/ciarpa/Desktop/github/projects/athanor/models/Mistral5-Nano-95B-A7B --mtp-depth 2 --promote 16 --chunk 2048 --cpu-threads 8 --vram-reserve-gb 0.5
+[nc] Tekken v15 tokenizer loaded (262144 vocab) in 0.11s
+[nc] Loaded in 39.90s | CPU=8 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=16 | MTP=1 | eprof=1 | kv=bf16 | chunk=2048
+[nc]   GPU 0 (NVIDIA GeForce RTX 5080, sm_120 BF16-TC, blocks 0..39): dense=8.54 GiB, kv+scratch=0.75 GiB, experts=4.78 GiB (53/512 slots/MoE = 10.4%)
+[nc] MTP: accepted=151/208 (72.6%, 2.41 tok/step)
+| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | Promotes |
+[nc] MTP: accepted=156/204 (76.5%, 2.53 tok/step)
+ALLDONE

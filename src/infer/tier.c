@@ -378,8 +378,8 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
      * for the GPU), so only when they have the slots' layout. Q8_0 regrouped
      * has it too and gives the same bits (engine_moe_placement), but twice
      * MXFP4's bytes per weight, and the device waits for them:
-     * Qwen4 decoded slower with every share tried (2026-12-24: agents 62 ->
-     * 40 to 43 tok/s, 4 users 129 -> 92 to 105), so MXFP4 only */
+     * Qwen4 decoded slower with every share tried (2026-12-24: one user 80 ->
+     * 50 tok/s, 4 users 114 -> 93 to 102), so MXFP4 only */
     if (st == ATH_OK && !all && lay == ATH_DTYPE_MXFP4 && t->o.bus > 0) {
         const size_t tb = (size_t)(L * 3 * E) * sizeof(void *);
         st = ath_dev_alloc(d, tb, &t->bus_tab);

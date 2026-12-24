@@ -1,0 +1,145 @@
+athanor serve: loading models/Qwen4-35B-A3B-FP8
+athanor serve: Qwen4-35B-A3B-FP8 on NVIDIA GeForce RTX 5080, context 65536, 55 of 256 experts per layer on the device; listening on http://127.0.0.1:8099 (Ctrl-C stops)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.00 s, 0 out in 0.00 s (0.0/s), cancelled (no tools)
+serve: chat think: prompt 23 (0 cached) in 0.31 s, 4 out in 0.07 s (53.8/s), length (no tools)
+serve: messages stream think: prompt 13094 (0 cached) in 5.42 s, 110 out in 1.79 s (61.5/s), tool_calls
+serve: messages stream think: prompt 13253 (13203 cached) in 0.29 s, 102 out in 1.50 s (68.2/s), tool_calls
+serve: messages stream think: prompt 13407 (13354 cached) in 0.30 s, 50 out in 0.69 s (72.1/s), tool_calls
+serve: messages stream think: prompt 13473 (13456 cached) in 0.12 s, 61 out in 0.85 s (72.0/s), tool_calls
+serve: messages stream think: prompt 13585 (13533 cached) in 0.29 s, 63 out in 0.89 s (70.8/s), tool_calls
+serve: messages stream think: prompt 13664 (13647 cached) in 0.12 s, 52 out in 0.79 s (65.5/s), end
+serve: messages stream think: prompt 13102 (0 cached) in 4.76 s, 29 out in 0.45 s (64.1/s), tool_calls
+serve: messages stream think: prompt 13151 (13130 cached) in 0.16 s, 55 out in 0.78 s (70.7/s), tool_calls
+serve: messages stream think: prompt 13259 (13205 cached) in 0.33 s, 64 out in 1.02 s (63.0/s), tool_calls
+serve: messages stream think: prompt 13376 (13322 cached) in 0.35 s, 40 out in 0.67 s (59.4/s), end
+serve: messages stream think: prompt 13081 (0 cached) in 4.82 s, 61 out in 0.90 s (67.9/s), tool_calls
+serve: messages stream think: prompt 13159 (13141 cached) in 0.13 s, 90 out in 1.36 s (66.1/s), tool_calls
+serve: messages stream think: prompt 13374 (13248 cached) in 0.54 s, 92 out in 1.49 s (61.6/s), tool_calls
+serve: messages stream think: prompt 13521 (13465 cached) in 0.34 s, 47 out in 0.70 s (67.6/s), tool_calls
+serve: messages stream think: prompt 13580 (13567 cached) in 0.10 s, 60 out in 0.98 s (61.3/s), end
+serve: messages stream think: prompt 13136 (0 cached) in 4.83 s, 177 out in 2.98 s (59.4/s), tool_calls
+serve: messages stream think: prompt 13365 (13312 cached) in 0.32 s, 66 out in 1.02 s (65.0/s), tool_calls
+serve: messages stream think: prompt 13475 (13430 cached) in 0.31 s, 116 out in 1.87 s (62.1/s), end
+serve: messages stream think: prompt 13082 (0 cached) in 4.77 s, 53 out in 0.83 s (63.9/s), tool_calls
+serve: messages stream think: prompt 13225 (13134 cached) in 0.55 s, 128 out in 2.00 s (64.0/s), tool_calls
+serve: messages stream think: prompt 13550 (13352 cached) in 0.55 s, 368 out in 6.36 s (57.9/s), tool_calls
+serve: messages stream think: prompt 14115 (13917 cached) in 0.54 s, 46 out in 0.75 s (61.3/s), tool_calls
+serve: messages stream think: prompt 14173 (14160 cached) in 0.11 s, 126 out in 2.10 s (60.1/s), end
+serve: responses stream think: prompt 6507 (0 cached) in 3.02 s, 54 out in 0.85 s (63.4/s), tool_calls
+serve: responses stream think: prompt 6655 (6560 cached) in 0.53 s, 89 out in 1.37 s (65.0/s), tool_calls
+serve: responses stream think: prompt 6799 (6743 cached) in 0.31 s, 38 out in 0.53 s (72.3/s), tool_calls
+serve: responses stream think: prompt 6892 (6836 cached) in 0.27 s, 52 out in 0.78 s (66.5/s), end
+serve: responses stream think: prompt 6515 (0 cached) in 2.66 s, 44 out in 0.68 s (64.3/s), tool_calls
+serve: responses stream think: prompt 6671 (6558 cached) in 0.54 s, 45 out in 0.68 s (66.7/s), tool_calls
+serve: responses stream think: prompt 6773 (6715 cached) in 0.32 s, 37 out in 0.55 s (67.5/s), end
+serve: responses stream think: prompt 6485 (0 cached) in 2.66 s, 53 out in 0.79 s (66.9/s), tool_calls
+serve: responses stream think: prompt 6692 (6537 cached) in 0.54 s, 93 out in 1.45 s (64.0/s), tool_calls
+serve: responses stream think: prompt 6940 (6784 cached) in 0.53 s, 109 out in 1.65 s (65.9/s), tool_calls
+serve: responses stream think: prompt 7127 (7048 cached) in 0.54 s, 102 out in 1.66 s (61.6/s), end
+serve: responses stream think: prompt 6536 (0 cached) in 2.67 s, 191 out in 3.13 s (61.1/s), tool_calls
+serve: responses stream think: prompt 6810 (6726 cached) in 0.53 s, 84 out in 1.37 s (61.2/s), end
+serve: responses stream think: prompt 6491 (0 cached) in 2.66 s, 62 out in 1.04 s (59.3/s), tool_calls
+serve: responses stream think: prompt 6936 (6552 cached) in 0.56 s, 75 out in 1.15 s (65.3/s), tool_calls
+serve: responses stream think: prompt 7429 (7010 cached) in 0.57 s, 247 out in 3.96 s (62.3/s), tool_calls
+serve: responses stream think: prompt 7740 (7675 cached) in 0.34 s, 57 out in 0.84 s (67.8/s), tool_calls
+serve: responses stream think: prompt 7853 (7796 cached) in 0.29 s, 105 out in 1.61 s (65.3/s), end
+serve: messages stream think: prompt 13095 (0 cached) in 4.74 s, 45 out in 0.73 s (62.0/s), tool_calls
+serve: messages stream think: prompt 13276 (13139 cached) in 0.54 s, 102 out in 1.56 s (65.2/s), tool_calls
+serve: messages stream think: prompt 13430 (13377 cached) in 0.34 s, 50 out in 0.78 s (64.5/s), tool_calls
+serve: messages stream think: prompt 13496 (13479 cached) in 0.13 s, 61 out in 0.92 s (66.3/s), tool_calls
+serve: messages stream think: prompt 13608 (13556 cached) in 0.30 s, 63 out in 0.94 s (67.4/s), tool_calls
+serve: messages stream think: prompt 13687 (13670 cached) in 0.12 s, 71 out in 1.10 s (64.3/s), end
+serve: messages stream think: prompt 13105 (0 cached) in 4.77 s, 29 out in 0.47 s (61.4/s), tool_calls
+serve: messages stream think: prompt 13154 (13133 cached) in 0.20 s, 55 out in 0.81 s (67.6/s), tool_calls
+serve: messages stream think: prompt 13262 (13208 cached) in 0.33 s, 65 out in 0.99 s (65.5/s), tool_calls
+serve: messages stream think: prompt 13381 (13326 cached) in 0.29 s, 39 out in 0.58 s (66.8/s), end
+serve: messages stream think: prompt 13083 (0 cached) in 4.75 s, 116 out in 1.79 s (64.8/s), tool_calls
+serve: messages stream think: prompt 13406 (13198 cached) in 0.54 s, 47 out in 0.75 s (62.6/s), tool_calls
+serve: messages stream think: prompt 13537 (13452 cached) in 0.53 s, 93 out in 1.47 s (63.4/s), tool_calls
+serve: messages stream think: prompt 13686 (13629 cached) in 0.35 s, 45 out in 0.66 s (67.7/s), tool_calls
+serve: messages stream think: prompt 13743 (13730 cached) in 0.09 s, 82 out in 1.29 s (63.5/s), end
+serve: messages stream think: prompt 13140 (0 cached) in 4.77 s, 195 out in 3.14 s (62.2/s), tool_calls
+serve: messages stream think: prompt 13389 (13334 cached) in 0.33 s, 68 out in 1.03 s (66.3/s), tool_calls
+serve: messages stream think: prompt 13501 (13456 cached) in 0.28 s, 103 out in 1.59 s (64.6/s), end
+serve: messages stream think: prompt 13088 (0 cached) in 4.81 s, 53 out in 0.88 s (59.9/s), tool_calls
+serve: messages stream think: prompt 13231 (13140 cached) in 0.53 s, 92 out in 1.50 s (61.4/s), tool_calls
+serve: messages stream think: prompt 13444 (13322 cached) in 0.53 s, 192 out in 3.24 s (59.3/s), tool_calls
+serve: messages stream think: prompt 13743 (13635 cached) in 0.54 s, 47 out in 0.80 s (58.9/s), tool_calls
+serve: messages stream think: prompt 13871 (13789 cached) in 0.53 s, 200 out in 3.41 s (58.7/s), tool_calls
+serve: messages stream think: prompt 14178 (14070 cached) in 0.53 s, 29 out in 0.47 s (61.2/s), tool_calls
+serve: messages stream think: prompt 14221 (14206 cached) in 0.12 s, 46 out in 0.71 s (65.0/s), tool_calls
+serve: messages stream think: prompt 14279 (14266 cached) in 0.11 s, 102 out in 1.66 s (61.4/s), end
+serve: responses stream think: prompt 6499 (0 cached) in 2.70 s, 56 out in 0.89 s (63.0/s), tool_calls
+serve: responses stream think: prompt 6861 (6554 cached) in 0.55 s, 89 out in 1.37 s (65.2/s), tool_calls
+serve: responses stream think: prompt 7004 (6949 cached) in 0.35 s, 38 out in 0.54 s (70.4/s), tool_calls
+serve: responses stream think: prompt 7098 (7041 cached) in 0.27 s, 51 out in 0.76 s (66.8/s), end
+serve: responses stream think: prompt 6507 (0 cached) in 2.66 s, 83 out in 1.23 s (67.6/s), tool_calls
+serve: responses stream think: prompt 6695 (6589 cached) in 0.53 s, 86 out in 1.30 s (66.3/s), tool_calls
+serve: responses stream think: prompt 6892 (6780 cached) in 0.53 s, 37 out in 0.53 s (70.2/s), tool_calls
+serve: responses stream think: prompt 7082 (6928 cached) in 0.54 s, 45 out in 0.64 s (70.7/s), tool_calls
+serve: responses stream think: prompt 7185 (7126 cached) in 0.33 s, 40 out in 0.60 s (66.4/s), end
+serve: responses stream think: prompt 6477 (0 cached) in 2.67 s, 52 out in 0.79 s (65.8/s), tool_calls
+serve: responses stream think: prompt 6918 (6528 cached) in 0.56 s, 87 out in 1.37 s (63.3/s), tool_calls
+serve: responses stream think: prompt 7058 (7004 cached) in 0.32 s, 32 out in 0.46 s (69.5/s), tool_calls
+serve: responses stream think: prompt 7142 (7089 cached) in 0.26 s, 70 out in 1.10 s (63.9/s), end
+serve: responses stream think: prompt 6528 (0 cached) in 2.68 s, 166 out in 2.71 s (61.2/s), tool_calls
+serve: responses stream think: prompt 6779 (6693 cached) in 0.53 s, 82 out in 1.33 s (61.5/s), end
+serve: responses stream think: prompt 6491 (0 cached) in 2.67 s, 77 out in 1.21 s (63.9/s), tool_calls
+serve: responses stream think: prompt 7042 (6567 cached) in 0.58 s, 98 out in 1.53 s (64.3/s), tool_calls
+serve: responses stream think: prompt 7465 (7139 cached) in 0.55 s, 206 out in 3.28 s (62.8/s), tool_calls
+serve: responses stream think: prompt 7735 (7670 cached) in 0.37 s, 47 out in 0.71 s (66.1/s), tool_calls
+serve: responses stream think: prompt 7838 (7781 cached) in 0.29 s, 121 out in 1.89 s (64.0/s), end
+serve: messages stream think: prompt 13092 (0 cached) in 4.74 s, 66 out in 1.04 s (63.3/s), tool_calls
+serve: messages stream think: prompt 13294 (13157 cached) in 0.53 s, 102 out in 1.59 s (64.1/s), tool_calls
+serve: messages stream think: prompt 13448 (13395 cached) in 0.35 s, 50 out in 0.78 s (64.3/s), tool_calls
+serve: messages stream think: prompt 13514 (13497 cached) in 0.13 s, 61 out in 0.91 s (66.9/s), tool_calls
+serve: messages stream think: prompt 13626 (13574 cached) in 0.31 s, 63 out in 0.94 s (67.2/s), tool_calls
+serve: messages stream think: prompt 13705 (13688 cached) in 0.13 s, 51 out in 0.78 s (65.3/s), end
+serve: messages stream think: prompt 13101 (0 cached) in 4.77 s, 29 out in 0.47 s (61.7/s), tool_calls
+serve: messages stream think: prompt 13150 (13129 cached) in 0.16 s, 55 out in 0.80 s (69.1/s), tool_calls
+serve: messages stream think: prompt 13258 (13204 cached) in 0.34 s, 64 out in 1.00 s (64.3/s), tool_calls
+serve: messages stream think: prompt 13375 (13321 cached) in 0.28 s, 33 out in 0.51 s (64.2/s), end
+serve: messages stream think: prompt 13078 (0 cached) in 4.77 s, 90 out in 1.42 s (63.3/s), tool_calls
+serve: messages stream think: prompt 13293 (13167 cached) in 0.53 s, 92 out in 1.47 s (62.7/s), tool_calls
+serve: messages stream think: prompt 13440 (13384 cached) in 0.33 s, 47 out in 0.71 s (66.0/s), tool_calls
+serve: messages stream think: prompt 13499 (13486 cached) in 0.10 s, 57 out in 0.91 s (62.7/s), end
+serve: messages stream think: prompt 13135 (0 cached) in 4.84 s, 177 out in 2.86 s (61.8/s), tool_calls
+serve: messages stream think: prompt 13364 (13311 cached) in 0.35 s, 66 out in 0.99 s (66.7/s), tool_calls
+serve: messages stream think: prompt 13474 (13429 cached) in 0.31 s, 113 out in 1.74 s (64.8/s), end
+serve: messages stream think: prompt 13083 (0 cached) in 4.78 s, 29 out in 0.50 s (58.3/s), tool_calls
+serve: messages stream think: prompt 13139 (13111 cached) in 0.26 s, 53 out in 0.76 s (69.6/s), tool_calls
+serve: messages stream think: prompt 13282 (13191 cached) in 0.53 s, 44 out in 0.67 s (65.2/s), tool_calls
+serve: messages stream think: prompt 13404 (13325 cached) in 0.53 s, 94 out in 1.50 s (62.8/s), tool_calls
+serve: messages stream think: prompt 13551 (13497 cached) in 0.33 s, 86 out in 1.35 s (63.5/s), tool_calls
+serve: messages stream think: prompt 13761 (13636 cached) in 0.53 s, 328 out in 5.50 s (59.6/s), tool_calls
+serve: messages stream think: prompt 14238 (14088 cached) in 0.53 s, 46 out in 0.74 s (61.8/s), tool_calls
+serve: messages stream think: prompt 14296 (14283 cached) in 0.11 s, 123 out in 2.05 s (59.9/s), end
+serve: responses stream think: prompt 6499 (0 cached) in 2.72 s, 56 out in 0.89 s (63.3/s), tool_calls
+serve: responses stream think: prompt 6863 (6554 cached) in 0.55 s, 30 out in 0.43 s (69.8/s), tool_calls
+serve: responses stream think: prompt 7043 (6892 cached) in 0.53 s, 89 out in 1.37 s (64.8/s), tool_calls
+serve: responses stream think: prompt 7186 (7131 cached) in 0.33 s, 38 out in 0.54 s (70.5/s), tool_calls
+serve: responses stream think: prompt 7279 (7223 cached) in 0.26 s, 79 out in 1.23 s (64.4/s), end
+serve: responses stream think: prompt 6491 (0 cached) in 2.66 s, 50 out in 0.78 s (64.2/s), tool_calls
+serve: responses stream think: prompt 6649 (6540 cached) in 0.53 s, 44 out in 0.65 s (67.8/s), tool_calls
+serve: responses stream think: prompt 6750 (6692 cached) in 0.32 s, 39 out in 0.60 s (64.7/s), end
+serve: responses stream think: prompt 6485 (0 cached) in 2.67 s, 52 out in 0.78 s (66.5/s), tool_calls
+serve: responses stream think: prompt 6928 (6536 cached) in 0.56 s, 100 out in 1.60 s (62.5/s), tool_calls
+serve: responses stream think: prompt 7081 (7027 cached) in 0.32 s, 52 out in 0.77 s (67.6/s), tool_calls
+serve: responses stream think: prompt 7183 (7132 cached) in 0.25 s, 93 out in 1.47 s (63.1/s), end
+serve: responses stream think: prompt 6528 (0 cached) in 2.67 s, 218 out in 3.61 s (60.3/s), tool_calls
+serve: responses stream think: prompt 6829 (6745 cached) in 0.53 s, 116 out in 1.94 s (59.9/s), end
+serve: responses stream think: prompt 6491 (0 cached) in 2.66 s, 106 out in 1.69 s (62.8/s), tool_calls
+serve: responses stream think: prompt 7037 (6596 cached) in 0.58 s, 108 out in 1.64 s (65.7/s), tool_calls
+serve: responses stream think: prompt 7466 (7144 cached) in 0.55 s, 228 out in 3.78 s (60.3/s), tool_calls
+serve: responses stream think: prompt 7758 (7693 cached) in 0.35 s, 73 out in 1.13 s (64.7/s), tool_calls
+serve: responses stream think: prompt 7886 (7830 cached) in 0.29 s, 109 out in 1.74 s (62.5/s), end
+athanor serve: stopped

@@ -1,0 +1,35 @@
+label users n | tokens(min) agg med[min-max] | ttft | decode | err
+athanor-q4 1 5 | 512 512 | 67.2 [66.3-68.2] | 0.60 [0.56-0.68] | 79.5 [77.4-83.1] | 0
+athanor-q4 4 5 | 2048 2048 | 114.1 [108.5-116.7] | 0.71 [0.66-0.80] | 30.7 [29.6-31.5] | 0
+llama-q4 1 5 | 512 512 | 39.8 [37.8-41.3] | 1.24 [1.20-1.40] | 48.9 [46.4-51.4] | 0
+llama-q4 4 5 | 2048 2048 | 54.1 [52.0-54.6] | 6.01 [5.71-6.68] | 19.6 [19.4-19.7] | 0
+strata-q4 1 5 | 512 512 | 113.8 [108.6-115.8] | 0.69 [0.67-0.78] | 163.2 [159.6-168.7] | 0
+strata-q4 4 5 | 2048 2048 | 141.7 [132.9-148.4] | 1.20 [1.18-1.48] | 42.7 [39.9-44.6] | 0
+athanor-m5 1 5 | 512 512 | 65.7 [63.0-68.2] | 0.83 [0.82-0.84] | 83.2 [79.0-87.6] | 0
+athanor-m5 4 5 | 2048 2048 | 92.1 [87.9-94.0] | 2.52 [2.46-2.53] | 28.5 [27.3-29.4] | 0
+athanor-m5-bus25 1 5 | 512 512 | 64.7 [63.0-65.2] | 0.83 [0.82-0.85] | 81.3 [78.9-83.0] | 0
+athanor-m5-bus25 4 5 | 2048 2048 | 96.5 [93.3-99.6] | 2.50 [2.48-2.54] | 30.9 [29.6-32.9] | 0
+strata-m5 1 5 | 376 512 | 35.1 [32.5-35.8] | 1.50 [1.45-1.90] | 44.3 [43.7-45.1] | 0
+strata-m5 4 5 | 1818 2006 | 33.7 [32.8-34.7] | 9.53 [9.05-14.99] | 44.3 [43.4-45.3] | 0
+athanor-q4-q8bus0 1 5 | 512 512 | 67.8 [64.9-68.6] | 0.58 [0.56-0.63] | 79.7 [77.1-80.9] | 0
+athanor-q4-q8bus0 4 5 | 2048 2048 | 113.7 [110.4-118.0] | 0.70 [0.65-0.72] | 30.6 [29.9-31.9] | 0
+athanor-q4-q8bus10 1 5 | 512 512 | 45.1 [44.4-45.6] | 0.56 [0.55-0.60] | 49.8 [48.9-50.5] | 0
+athanor-q4-q8bus10 4 5 | 2048 2048 | 102.3 [101.5-103.5] | 0.69 [0.68-0.73] | 27.4 [27.3-27.7] | 0
+athanor-q4-q8bus25 1 5 | 512 512 | 44.8 [44.0-45.9] | 0.57 [0.56-0.58] | 49.6 [48.6-51.1] | 0
+athanor-q4-q8bus25 4 5 | 2048 2048 | 92.7 [91.6-94.2] | 0.73 [0.70-0.78] | 24.8 [24.4-25.1] | 0
+vllm-q4 1 5 | 512 512 | 36.1 [35.1-36.6] | 1.16 [1.04-1.18] | 42.6 [41.6-43.7] | 0
+vllm-q4 4 5 | 2048 2048 | 50.8 [49.3-52.0] | 2.56 [1.77-2.94] | 14.9 [14.5-15.2] | 0
+
+('athanor-q4', 'claude') 15/15 round totals [64, 65, 64] | task medians {'csv-stats': 13, 'find-constant': 9, 'fix-bug': 12, 'new-file': 11, 'rename': 20} []
+('athanor-q4', 'codex') 15/15 round totals [47, 47, 49] | task medians {'csv-stats': 9, 'find-constant': 6, 'fix-bug': 9, 'new-file': 8, 'rename': 14} []
+('llama-q4', 'claude') 15/15 round totals [105, 96, 96] | task medians {'csv-stats': 18, 'find-constant': 13, 'fix-bug': 18, 'new-file': 17, 'rename': 31} []
+('llama-q4', 'codex') 15/15 round totals [53, 50, 58] | task medians {'csv-stats': 13, 'find-constant': 8, 'fix-bug': 12, 'new-file': 10, 'rename': 12} []
+('strata-q4', 'claude') 15/15 round totals [29, 24, 22] | task medians {'csv-stats': 5, 'find-constant': 3, 'fix-bug': 4, 'new-file': 4, 'rename': 7} []
+('strata-q4', 'codex') 15/15 round totals [22, 20, 21] | task medians {'csv-stats': 5, 'find-constant': 3, 'fix-bug': 5, 'new-file': 4, 'rename': 4} []
+('athanor-m5', 'claude') 15/15 round totals [96, 98, 85] | task medians {'csv-stats': 27, 'find-constant': 14, 'fix-bug': 14, 'new-file': 19, 'rename': 21} []
+('athanor-m5', 'codex') 15/15 round totals [100, 78, 130] | task medians {'csv-stats': 38, 'find-constant': 15, 'fix-bug': 15, 'new-file': 15, 'rename': 20} []
+('strata-m5', 'claude') 15/15 round totals [133, 147, 163] | task medians {'csv-stats': 38, 'find-constant': 23, 'fix-bug': 23, 'new-file': 30, 'rename': 30} []
+('strata-m5', 'codex') 15/15 round totals [194, 159, 157] | task medians {'csv-stats': 23, 'find-constant': 20, 'fix-bug': 40, 'new-file': 38, 'rename': 59} []
+('vllm-q4', 'claude') 15/15 round totals [111, 66, 78] | task medians {'csv-stats': 17, 'find-constant': 8, 'fix-bug': 13, 'new-file': 12, 'rename': 27} []
+('vllm-q4', 'codex') 0/15 round totals [0, 0, 1] | task medians {'csv-stats': 0, 'find-constant': 0, 'fix-bug': 0, 'new-file': 0, 'rename': 0} [('csv-stats', ('FAIL', 0, '1')), ('csv-stats', ('FAIL', 0, '1')), ('csv-stats', ('FAIL', 1, '1')), ('find-constant', ('FAIL', 0, '1')), ('find-constant', ('FAIL', 0, '1')), ('find-constant', ('FAIL', 0, '1')), ('fix-bug', ('FAIL', 0, '1')), ('fix-bug', ('FAIL', 0, '1')), ('fix-bug', ('FAIL', 0, '1')), ('new-file', ('FAIL', 0, '1')), ('new-file', ('FAIL', 0, '1')), ('new-file', ('FAIL', 0, '1')), ('rename', ('FAIL', 0, '1')), ('rename', ('FAIL', 0, '1')), ('rename', ('FAIL', 0, '1'))]
+('vllm-q4-codex', 'codex') 15/15 round totals [97, 83, 56] | task medians {'csv-stats': 11, 'find-constant': 12, 'fix-bug': 22, 'new-file': 10, 'rename': 11} []

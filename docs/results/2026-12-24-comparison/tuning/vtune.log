@@ -1,0 +1,14 @@
+cp: warning: behavior of -n is non-portable and may change in future; use --update=none instead
+tune-vllm-off34 ready after 209 s, 14554 MiB
+tune-vllm-off34 round 1: 1 users: 512 tokens in 19.3 s = 26.6 tok/s; TTFT median 1.63 s; between tokens median 31.4 ms; a user's decode median 31.8 tok/s; errors 0
+tune-vllm-off34 round 1: 4 users: 2048 tokens in 62.8 s = 32.6 tok/s; TTFT median 4.07 s; between tokens median 99.1 ms; a user's decode median 9.3 tok/s; errors 0
+tune-vllm-off34 done
+tune-vllm-off24 ready after 96 s, 14552 MiB
+tune-vllm-off24 round 1: 1 users: 512 tokens in 16.5 s = 31.1 tok/s; TTFT median 1.29 s; between tokens median 27.4 ms; a user's decode median 36.7 tok/s; errors 0
+tune-vllm-off24 round 1: 4 users: 2048 tokens in 55.6 s = 36.9 tok/s; TTFT median 3.24 s; between tokens median 64.3 ms; a user's decode median 14.2 tok/s; errors 0
+tune-vllm-off24 done
+tune-vllm-off26-mtp ready after 124 s, 14536 MiB
+tune-vllm-off26-mtp round 1: 1 users: 512 tokens in 17.9 s = 28.6 tok/s; TTFT median 1.46 s; between tokens median 72.7 ms; a user's decode median 34.1 tok/s; errors 0
+tune-vllm-off26-mtp round 1: 4 users: 2048 tokens in 65.2 s = 31.4 tok/s; TTFT median 17.13 s; between tokens median 127.1 ms; a user's decode median 17.7 tok/s; errors 0
+tune-vllm-off26-mtp done
+TUNEDONE

@@ -1,0 +1,3 @@
+#!/bin/sh
+# vLLM (Rust frontend) refuses the hosted web_search tool that Codex declares: leave it out
+exec /home/ciarpa/.local/bin/codex -c web_search=\"disabled\" "$@"

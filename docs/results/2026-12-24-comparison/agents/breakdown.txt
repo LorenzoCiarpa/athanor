@@ -1,0 +1,4 @@
+athanor-q4: turns 142, prompt 1390666, read 304389 in 150.8 s, generated 10949 in 173.1 s; turns reading >4000: 30 (294025 tokens, 112.8 s)
+athanor-m5: turns 141, prompt 1394145, read 298572 in 205.7 s, generated 26127 in 362.7 s; turns reading >4000: 30 (286469 tokens, 152.1 s)
+llama-q4: turns 120, prompt 243770, read 243770 in 218.5 s, generated 11498 in 225.0 s; turns reading >4000: 16 (203494 tokens, 137.0 s)
+strata-q4 (engine.log, the agents session only): 114 turns; read 160348.0 in 59.376 s; generated 10310.0 in 64.823 s; drafts 6572.0 of 8401.0

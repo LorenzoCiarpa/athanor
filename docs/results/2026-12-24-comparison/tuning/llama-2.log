@@ -1,0 +1,8 @@
+ref [-ngl 99 --n-cpu-moe 28 -ub 2048]: 14886 MiB; 4 users: 2048 tokens in 39.1 s = 52.4 tok/s; TTFT median 6.18 s; between tokens median 51.9 ms; a user's decode median 19.1 tok/s; errors 0
+m27 [-ngl 99 --n-cpu-moe 27 -ub 2048]: 15702 MiB; 4 users: 2048 tokens in 37.7 s = 54.3 tok/s; TTFT median 5.76 s; between tokens median 50.6 ms; a user's decode median 19.5 tok/s; errors 0
+ub4096 [-ngl 99 --n-cpu-moe 29 -ub 4096]: 14294 MiB; 4 users: 2048 tokens in 37.6 s = 54.4 tok/s; TTFT median 5.09 s; between tokens median 52.6 ms; a user's decode median 18.8 tok/s; errors 0
+fit [-ub 2048]: 14744 MiB; 4 users: 2048 tokens in 40.1 s = 51.1 tok/s; TTFT median 4.23 s; between tokens median 55.0 ms; a user's decode median 16.3 tok/s; errors 0
+fit_tight [-ub 2048 -fitt 256]: 15564 MiB; 4 users: 2048 tokens in 39.2 s = 52.3 tok/s; TTFT median 5.10 s; between tokens median 56.7 ms; a user's decode median 17.6 tok/s; errors 0
+t8 [-ngl 99 --n-cpu-moe 28 -ub 2048 -t 8]: 14886 MiB; 4 users: 2048 tokens in 36.9 s = 55.5 tok/s; TTFT median 5.23 s; between tokens median 51.8 ms; a user's decode median 19.3 tok/s; errors 0
+t7 [-ngl 99 --n-cpu-moe 28 -ub 2048 -t 7]: 14886 MiB; 4 users: 2048 tokens in 36.2 s = 56.6 tok/s; TTFT median 5.23 s; between tokens median 50.9 ms; a user's decode median 19.8 tok/s; errors 0
+ALLDONE

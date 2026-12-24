@@ -1,0 +1,12 @@
+tune-vllm-off25-nodg ready after 82 s, 14516 MiB
+tune-vllm-off25-nodg round 1: 1 users: 512 tokens in 15.3 s = 33.4 tok/s; TTFT median 1.13 s; between tokens median 25.8 ms; a user's decode median 39.0 tok/s; errors 0
+tune-vllm-off25-nodg round 1: 4 users: 2048 tokens in 41.8 s = 49.0 tok/s; TTFT median 2.85 s; between tokens median 65.7 ms; a user's decode median 14.1 tok/s; errors 0
+tune-vllm-off25-nodg done
+tune-vllm-off27-nodg-mtp ready after 96 s, 14550 MiB
+tune-vllm-off27-nodg-mtp round 1: 1 users: 512 tokens in 14.7 s = 34.8 tok/s; TTFT median 1.25 s; between tokens median 59.8 ms; a user's decode median 41.7 tok/s; errors 0
+tune-vllm-off27-nodg-mtp round 1: 4 users: 2048 tokens in 41.6 s = 49.2 tok/s; TTFT median 1.62 s; between tokens median 156.1 ms; a user's decode median 14.6 tok/s; errors 0
+tune-vllm-off27-nodg-mtp done
+tune-vllm-m5-off47: server ended:     raise RuntimeError(
+RuntimeError: Frontend process failed during engine core initialization. See root cause above. Failed frontend proc(s): {'RustFrontend': 1}
+(MainProcess pid=955621) INFO 12-24 03:12:58 [utils.py:776] [shutdown] Process manager: send sigterm to process EngineCore
+TUNE3DONE

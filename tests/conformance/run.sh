@@ -17,7 +17,9 @@
 #
 # Environment: ATHANOR_URL (default http://127.0.0.1:8080), ATHANOR_MODEL
 # (the name the harness sends; default qwen3.6-35b-a3b), ATHANOR_CTX (the
-# server's context, for the harness's compaction; default 65536).
+# server's context, for the harness's compaction; default 65536),
+# ATHANOR_EFFORT (Codex's reasoning effort, default medium; llama-server's
+# Qwen4 template takes low, high and xhigh only).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 [ $# -eq 3 ] || { echo "usage: $0 <claude|codex|opencode> <task|all> <outdir>" >&2; exit 2; }
@@ -44,7 +46,7 @@ codex)
 model = "$model"
 model_provider = "athanor"
 model_context_window = $ctx
-model_reasoning_effort = "medium"
+model_reasoning_effort = "${ATHANOR_EFFORT:-medium}"
 
 [model_providers.athanor]
 name = "athanor"
