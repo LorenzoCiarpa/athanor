@@ -1,0 +1,151 @@
+$ prof.py ath.sqlite ath 256
+ath: window 2519 ms, 256 tokens: 9.84 ms/token traced; GPU busy 6.88 ms/token, kernels summed 6.88 ms/token, 1650 kernels/token, streams [(21, 12544), (22, 12544), (24, 11776), (28, 11776), (32, 11776), (36, 11776)]
+  q8_gemv                                                        2464.5 us/token   153.0/token   16.11 us each
+  expert_up                                                       864.9 us/token    40.0/token   21.62 us each
+  q8_split                                                        841.8 us/token   271.0/token    3.11 us each
+  gemv_one                                                        763.8 us/token   221.0/token    3.46 us each
+  expert_down                                                     472.0 us/token    40.0/token   11.80 us each
+  norm_reg                                                        239.2 us/token    84.0/token    2.85 us each
+  act_kernel                                                      177.8 us/token   282.0/token    0.63 us each
+  route_reg                                                       165.0 us/token    40.0/token    4.12 us each
+  gdn_kernel_128                                                  164.0 us/token    30.0/token    5.47 us each
+  fast_split                                                      153.7 us/token    10.0/token   15.37 us each
+  conv_one_kernel                                                  79.4 us/token    30.0/token    2.65 us each
+  mix_kernel                                                       79.0 us/token    81.0/token    0.98 us each
+  inject_kernel                                                    72.5 us/token    80.0/token    0.91 us each
+  merge_kernel                                                     55.1 us/token    40.0/token    1.38 us each
+  combine_kernel                                                   46.4 us/token    40.0/token    1.16 us each
+  norm_warp_gated_sig                                              43.2 us/token    30.0/token    1.44 us each
+  elem_kernel                                                      39.5 us/token    52.0/token    0.76 us each
+  gates_kernel                                                     34.4 us/token    30.0/token    1.15 us each
+  norm_warp_rms                                                    31.0 us/token    20.0/token    1.55 us each
+  scatter_words                                                    24.1 us/token    30.0/token    0.80 us each
+  rope_kernel                                                      21.2 us/token    20.0/token    1.06 us each
+  attn_merge                                                       17.4 us/token    10.0/token    1.74 us each
+  ple_kernel                                                       12.7 us/token     1.0/token   12.73 us each
+  ix_compress_kernel                                               10.1 us/token    10.0/token    1.01 us each
+  conv_state_kernel                                                 3.4 us/token     1.0/token    3.37 us each
+  sample_merge                                                      2.8 us/token     1.0/token    2.77 us each
+  embed_kernel                                                      2.3 us/token     1.0/token    2.33 us each
+  conv_kernel                                                       1.6 us/token     1.0/token    1.60 us each
+  sample_select                                                     1.3 us/token     1.0/token    1.31 us each
+
+$ prof.py str.sqlite str 256
+str: window 2620 ms, 256 tokens: 10.24 ms/token traced; GPU busy 8.40 ms/token, kernels summed 9.64 ms/token, 1495 kernels/token, streams [(26, 207666), (28, 12450), (29, 3237), (31, 3237), (33, 3237), (35, 3237)]
+  native_small_mmvq_kernel                                       3034.6 us/token   245.2/token   12.38 us each
+  wait_flag_ge_kernel                                            1791.2 us/token   119.1/token   15.04 us each
+  fetch_blobs_kernel                                              870.4 us/token    39.7/token   21.93 us each
+  native_gu_fused_kernel                                          834.9 us/token    39.7/token   21.04 us each
+  gr_up_q8_tc_kernel                                              482.9 us/token    80.4/token    6.01 us each
+  native_down_lds_kernel                                          445.0 us/token    39.7/token   11.21 us each
+  gr_down_q8_fast_kernel                                          350.9 us/token    80.4/token    4.37 us each
+  bf16_f32_mmvf_kernel                                            192.5 us/token    98.3/token    1.96 us each
+  gdn_step_norm_multi_kernel                                      165.8 us/token    29.8/token    5.57 us each
+  copy_rows_from_mapped_kernel                                    161.4 us/token    39.7/token    4.07 us each
+  attn_chunk_kernel_pre75                                         143.3 us/token     9.9/token   14.44 us each
+  gdn_ab_multi_kernel                                             138.1 us/token    29.8/token    4.64 us each
+  copy_i32_from_mapped_kernel                                     117.4 us/token    42.7/token    2.75 us each
+  doorbell_publish_res_kernel                                     113.4 us/token    39.7/token    2.86 us each
+  gdn_conv_l2_multi_kernel                                         82.3 us/token    29.8/token    2.76 us each
+  native_swiglu_quantize_q8_1_kernel                               75.1 us/token    39.7/token    1.89 us each
+  route_topk_logits                                                72.2 us/token    39.7/token    1.82 us each
+  native_mmvq_multi_kernel                                         58.8 us/token     4.9/token   11.99 us each
+  norm_rope_kernel                                                 53.6 us/token    29.8/token    1.80 us each
+  native_gu_kernel                                                 49.2 us/token    39.7/token    1.24 us each
+  native_down_kernel                                               43.5 us/token    39.7/token    1.10 us each
+  sigmoid_scale_rows_vec4_kernel                                   37.9 us/token    39.7/token    0.96 us each
+  combine_k_vec4                                                   37.1 us/token    39.7/token    0.93 us each
+  add_hits_kernel                                                  36.3 us/token    39.7/token    0.91 us each
+  native_quantize_q8_1_kernel                                      35.8 us/token    50.6/token    0.71 us each
+  swiglu_q8_1_entries_kernel                                       29.5 us/token    39.7/token    0.74 us each
+  block_scores_multi_kernel                                        27.5 us/token     9.9/token    2.78 us each
+  rebase_ptrs_kernel                                               24.0 us/token    39.7/token    0.60 us each
+  copy_from_mapped_kernel                                          23.3 us/token    12.0/token    1.95 us each
+  attn_merge_v2_kernel                                             21.6 us/token     9.9/token    2.17 us each
+  kv_append_kernel                                                 16.5 us/token     9.7/token    1.69 us each
+  append                                                           15.5 us/token     9.9/token    1.57 us each
+  block_topk_reg_kernel                                             8.1 us/token     9.9/token    0.82 us each
+  gate                                                              7.6 us/token     9.9/token    0.76 us each
+
+$ gaps.py
+athanor: window 9.84, busy 6.88 ms/token; idle by place:
+          expert_down -> merge_kernel        2.307 ms/token    40.0/token    57.7 us each
+         sample_merge -> embed_kernel        0.336 ms/token     1.0/token   337.6 us each
+             q8_split -> q8_split            0.025 ms/token   140.0/token     0.2 us each
+             q8_split -> norm_warp_rms       0.022 ms/token    10.0/token     2.2 us each
+           act_kernel -> gemv_one            0.022 ms/token   121.0/token     0.2 us each
+             gemv_one -> act_kernel          0.022 ms/token   121.0/token     0.2 us each
+             q8_split -> act_kernel          0.015 ms/token    81.0/token     0.2 us each
+           act_kernel -> mix_kernel          0.014 ms/token    81.0/token     0.2 us each
+             norm_reg -> q8_split            0.014 ms/token    81.0/token     0.2 us each
+           mix_kernel -> act_kernel          0.014 ms/token    80.0/token     0.2 us each
+one MoE layer of athanor (us from the router):
+       0.0 ..     4.2  route_reg
+       4.4 ..     5.1  elem_kernel
+       5.3 ..     8.2  q8_gemv
+       8.4 ..    26.2  expert_up
+      26.4 ..    36.1  expert_down
+     183.6 ..   186.1  merge_kernel
+     186.3 ..   187.4  combine_kernel
+     187.6 ..   188.5  inject_kernel
+     189.4 ..   211.1  q8_gemv
+     211.3 ..   217.9  q8_gemv
+     218.1 ..   221.0  norm_reg
+     221.2 ..   224.0  norm_reg
+     224.2 ..   237.0  ple_kernel
+     237.2 ..   239.9  norm_reg
+     240.1 ..   241.7  conv_kernel
+     241.9 ..   245.5  conv_state_kernel
+
+Strata: window 10.24; real kernels summed 7.85, their union 6.64 (overlap 1.21); waiting kernels summed 1.79, of it with nothing else running 1.76; idle 1.84 ms/token
+one MoE layer of Strata (us from the router):
+     -14.2 ..    -9.7  gr_down_q8_fast_kernel
+      -9.2 ..    -3.1  gr_up_q8_tc_kernel
+      -2.5 ..    -0.5  bf16_f32_mmvf_kernel
+       0.0 ..     1.8  route_topk_logits
+       2.3 ..     4.8  doorbell_publish_res_kernel
+       5.3 ..     6.0  native_quantize_q8_1_kernel
+       5.5 ..     6.5  wait_flag_ge_kernel
+       6.5 ..     9.0  native_small_mmvq_kernel
+       7.3 ..     8.9  copy_i32_from_mapped_kernel
+       9.4 ..    28.8  native_gu_fused_kernel
+       9.5 ..    15.2  native_small_mmvq_kernel
+      16.0 ..    17.3  native_swiglu_quantize_q8_1_kernel
+      18.1 ..    27.7  native_small_mmvq_kernel
+      28.2 ..    29.1  bf16_f32_mmvf_kernel
+      29.3 ..    39.4  native_down_lds_kernel
+      36.9 ..    37.5  sigmoid_scale_rows_vec4_kernel
+      39.9 ..    41.1  wait_flag_ge_kernel
+      41.6 ..    42.2  fetch_blobs_kernel
+      42.7 ..    43.3  rebase_ptrs_kernel
+      43.8 ..    44.5  native_gu_kernel
+      45.0 ..    45.6  swiglu_q8_1_entries_kernel
+      46.2 ..    47.1  native_down_kernel
+      47.6 ..   115.8  wait_flag_ge_kernel
+     116.3 ..   119.6  copy_rows_from_mapped_kernel
+     120.1 ..   121.1  add_hits_kernel
+     122.2 ..   123.0  combine_k_vec4
+     123.6 ..   124.2  post
+     124.7 ..   128.6  gr_down_q8_fast_kernel
+     129.1 ..   134.8  gr_up_q8_tc_kernel
+     135.3 ..   729.9  native_small_mmvq_kernel
+     730.4 ..   734.2  sampler_greedy_cluster_kernel
+     734.7 ..   737.2  logits_nonfinite_kernel
+     764.2 ..   766.2  res_patch_kernel
+     800.1 ..   807.4  copy_i32_from_mapped_kernel
+     808.0 ..   809.0  copy_i32_from_mapped_kernel
+     809.5 ..   810.5  copy_i32_from_mapped_kernel
+     811.0 ..   814.1  embed_rows_kernel
+     814.6 ..   815.2  broadcast_streams_kernel
+     815.7 ..   819.7  gr_down_q8_fast_kernel
+     820.1 ..   826.1  gr_up_q8_tc_kernel
+     826.6 ..   831.2  gdn_ab_multi_kernel
+
+$ lat.py
+athanor, router's end -> CPU result in (merge): n=10240 mean 95.4  p5 43.3 p25 44.2 p50 88.3 p75 130.4 p95 217.1 us
+   per 10 us: [0, 0, 0, 0, 4533, 35, 53, 182, 545, 1688, 413, 96, 129, 244, 584, 428, 117, 67, 117, 180, 237, 97, 49, 50, 47, 349]
+athanor, GPU idle in it: n=10240 mean 57.7  p5 1.6 p25 2.5 p50 50.9 p75 95.7 p95 186.5 us
+   per 10 us: [4546, 16, 38, 122, 328, 1650, 702, 106, 85, 172, 347, 649, 229, 66, 65, 116, 193, 228, 89, 46, 35, 42, 72, 72, 38, 188]
+Strata, router's end -> CPU result in: n=10160 mean 115.6  p5 53.3 p25 54.6 p50 61.9 p75 116.4 p95 252.8 us
+   per 10 us: [0, 0, 0, 0, 0, 3654, 2252, 65, 33, 158, 491, 1171, 122, 16, 689, 257, 55, 23, 65, 322, 86, 26, 6, 19, 63, 587]
+

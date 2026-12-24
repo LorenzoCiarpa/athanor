@@ -32,18 +32,41 @@ Both engines through their servers, one user, greedy, 256 tokens out, the same p
 
 Tried on a copy (`experiment/patch.py`, not in the tree): counts with 8 fractional bits, aged by 1/2^k every 4 tokens. The same workload:
 
-| counts | Qwen4, new | Qwen4, repeated | experts on the CPU | Mistral 5, new | Mistral 5, repeated |
+| counts | Qwen4, new | Qwen4, repeated | experts per layer on the CPU, Qwen4, new / repeated | Mistral 5, new | Mistral 5, repeated |
 | --- | --- | --- | --- | --- | --- |
-| as they are | 72.4 | 71.1 | 2.07 | 76.9 | 78.4 |
-| k = 4 | 87.8 | 96.8 | 1.17 | 86.4 | 91.6 |
-| **k = 5** | **87.2** | **102.1** | 1.03 | **87.2** | **94.4** |
-| k = 6 | 85.8 | 104.3 | 1.03 | 85.3 | 95.6 |
+| as they are | 72.4 | 71.1 | 2.71 / 2.73 | 76.9 | 78.4 |
+| k = 4 | 87.8 | 96.8 | 1.70 / 1.15 | 86.4 | 91.6 |
+| **k = 5** | **87.2** | **102.1** | 1.81 / 1.04 | **87.2** | **94.4** |
+| k = 6 | 85.8 | 104.3 | 2.00 / 1.02 | 85.3 | 95.6 |
+
+(Corrected the same day: the column of experts on the CPU said 2.07, 1.17, 1.03 and 1.03. `mix.sh` averaged it with awk under an Italian locale, which cut the decimals. The speeds were not touched.)
 
 - Mistral 5 with MTP: 73.3 to 78.7 (new), 77.5 to 95.0 (repeated) with k = 5.
 - The old bench (4096 + 128): 117.0 as it is, 115.6 with k = 5, 116.0 with k = 6: 1% less.
 - With k = 5 or 6, four moves per update instead of two, or an update every 2 tokens instead of 4, change nothing (`k5m4`, `k6m4`; the log named `k5p2` ran k = 6 with a period of 2).
 - Placement never changes results (invariant 7), so this is speed only. The regression suite was not run on the experiment.
 - Even with it, Strata without MTP stays ahead on Qwen4: 122.6 against 87.2.
+
+## Why Strata is faster on Qwen4
+
+Asked by the maintainer the same day. Logs, scripts and tables in `why/`.
+
+Time per token against the experts per layer computed on the CPU is a line in both engines (athanor: 7 runs of the bench; Strata: 15 requests of `q4-strata-off`):
+
+| | everything else | per expert and layer on the CPU |
+| --- | --- | --- |
+| athanor | 7.57 ms | 2.32 ms |
+| Strata | 5.33 ms | 2.42 ms |
+
+An expert on the CPU costs both the same: 134 MB per token over 40 layers, near the memory's bandwidth. On new text without MTP (13.8 ms per token against 8.2):
+
+1. **Fewer experts away from the device: about 3.5 of the 5.6 ms.** Strata computes 1.15 per layer on the CPU, athanor 2.71 (1.81 with the counts that age). Its rule (`engine/src/program/generate.cpp`): counts in floating point, times 0.92 every 2 tokens; up to 192 swaps a round, ranked by gain over all the layers; a swap asks for 1.5 more than the expert it evicts. It also holds 83 experts per layer, athanor 77. With adaptation off (`noadapt`) Strata falls from 122.6 to 65.1 tokens/s and 4.46 experts per layer.
+2. **Work done side by side: about 2.2 ms.** The kernels take the same time in both: 6.88 ms per token in athanor, 6.98 in Strata without its waits and its reads over PCIe. athanor runs them one after the other, and in a layer with an expert away the device then waits for the CPU: 2.3 ms per token with 0.99 experts away. Strata overlaps 1.2 ms of kernels: the shared expert runs beside the routed ones while the CPU computes. Between tokens athanor's device is idle for 0.34 ms.
+3. **MTP**, on top: 122.6 to 163.4. 72% of the drafts are kept, about 2.2 tokens per pass.
+
+One thing off at a time, Strata without MTP, new text: adaptation 65.1; all its Blackwell switches 115.6; the mixer's side branches 119.7; experts fetched into slots 124.0; no reads over PCIe 123.5; `--shared-late` 123.9; nothing off 122.6. The last three are within the noise.
+
+Not settled: the 2.2 ms is the difference of two fits, and the pieces measured add up to about 1.9; the profiles were traced node by node, which slows Strata (99.9 tokens/s) and not athanor; `--shared-late` changing nothing leaves open how much the shared expert's overlap is worth; why athanor still misses more than Strata with k = 5 was not separated into slots and speed of adaptation.
 
 ## Method and limits
 

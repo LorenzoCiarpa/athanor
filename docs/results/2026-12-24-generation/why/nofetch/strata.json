@@ -1,0 +1,33 @@
+{
+ "exe": "/home/ciarpa/opt/strata-main/build-q4lite/strata",
+ "cwd": "/home/ciarpa/opt/strata-main",
+ "model_name": "qwen4-35b-a3b-q8_0",
+ "args": [
+  "--pack",
+  "/home/ciarpa/opt/strata-q4/pack-trunk40",
+  "--native",
+  "/home/ciarpa/opt/strata-q4/qwen4-35b-a3b-trunk40.gguf",
+  "--native-dense-gguf",
+  "/home/ciarpa/opt/strata-q4/qwen4-35b-a3b-trunk40.gguf",
+  "--ple-gguf",
+  "/home/ciarpa/Desktop/github/projects/athanor/models/Qwen4-35B-A3B-Q8_0-gguf/qwen4-35b-a3b-ple-q8_0.gguf",
+  "--expert-profile",
+  "/home/ciarpa/opt/strata-q4/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "4096",
+  "--max-context",
+  "8192",
+  "--kv",
+  "fp16",
+  "--spec",
+  "2"
+ ],
+ "tokenizer": "/home/ciarpa/opt/strata-q4/tokenizer/tokenizer",
+ "parallel": 1,
+ "log": "/home/ciarpa/bench-final/gen/abl/nofetch/engine.log",
+ "env": {
+  "STRATA_ADAPT_FETCH": "0"
+ }
+}
