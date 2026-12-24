@@ -501,6 +501,45 @@ static bool moe_run(ath_test *t_, const ath_model *m, int32_t slots, int32_t bus
     return ok;
 }
 
+/* The rule that moves experts into the slots (tier.h), without a device:
+ * the experts of an earlier text give way to those of the present one, a
+ * score falls to nothing however small it is, and an expert no more used
+ * than another does not take its slot. */
+ATH_TEST(engine_place_rule)
+{
+    enum { N = 8, SLOTS = 2 };
+    uint32_t score[N] = {0}, uses[N] = {0};
+    int32_t slot_of[N], in, out;
+    uint8_t on[N];
+    for (int e = 0; e < N; e++)
+        slot_of[e] = e < SLOTS ? e : -1, on[e] = e < SLOTS;
+    ATH_EXPECT(!ath_place_pick(score, slot_of, on, N, &in, &out));   /* nothing used yet */
+    for (int i = 0; i < 40; i++) {                                    /* a text on 0 and 1 */
+        uses[0]++, uses[1]++;
+        ath_place_age(score, uses, N);
+        ATH_EXPECT(uses[0] == 0 && !ath_place_pick(score, slot_of, on, N, &in, &out));
+    }
+    ATH_EXPECT(score[0] == score[1] && score[0] > 16 * ATH_PLACE_USE);
+    int moves = 0, last = 0;
+    for (int i = 1; i <= 400; i++) {   /* another text: 5 every other pass, 6 every fourth */
+        uses[5] += i % 2 == 0, uses[6] += i % 4 == 0;
+        ath_place_age(score, uses, N);
+        while (ath_place_pick(score, slot_of, on, N, &in, &out)) {
+            slot_of[in] = slot_of[out], slot_of[out] = -1;
+            on[in] = 1, on[out] = 0;
+            moves++, last = i;
+        }
+    }
+    printf("    a new text's experts in the slots after %d passes, %d moves\n", last, moves);
+    ATH_EXPECT(on[5] && on[6] && !on[0] && !on[1] && moves == 2 && last < 100);
+    ATH_EXPECT(score[0] < ATH_PLACE_USE / 4);      /* 1/8 of a choice is where rounding stops it */
+    for (int i = 0; i < 400; i++) {                /* 7 as much as 6, by turns: no exchange */
+        uses[5] += i % 2 == 0, uses[6] += i % 4 == 0, uses[7] += i % 4 == 2;
+        ath_place_age(score, uses, N);
+        ATH_EXPECT(!ath_place_pick(score, slot_of, on, N, &in, &out));
+    }
+}
+
 /* The same logits, bit for bit, whatever the number of experts in device
  * memory: none (every expert on the CPU), some, as many as fit; the slots
  * change between the decoder's steps. On a MoE checkpoint with Q8_0 experts
@@ -578,7 +617,8 @@ ATH_TEST(engine_seqs)
         ATH_SKIP("the family runs one sequence at a time");
     }
     ath_engine e;
-    const ath_place_opts po = {.slots = -1, .dense_q8 = true};
+    /* room for the test's states beside the experts: Qwen4's do not fit in the default 2 GiB */
+    const ath_place_opts po = {.slots = -1, .dense_q8 = true, .vram_reserve = (uint64_t)5 << 30};
     ATH_REQUIRE_OK(ath_engine_open_tier(&e, &m, 0, m.n_experts ? &po : NULL, &a));
     ath_arena scratch;
     ath_arena_init(&scratch, 0);
@@ -842,7 +882,7 @@ static const ath_test_case tests[] = {
     ATH_TEST_ENTRY(engine_without_gpu), ATH_TEST_ENTRY(engine_weights), ATH_TEST_ENTRY(engine_state),
     ATH_TEST_ENTRY(engine_pieces),     ATH_TEST_ENTRY(engine_decoder),
     ATH_TEST_ENTRY(engine_snapshots), ATH_TEST_ENTRY(engine_decoder_presence),      ATH_TEST_ENTRY(generate_golden),
-    ATH_TEST_ENTRY(engine_moe_placement), ATH_TEST_ENTRY(engine_seqs),
+    ATH_TEST_ENTRY(engine_place_rule), ATH_TEST_ENTRY(engine_moe_placement), ATH_TEST_ENTRY(engine_seqs),
 };
 
 int main(int argc, char **argv)

@@ -25,6 +25,15 @@
  * pass, then added in, 2026-12-22) made the slots worse, as prompts choose
  * other experts than the tokens decoded after them (docs/STATUS.md).
  *
+ * Since 2026-12-24 the rule follows a text that changes. An expert's score
+ * is its choices, each worth ATH_PLACE_USE, losing 1/32 per update, and
+ * the slots are updated after every pass; an expert moves in when its score
+ * passes that of the one it replaces by ATH_PLACE_MARGIN. Before, whole
+ * counts lost a quarter every 4 passes, rounded down: a count of 3 or less
+ * never fell, and the experts of earlier texts kept their slots. The rule
+ * was chosen by replaying the choices recorded on Qwen4 and Mistral 5
+ * (docs/results/2026-12-24-expert-cache/).
+ *
  * Only Q8_0 and MXFP4 experts are split between the GPU and the CPU: their
  * two paths share one arithmetic order (src/ops/q8_0.h, mxfp4.h). Experts in another dtype
  * must all fit in device memory (ATH_ERR_UNSUPPORTED otherwise).
@@ -49,8 +58,8 @@ typedef struct {
                               * 0: ATH_PLACE_RESERVE                                        */
     int32_t  slots;          /* experts per layer in device memory; -1: as many as fit     */
     int64_t  cpu_tokens;     /* tokens per chunk of the CPU's share; 0: 512                */
-    int32_t  period;         /* passes between two updates of the slots; 0: 4              */
-    int32_t  moves;          /* moves per layer and update at most; 0: 2                   */
+    int32_t  period;         /* passes between two updates of the slots; 0: 1              */
+    int32_t  moves;          /* moves per layer and update at most; 0: 16                  */
     bool     draft;          /* the draft head too (step 13): the engine copies its params
                               * and places its layers' experts like the others             */
     bool     dense_q8;       /* the dense matmul weights in Q8_0 on the device (step 16):
@@ -76,6 +85,9 @@ typedef struct {
  * mixer (2026-12-23): its reads then slow the mixer's kernels more than
  * they save (STATUS); 50 was best before. */
 #define ATH_PLACE_BUS 0
+/* The scores that rank a layer's experts (ath_place_age, ath_place_pick) */
+#define ATH_PLACE_USE 256u                      /* one choice                            */
+#define ATH_PLACE_MARGIN (3 * ATH_PLACE_USE / 2)   /* a move is worth its copy past this  */
 
 typedef struct {
     const ath_model  *m;
@@ -92,7 +104,8 @@ typedef struct {
                                                      * pinned                                */
     void             *dev_tab;                      /* device [n_layers][3 n]                */
     uint8_t          *on_dev;                       /* [n_layers][n]                         */
-    uint32_t         *uses;                         /* [n_layers][n]                         */
+    uint32_t         *uses;                         /* [n_layers][n]: choices since the last update */
+    uint32_t         *score;                        /* [n_layers][n]: what ranks them        */
     ath_event        *copied;                       /* [n_layers]: a layer's moves copied     */
     ath_event         tab_ready;                    /* the device's table copied (2026-12-23) */
     uint8_t          *moving;                       /* [n_layers]: its moves wait for copied  */
@@ -121,11 +134,20 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
                          ath_arena *a);
 
 /* Between passes, with no work of a pass left on the device: put in the
- * experts whose copies have finished; then, every opts->period calls, and
- * when no move is still copying, start moving the most chosen experts of
- * each layer into its slots (at most opts->moves per layer); and age the
- * counts. */
+ * experts whose copies have finished; then, every opts->period calls, age
+ * the scores and, when no move is still copying, start moving the experts
+ * of the highest scores of each layer into its slots (at most opts->moves
+ * per layer). */
 ath_status ath_place_update(ath_placement *t);
+
+/* The rule of the moves, on n experts of one layer or more. ath_place_age:
+ * score loses 1/32 and gains ATH_PLACE_USE per choice in uses, which starts
+ * again from 0. ath_place_pick: the next move of a layer: *in, the highest
+ * score without a slot (slot_of < 0), for *out, the lowest one on the
+ * device (on_dev); false when no move passes ATH_PLACE_MARGIN. */
+void ath_place_age(uint32_t *score, uint32_t *uses, int64_t n);
+bool ath_place_pick(const uint32_t *score, const int32_t *slot_of, const uint8_t *on_dev, int64_t n, int32_t *in,
+                    int32_t *out);
 
 /* Wait for the device, free the slots, the host copies and the threads. */
 void ath_place_close(ath_placement *t);

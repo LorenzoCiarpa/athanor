@@ -162,11 +162,11 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     if (!t->o.cpu_tokens)
         t->o.cpu_tokens = 512;
     if (!t->o.period)
-        t->o.period = 4;
+        t->o.period = 1;
     if (!t->o.stream_tokens)
         t->o.stream_tokens = ATH_PLACE_STREAM_TOKENS;
     if (!t->o.moves)
-        t->o.moves = 2;
+        t->o.moves = 16;
     if (!t->o.bus)
         t->o.bus = ATH_PLACE_BUS;
     t->n_layers = m->n_layers + (t->o.draft ? m->n_draft_layers : 0);
@@ -279,12 +279,13 @@ ath_status ath_place_open(ath_placement *t, const ath_model *m, const ath_device
     t->host_tab = ath_arena_zalloc(a, (size_t)(L * 3 * E) * sizeof *t->host_tab, _Alignof(void *));
     t->on_dev = ath_arena_zalloc(a, (size_t)(L * E) + 1, 1);
     t->uses = ath_arena_zalloc(a, (size_t)(L * E) * sizeof *t->uses + 1, _Alignof(uint32_t));
+    t->score = ath_arena_zalloc(a, (size_t)(L * E) * sizeof *t->score + 1, _Alignof(uint32_t));
     t->slot_of = ath_arena_alloc(a, (size_t)(L * E) * sizeof *t->slot_of + 1, _Alignof(int32_t));
     t->in_slot = ath_arena_alloc(a, (size_t)(L * (slots ? slots : 1)) * sizeof *t->in_slot, _Alignof(int32_t));
     t->copied = ath_arena_zalloc(a, (size_t)L * sizeof *t->copied, _Alignof(ath_event));
     t->moving = ath_arena_zalloc(a, (size_t)L, 1);
-    if (!t->layers || !t->dev_host || !t->host_tab || !t->on_dev || !t->uses || !t->slot_of || !t->in_slot ||
-        !t->copied || !t->moving)
+    if (!t->layers || !t->dev_host || !t->host_tab || !t->on_dev || !t->uses || !t->score || !t->slot_of ||
+        !t->in_slot || !t->copied || !t->moving)
         return ATH_ERR_NOMEM;
     for (int64_t i = 0; i < L * E; i++)
         t->slot_of[i] = -1;
@@ -430,28 +431,39 @@ static void put_in(ath_placement *t, int32_t l)
     t->moving[l] = 0;
 }
 
-/* Choose up to opts.moves moves in layer l: the most chosen expert away from
- * the device into the slot of the least chosen one on it, while the first
- * is chosen more. The one going out leaves the tables now; the one coming
- * in is copied later (start_copies), after the table. Sets *started if it
- * chose any. */
+void ath_place_age(uint32_t *score, uint32_t *uses, int64_t n)
+{
+    for (int64_t i = 0; i < n; i++) {
+        score[i] += uses[i] * ATH_PLACE_USE - score[i] / 32;
+        uses[i] = 0;
+    }
+}
+
+bool ath_place_pick(const uint32_t *score, const int32_t *slot_of, const uint8_t *on_dev, int64_t n, int32_t *in,
+                    int32_t *out)
+{
+    int32_t best = -1, worst = -1;
+    for (int32_t e = 0; e < n; e++) {
+        if (slot_of[e] < 0) {
+            if (best < 0 || score[e] > score[best])
+                best = e;
+        } else if (on_dev[e] && (worst < 0 || score[e] < score[worst])) {
+            worst = e;
+        }
+    }
+    *in = best, *out = worst;
+    return best >= 0 && worst >= 0 && score[best] > score[worst] + ATH_PLACE_MARGIN;
+}
+
+/* Choose up to opts.moves moves in layer l (ath_place_pick). The expert
+ * going out leaves the tables now; the one coming in is copied later
+ * (start_copies), after the table. Sets *started if it chose any. */
 static void choose_moves(ath_placement *t, int32_t l, bool *started)
 {
     const int64_t E = t->n_experts;
-    const uint32_t *u = t->uses + (size_t)l * E;
-    int32_t n = 0;
-    for (; n < t->o.moves; n++) {
-        int32_t best = -1, worst = -1;
-        for (int32_t e = 0; e < E; e++) {
-            if (t->slot_of[l * E + e] < 0) {
-                if (best < 0 || u[e] > u[best])
-                    best = e;
-            } else if (t->on_dev[l * E + e] && (worst < 0 || u[e] < u[worst])) {
-                worst = e;
-            }
-        }
-        if (best < 0 || worst < 0 || u[best] <= u[worst] + 1)
-            break;
+    int32_t best, worst;
+    for (int32_t n = 0; n < t->o.moves && ath_place_pick(t->score + l * E, t->slot_of + l * E, t->on_dev + l * E, E,
+                                                         &best, &worst); n++) {
         const int32_t s = t->slot_of[l * E + worst];
         for (int mx = t->first; mx < 3; mx++)
             t->dev_host[((size_t)l * 3 + (size_t)mx) * E + (size_t)worst] = NULL;
@@ -504,11 +516,11 @@ ath_status ath_place_update(ath_placement *t)
     }
     const bool due = ++t->passes % t->o.period == 0;
     bool started = false;
+    if (due)
+        ath_place_age(t->score, t->uses, L * E);
     for (int32_t l = 0; l < L && due && !busy; l++)
         if (t->layers[l].host_tab)
             choose_moves(t, l, &started);
-    for (int64_t i = 0; due && i < L * E; i++)   /* age the counts: recent choices weigh more */
-        t->uses[i] -= t->uses[i] / 4;
     if (!changed && !started)
         return ATH_OK;
     /* the table first, on the copy stream ahead of the moves' copies, and

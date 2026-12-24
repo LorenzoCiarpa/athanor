@@ -1,0 +1,9 @@
+new     all       median   92.5 [77.3-96.4] tok/s, n=12
+new     prose     median   94.8 [89.6-96.4] tok/s, n=4
+new     code      median   88.9 [85.9-94.8] tok/s, n=4
+new     question  median   88.3 [77.3-95.0] tok/s, n=4
+repeat  all       median   94.7 [82.3-105.8] tok/s, n=15
+repeat  prose     median   98.0 [96.3-105.8] tok/s, n=5
+repeat  code      median   94.4 [87.8-104.1] tok/s, n=5
+repeat  question  median   86.1 [82.3-94.7] tok/s, n=5
+tokens per request: [256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256]

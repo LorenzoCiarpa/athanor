@@ -71,7 +71,7 @@ void ath_cmd_bench_usage(FILE *out)
             "                        greedily after them, as other engines measure a given prompt\n"
             "  --experts <n>         MoE: routed experts per layer kept in device memory\n"
             "                        (default: as many as fit; the rest run on the CPU)\n"
-            "  --moves <n>           MoE: experts moved into the slots per layer and update (default 2)\n"
+            "  --moves <n>           MoE: experts moved into the slots per layer and update (default 16)\n"
             "  --bus <percent>       MoE, MXFP4: of the experts away from the device, the share the\n"
             "                        GPU reads over the bus while the CPU computes the others\n"
             "                        (default 50; 0: none)\n"

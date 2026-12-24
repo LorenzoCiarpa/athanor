@@ -1,0 +1,9 @@
+user 0 req 0: prompt 1259 tokens, 256 out, TTFT 1.80 s, decode 33.6 tok/s, 9.4 s in all
+user 0 req 1: prompt 1445 tokens, 256 out, TTFT 0.68 s, decode 41.3 tok/s, 6.8 s in all
+user 1 req 0: prompt 1341 tokens, 256 out, TTFT 1.18 s, decode 33.6 tok/s, 8.8 s in all
+user 1 req 1: prompt 1350 tokens, 256 out, TTFT 0.69 s, decode 37.7 tok/s, 7.4 s in all
+user 2 req 0: prompt 1213 tokens, 256 out, TTFT 0.57 s, decode 33.5 tok/s, 8.2 s in all
+user 2 req 1: prompt 1156 tokens, 256 out, TTFT 0.65 s, decode 34.7 tok/s, 8.0 s in all
+user 3 req 0: prompt 1255 tokens, 256 out, TTFT 2.40 s, decode 33.5 tok/s, 10.0 s in all
+user 3 req 1: prompt 1370 tokens, 256 out, TTFT 0.65 s, decode 45.6 tok/s, 6.2 s in all
+4 users: 2048 tokens in 16.3 s = 125.9 tok/s; TTFT median 0.68 s; between tokens median 22.4 ms; a user's decode median 34.2 tok/s; errors 0

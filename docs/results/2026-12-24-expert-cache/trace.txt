@@ -1,0 +1,6 @@
+A trace is written from ath_moe_experts_cpu (src/ops/moe_cpu.c), before its loop over the choices, on every call:
+int32 {(uintptr_t)ex->uses >> 2, T, k, E}, then the T * k ids. The first field tells the layers apart.
+
+  gcc -O3 -march=native -o sim sim.c -lm
+  ./sim q4.bin 77 3190 7.57 2.32 0.03 g     slots, the token where the repeated texts begin, and the time model:
+  ./sim m5.bin 92 3190 7.57 1.2 0.03 g      ms per token, ms per expert and layer away, ms per move
